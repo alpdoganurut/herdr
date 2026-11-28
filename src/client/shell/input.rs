@@ -419,7 +419,11 @@ impl ClientShellState {
                 let initial_context = self.input_context();
                 let target = self.route_key_press(&key, outcome);
                 if let Some(target) = target.as_ref() {
-                    self.push_pane_key(target.clone(), key.clone(), outcome);
+                    // Fork (suspended history): the scroll keys scroll a
+                    // suspended pane's history; the lock drops the rest.
+                    if !self.suspended_history_target_key(target, &key, outcome) {
+                        self.push_pane_key(target.clone(), key.clone(), outcome);
+                    }
                 }
                 let resulting_context = self.input_context();
                 let plan = self.input_leases.complete_press(
@@ -536,7 +540,9 @@ impl ClientShellState {
             crate::input::RepeatPlan::Forwarded(target) => {
                 let pane_blocked_by_popup = matches!(&target, ClientInputTarget::Pane(_))
                     && (self.popup_pending || self.popup_terminal_id.is_some());
-                if !pane_blocked_by_popup {
+                if !pane_blocked_by_popup
+                    && !self.suspended_history_target_key(&target, &key, outcome)
+                {
                     self.push_pane_key(target, key, outcome);
                 }
             }
@@ -1249,6 +1255,22 @@ impl ClientShellState {
         }
         if let Some(event) = ClientPaneInputEvent::from_terminal_key(key) {
             super::push_target_event(target, event, outcome);
+        }
+    }
+
+    /// Fork (suspended history): a key for a suspended pane's history view.
+    fn suspended_history_target_key(
+        &mut self,
+        target: &ClientInputTarget,
+        key: &crate::input::TerminalKey,
+        outcome: &mut ClientShellInput,
+    ) -> bool {
+        match target {
+            ClientInputTarget::Pane(pane_id) => {
+                let pane_id = pane_id.clone();
+                self.suspended_history_key(&pane_id, key, outcome)
+            }
+            _ => false,
         }
     }
 

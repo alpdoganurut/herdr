@@ -87,6 +87,8 @@ mod sidebar_filter;
 mod sidebar_model;
 mod state;
 mod surface_patch;
+/// Fork (suspended history): a suspended pane shows its agent's last messages.
+mod suspended_history;
 mod suspended_pane;
 mod tab_color;
 /// Fork (sidebar v3): browser-style tab history (`keys.tab_history_back` / `_forward`).

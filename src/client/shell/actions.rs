@@ -611,6 +611,10 @@ impl ClientShellState {
         if let PendingEndpointKind::ContextMenuSession { pane_id } = pending.kind {
             return self.complete_context_menu_session(pane_id, result);
         }
+        // Fork (suspended history): a background read; never a notice.
+        if let PendingEndpointKind::SuspendedHistory { pane_id } = pending.kind {
+            return self.complete_suspended_history(pane_id, result);
+        }
         // Fork (toolbar new tab): the create's reply moves the tab to the
         // top; the move never raises a notice.
         if let Some(done) = self.complete_toolbar_new_tab(&pending.kind, &result) {

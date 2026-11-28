@@ -311,6 +311,7 @@ mod sidebar_perf;
 mod sidebar_sections;
 mod startup_overlays;
 mod sticky_notifications;
+mod suspended_history;
 mod tab_history;
 mod tab_mutes;
 mod tab_sidebar;

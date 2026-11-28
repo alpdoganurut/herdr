@@ -2536,7 +2536,10 @@ impl ClientShellState {
                     let locked = self.suspended_pane_locked(&hit.pane_id);
                     if locked {
                         // A suspended pane takes no input and shows no shell: no
-                        // gesture, no selection, only focus.
+                        // gesture, no selection, only focus. Fork (suspended
+                        // history): its ▸ Activate button and the expand
+                        // toggles answer a click.
+                        self.suspended_history_press(point, outcome);
                     } else if hit.mouse_reporting && super::contains(hit.inner_rect, point) {
                         self.push_pane_mouse_event(&hit, mouse, mouse.modifiers, outcome);
                         self.pane_mouse_gesture = Some(ClientPaneMouseGesture {
@@ -2638,6 +2641,17 @@ impl ClientShellState {
                             }),
                             outcome,
                         );
+                    }
+                    // Fork (suspended history): the wheel scrolls the history.
+                    if matches!(
+                        mouse.kind,
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    ) && self.suspended_history_wheel(
+                        &hit.pane_id,
+                        mouse.kind == MouseEventKind::ScrollUp,
+                    ) {
+                        outcome.repaint = true;
+                        return;
                     }
                     self.push_pane_mouse_event(&hit, mouse, mouse.modifiers, outcome);
                 }

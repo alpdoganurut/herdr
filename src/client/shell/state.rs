@@ -1106,6 +1106,11 @@ pub(super) enum PendingEndpointKind {
     ContextMenuSession {
         pane_id: String,
     },
+    /// Fork (suspended history): the `agent.history` of a suspended pane
+    /// on screen (`suspended_history.rs`); never a notice.
+    SuspendedHistory {
+        pane_id: String,
+    },
     PrepareWorktreeCreate {
         workspace_id: String,
     },
@@ -1374,6 +1379,8 @@ pub(crate) struct ClientShellState {
     /// Pane ids the active snapshot reports as suspended; refreshed with the snapshot so
     /// per-frame and per-event checks don't rescan `snapshot.agents`.
     pub(super) suspended_pane_ids: HashSet<String>,
+    /// Fork (suspended history): the suspended panes' transcript views.
+    pub(super) suspended_history: super::suspended_history::SuspendedHistoryState,
     pub(super) active_snapshot_generation: Option<u64>,
     pub(super) pane_surface_generation: Option<u64>,
     pub(super) pane_surface: Option<PaneSurfaceFrame>,
@@ -1686,6 +1693,7 @@ impl ClientShellState {
             config,
             snapshot: None,
             suspended_pane_ids: HashSet::new(),
+            suspended_history: Default::default(),
             active_snapshot_generation: None,
             pane_surface_generation: None,
             pane_surface: None,

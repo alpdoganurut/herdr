@@ -82,6 +82,8 @@ impl ClientShellState {
         snapshot: &ClientShellSnapshot,
     ) -> Vec<Rect> {
         let mut painted = Vec::new();
+        // Fork (suspended history): this compose's buttons and toggles.
+        self.clear_suspended_history_hits();
         if self.config.sidebar_layout != crate::config::SidebarLayoutConfig::Tabs {
             return painted;
         }
@@ -99,6 +101,13 @@ impl ClientShellState {
                 || !(self.pane_suspended(&hit.pane_id)
                     || mark.is_some_and(ClientResumeMark::is_resuming))
             {
+                continue;
+            }
+            // Fork (suspended history): the agent's last messages when the
+            // endpoint sent them, else the card below.
+            if self.paint_suspended_history(frame, hit.inner_rect, &hit.pane_id, mark, snapshot) {
+                painted.push(hit.inner_rect);
+                hide_cursor_in(frame, hit.inner_rect);
                 continue;
             }
             let agent = snapshot
@@ -129,7 +138,17 @@ impl ClientShellState {
                     self.config.status_indicators,
                 ),
             );
-            let lines: [(String, ratatui::style::Color); 4] = [
+            let resuming = mark.is_some_and(ClientResumeMark::is_resuming);
+            let reason = (!resuming)
+                .then(|| self.suspended_card_reason(&hit.pane_id))
+                .flatten()
+                .unwrap_or_default();
+            let button = if resuming {
+                String::new()
+            } else {
+                " ▸ Activate ".to_string()
+            };
+            let lines: [(String, ratatui::style::Color); 7] = [
                 (
                     head,
                     if mark.is_some_and(ClientResumeMark::is_resuming) {
@@ -140,6 +159,7 @@ impl ClientShellState {
                 ),
                 (title.to_string(), palette.subtext0),
                 (cwd.to_string(), palette.overlay0),
+                (reason, palette.overlay1),
                 (
                     hint,
                     if mark.is_some_and(ClientResumeMark::is_failed) {
@@ -148,20 +168,46 @@ impl ClientShellState {
                         palette.accent
                     },
                 ),
+                // A spacer row above the button (painted blank).
+                (
+                    if resuming { String::new() } else { " ".into() },
+                    palette.text,
+                ),
+                (button, palette.sidebar_bg),
             ];
-            paint_card(frame, hit.inner_rect, &lines, palette);
-            painted.push(hit.inner_rect);
-            if let Some(cursor) = frame.cursor.as_ref() {
-                let inside = cursor.x >= hit.inner_rect.x
-                    && cursor.x < hit.inner_rect.right()
-                    && cursor.y >= hit.inner_rect.y
-                    && cursor.y < hit.inner_rect.bottom();
-                if inside {
-                    frame.cursor = None;
+            let rows = paint_card(frame, hit.inner_rect, &lines, palette);
+            // Fork (suspended history): the button, filled like the box's.
+            // Only when every line fit: a short pane drops the bottom ones.
+            let all_fit = rows.len() == lines.iter().filter(|(text, _)| !text.is_empty()).count();
+            if let Some(&(y, x, width)) = rows.last().filter(|_| !resuming && all_fit) {
+                let fg = color_to_u32(palette.sidebar_bg);
+                let bg = color_to_u32(palette.accent);
+                for column in x..x + width {
+                    let index = usize::from(y) * usize::from(frame.width) + usize::from(column);
+                    if let Some(cell) = frame.cells.get_mut(index) {
+                        cell.fg = fg;
+                        cell.bg = bg;
+                        cell.modifier = ratatui::style::Modifier::BOLD.bits();
+                    }
                 }
+                self.push_suspended_card_button(&hit.pane_id, Rect::new(x, y, width, 1));
             }
+            painted.push(hit.inner_rect);
+            hide_cursor_in(frame, hit.inner_rect);
         }
         painted
+    }
+}
+
+fn hide_cursor_in(frame: &mut FrameData, area: Rect) {
+    if let Some(cursor) = frame.cursor.as_ref() {
+        let inside = cursor.x >= area.x
+            && cursor.x < area.right()
+            && cursor.y >= area.y
+            && cursor.y < area.bottom();
+        if inside {
+            frame.cursor = None;
+        }
     }
 }
 
@@ -174,10 +220,12 @@ fn suspended_card_text(
     key: Option<&str>,
     icon: &str,
 ) -> (String, String) {
+    // Fork (suspended history): the card has a ▸ Activate button now, so
+    // an unbound key leaves no hint (a failure says why instead).
     let activate = |prefix: &str| match key {
         Some(key) => format!("{prefix}{key} to activate"),
-        None if prefix.is_empty() => "bind keys.toggle_agent_suspend to activate".to_string(),
-        None => format!("{prefix}activate from the tab menu"),
+        None if prefix.is_empty() => String::new(),
+        None => format!("{prefix}the agent did not start"),
     };
     match mark {
         Some(ClientResumeMark::Restarting) => ("↻ restarting".to_string(), String::new()),
@@ -193,14 +241,17 @@ fn suspended_card_text(
     }
 }
 
+/// Paint the centered card; returns each painted line's (row, column,
+/// width), in order.
 fn paint_card(
     frame: &mut FrameData,
     area: Rect,
     lines: &[(String, ratatui::style::Color)],
     palette: &Palette,
-) {
+) -> Vec<(u16, u16, u16)> {
+    let mut rows = Vec::new();
     if area.is_empty() {
-        return;
+        return rows;
     }
     let bg = color_to_u32(palette.sidebar_bg);
     let blank = |bg: u32| CellData {
@@ -228,7 +279,7 @@ fn paint_card(
         area.height.min(frame.height.saturating_sub(area.y)),
     );
     if area.is_empty() {
-        return;
+        return rows;
     }
     let visible = lines
         .iter()
@@ -241,6 +292,7 @@ fn paint_card(
         let width = unicode_width::UnicodeWidthStr::width(text.as_str()) as u16;
         let left = area.x + area.width.saturating_sub(width) / 2;
         let y = top + row as u16;
+        rows.push((y, left, width.min(area.right().saturating_sub(left))));
         let fg = color_to_u32(*color);
         let mut x = left;
         for grapheme in unicode_segmentation::UnicodeSegmentation::graphemes(text.as_str(), true) {
@@ -275,6 +327,7 @@ fn paint_card(
             x += cells;
         }
     }
+    rows
 }
 
 #[cfg(test)]
@@ -288,10 +341,7 @@ mod tests {
             text(None, Some("alt+s")),
             ("⏸ suspended".to_string(), "alt+s to activate".to_string())
         );
-        assert_eq!(
-            text(None, None).1,
-            "bind keys.toggle_agent_suspend to activate"
-        );
+        assert_eq!(text(None, None).1, "", "the button is the way back");
         for key in [Some("alt+s"), None] {
             assert_eq!(
                 text(Some(ClientResumeMark::Restarting), key),
@@ -312,7 +362,7 @@ mod tests {
         );
         assert_eq!(
             text(Some(ClientResumeMark::RestartFailed), None).1,
-            "restart didn't finish — activate from the tab menu"
+            "restart didn't finish — the agent did not start"
         );
         assert_eq!(
             text(Some(ClientResumeMark::WakeFailed), Some("alt+s")).1,
@@ -320,7 +370,7 @@ mod tests {
         );
         assert_eq!(
             text(Some(ClientResumeMark::WakeFailed), None).1,
-            "couldn't wake — activate from the tab menu"
+            "couldn't wake — the agent did not start"
         );
     }
 }

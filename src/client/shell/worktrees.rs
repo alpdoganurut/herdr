@@ -560,6 +560,7 @@ impl ClientShellState {
                 | PendingEndpointKind::InfoNotesGet
                 | PendingEndpointKind::InfoNotesWrite
                 | PendingEndpointKind::ContextMenuSession { .. }
+                | PendingEndpointKind::SuspendedHistory { .. }
                 | PendingEndpointKind::SelectionCopy
                 | PendingEndpointKind::PaneScroll { .. }
                 | PendingEndpointKind::WordSelection { .. }

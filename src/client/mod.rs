@@ -2375,6 +2375,8 @@ async fn run_client_loop(
                         shell.tick_perf_readout(now, &mut outcome);
                         shell.tick_coordinator(now, &mut outcome);
                         shell.tick_teams(now, &mut outcome);
+                        // Fork (suspended history): the transcript of a parked pane shown.
+                        shell.tick_suspended_history(now, &mut outcome);
                         shell.tick_browser(now, &mut outcome);
                         shell.tick_info_dock(now, &mut outcome);
                         // Fork (machine tabs): what waited for the machine shown.
