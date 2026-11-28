@@ -2783,6 +2783,33 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
     session_processes_from_snapshot(child_pid, &snapshot)
 }
 
+/// Fork (suspended release): how many processes each of `leaders` and its
+/// descendants hold, from one process snapshot. A leader that is gone is
+/// missing.
+pub(crate) fn session_process_counts(leaders: &[u32]) -> std::collections::HashMap<u32, usize> {
+    if leaders.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let snapshot = ProcessSnapshot::new(snapshot_processes());
+    leaders
+        .iter()
+        .filter_map(|&leader| {
+            let pids = session_processes_from_snapshot(leader, &snapshot);
+            (!pids.is_empty()).then_some((leader, pids.len()))
+        })
+        .collect()
+}
+
+/// Fork (suspended release): ConPTY has no pseudo-terminal cap herdr reads.
+pub(crate) fn pty_exhausted_errno(_code: i32) -> bool {
+    false
+}
+
+/// Fork (suspended release): no pseudo-terminal cap on Windows.
+pub(crate) fn pty_limit() -> Option<super::PtyLimit> {
+    None
+}
+
 fn session_processes_from_snapshot(child_pid: u32, snapshot: &ProcessSnapshot) -> Vec<u32> {
     if snapshot.entry(child_pid).is_none() {
         return Vec::new();

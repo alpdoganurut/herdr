@@ -508,7 +508,13 @@ pub(super) fn render_panes(
             .get(target.tab_index)
             .and_then(|tab| tab.terminal_id(info.id))
             .and_then(|id| app.terminals.get(id))
-            .and_then(|terminal| terminal.restore_error.as_deref())
+            .and_then(|terminal| {
+                // Fork (suspended release): a released pane says so.
+                terminal.restore_error.as_deref().or_else(|| {
+                    crate::app::terminal_release::terminal_released(terminal, false)
+                        .then_some(crate::app::terminal_release::RELEASED_PLACEHOLDER)
+                })
+            })
         {
             frame.render_widget(
                 Paragraph::new(reason).wrap(Wrap { trim: false }),

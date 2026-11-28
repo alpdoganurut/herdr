@@ -43,7 +43,8 @@ pub(crate) fn spawn_with_portable_pty(
             pixel_width: 0,
             pixel_height: 0,
         })
-        .map_err(|err| std::io::Error::other(err.to_string()))?;
+        // Fork (suspended release): out of pseudo-terminals reads as such.
+        .map_err(|err| crate::pty::exhausted::openpty_error(err.to_string()))?;
     let child = pair
         .slave
         .spawn_command(cmd)

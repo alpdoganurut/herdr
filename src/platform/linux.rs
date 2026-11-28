@@ -872,6 +872,55 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
     pids
 }
 
+/// Fork (suspended release): how many processes each of `leaders`' sessions
+/// holds (the leader included), from one scan of `/proc`. A leader whose
+/// session cannot be read is missing.
+pub(crate) fn session_process_counts(leaders: &[u32]) -> std::collections::HashMap<u32, usize> {
+    let mut by_session = std::collections::HashMap::new();
+    for &leader in leaders {
+        if let Some(session) = process_session_id(leader).filter(|session| *session > 0) {
+            by_session.insert(session, (leader, 0usize));
+        }
+    }
+    if by_session.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if let Some((_, count)) = process_session_id(pid).and_then(|id| by_session.get_mut(&id)) {
+            *count += 1;
+        }
+    }
+    by_session.into_values().collect()
+}
+
+/// Fork (suspended release): `openpty` failing with this errno means the
+/// pseudo-terminals ran out (`kernel.pty.max` reached: ENOSPC).
+pub(crate) fn pty_exhausted_errno(code: i32) -> bool {
+    code == libc::ENOSPC
+}
+
+/// Fork (suspended release): the pseudo-terminal cap, `kernel.pty.max`.
+pub(crate) fn pty_limit() -> Option<super::PtyLimit> {
+    let max: u32 = std::fs::read_to_string("/proc/sys/kernel/pty/max")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(super::PtyLimit {
+        os: "Linux",
+        max,
+        setting: "kernel.pty.max",
+        raise_command: format!("sudo sysctl -w kernel.pty.max={}", max.saturating_mul(2)),
+    })
+}
+
 pub fn signal_processes(pids: &[u32], signal: Signal) {
     let sig = match signal {
         Signal::Hangup => libc::SIGHUP,

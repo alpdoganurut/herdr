@@ -297,7 +297,10 @@ impl App {
 
         let reopened = match self.create_reopened_tab(&entry, cwd) {
             Ok(reopened) => reopened,
-            Err(err) => return encode_error(id, "tab_create_failed", err.to_string()),
+            // Fork (suspended release): out of terminals reads as such.
+            Err(err) => {
+                return encode_error(id, "tab_create_failed", self.describe_spawn_error(&err))
+            }
         };
         // Fork (agents v2): the pane's meta comes back; its turn is unknown.
         let side = closed_sessions::load_agents(&path)

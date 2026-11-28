@@ -1189,6 +1189,58 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
         .collect()
 }
 
+/// Fork (suspended release): how many processes each of `leaders`' sessions
+/// holds (the leader included), from one scan of the process table. A
+/// leader whose session cannot be read is missing.
+pub(crate) fn session_process_counts(leaders: &[u32]) -> std::collections::HashMap<u32, usize> {
+    let mut by_session = std::collections::HashMap::new();
+    for &leader in leaders {
+        let session = unsafe { libc::getsid(leader as libc::pid_t) };
+        if leader != 0 && session > 0 {
+            by_session.insert(session, (leader, 0usize));
+        }
+    }
+    if by_session.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    for pid in all_pids() {
+        let session = unsafe { libc::getsid(pid as libc::pid_t) };
+        if let Some((_, count)) = by_session.get_mut(&session) {
+            *count += 1;
+        }
+    }
+    by_session.into_values().collect()
+}
+
+/// Fork (suspended release): `openpty` failing with this errno means the
+/// pseudo-terminals ran out (`kern.tty.ptmx_max` reached: ENXIO).
+pub(crate) fn pty_exhausted_errno(code: i32) -> bool {
+    code == libc::ENXIO
+}
+
+/// Fork (suspended release): the pseudo-terminal cap, `kern.tty.ptmx_max`.
+pub(crate) fn pty_limit() -> Option<super::PtyLimit> {
+    let mut value: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    let name = c"kern.tty.ptmx_max";
+    let result = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut value as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (result == 0 && value > 0).then(|| super::PtyLimit {
+        os: "macOS",
+        max: value as u32,
+        setting: "kern.tty.ptmx_max",
+        // 999 is the most macOS accepts.
+        raise_command: "sudo sysctl -w kern.tty.ptmx_max=999".to_string(),
+    })
+}
+
 fn all_pids() -> Vec<u32> {
     let initial_count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     let mut capacity = if initial_count > 0 {

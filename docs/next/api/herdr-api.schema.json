@@ -850,6 +850,10 @@
             "terminal_id": {
               "type": "string"
             },
+            "terminal_released": {
+              "description": "Fork (suspended release): the pane hosts a suspended agent and has no\nterminal (no shell, no PTY) until the agent is activated; reads and\ninput answer `terminal_released`. Absent when false.",
+              "type": "boolean"
+            },
             "terminal_title": {
               "type": [
                 "string",
@@ -19504,6 +19508,10 @@
             },
             "terminal_id": {
               "type": "string"
+            },
+            "terminal_released": {
+              "description": "Fork (suspended release): the pane hosts a suspended agent and has no\nterminal (no shell, no PTY) until the agent is activated; reads and\ninput answer `terminal_released`. Absent when false.",
+              "type": "boolean"
             },
             "terminal_title": {
               "type": [

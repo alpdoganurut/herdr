@@ -1618,6 +1618,7 @@ fn created_tab(tab_id: &str, workspace_id: &str) -> crate::api::schema::Response
             agent_session: None,
             scroll: None,
             revision: 0,
+            terminal_released: false,
         },
     }
 }

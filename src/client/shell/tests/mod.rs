@@ -211,6 +211,7 @@ fn pane_scroll_result(
                 viewport_rows,
             }),
             revision: 0,
+            terminal_released: false,
         },
     }
 }

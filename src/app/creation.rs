@@ -376,6 +376,11 @@ impl App {
             agent_session: terminal_agent_session_info(terminal),
             scroll: None,
             revision: terminal.revision,
+            // Fork (suspended release).
+            terminal_released: crate::app::terminal_release::terminal_released(
+                terminal,
+                self.terminal_runtimes.get(&terminal.id).is_some(),
+            ),
         })
     }
 

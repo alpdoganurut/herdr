@@ -45,6 +45,42 @@ struct RestoreRuntimeContext<'a> {
     /// Fork: every session the snapshot's panes record (live or parked), so
     /// a session chain is not advanced onto another pane's session.
     saved_agent_sessions: Arc<HashSet<String>>,
+    /// Fork (suspended release): what happens to suspended panes.
+    release: &'a TerminalReleaseRestore,
+}
+
+/// Fork (suspended release, src/app/terminal_release.rs): with `enabled`, a
+/// cold-restored suspended pane gets no shell, and a handed-off one whose
+/// shell is idle (`idle_imports`, by old pane id) is not adopted: its
+/// descriptor goes to `shells`, for the importer to end after the commit.
+#[derive(Default)]
+struct TerminalReleaseRestore {
+    enabled: bool,
+    #[cfg(unix)]
+    idle_imports: HashSet<u32>,
+    #[cfg(unix)]
+    shells: std::cell::RefCell<Vec<crate::app::terminal_release::ReleasedHandoffShell>>,
+}
+
+impl TerminalReleaseRestore {
+    fn enabled() -> Self {
+        Self {
+            enabled: true,
+            #[cfg(unix)]
+            idle_imports: HashSet::new(),
+            #[cfg(unix)]
+            shells: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+}
+
+/// Fork (suspended release): `pane` comes back suspended (its record's
+/// saved session reference is valid; an invalid one drops the record, see
+/// [`reinstate_suspended_agent`]), so its terminal may be released.
+fn restores_suspended(pane: &super::snapshot::PaneSnapshot) -> bool {
+    pane.suspended_agent.as_ref().is_some_and(|suspended| {
+        persisted_agent_session_from_snapshot(&suspended.session).is_some()
+    })
 }
 
 type RestoredSession = (
@@ -89,6 +125,41 @@ pub fn restore(
         crate::pane::PaneShellConfig::new(default_shell, shell_mode),
         resume_agents_on_restore,
         &mut imported_panes,
+        &TerminalReleaseRestore::default(),
+        events,
+        render_notify,
+        render_dirty,
+    )
+}
+
+/// Fork (suspended release): [`restore`], except that a suspended pane gets
+/// no shell (`[agents] release_suspended_terminals`).
+// Same parameters as `restore`, so the caller can pick either.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn restore_releasing_suspended(
+    snapshot: &SessionSnapshot,
+    history: Option<&SessionHistorySnapshot>,
+    rows: u16,
+    cols: u16,
+    scrollback_limit_bytes: usize,
+    default_shell: &str,
+    shell_mode: crate::config::ShellModeConfig,
+    resume_agents_on_restore: bool,
+    events: mpsc::Sender<AppEvent>,
+    render_notify: Arc<Notify>,
+    render_dirty: Arc<RenderSignal>,
+) -> RestoredSession {
+    let mut imported_panes = HashMap::new();
+    restore_with_imports(
+        snapshot,
+        history,
+        rows,
+        cols,
+        scrollback_limit_bytes,
+        crate::pane::PaneShellConfig::new(default_shell, shell_mode),
+        resume_agents_on_restore,
+        &mut imported_panes,
+        &TerminalReleaseRestore::enabled(),
         events,
         render_notify,
         render_dirty,
@@ -115,10 +186,67 @@ pub fn restore_handoff(
         crate::pane::PaneShellConfig::new(default_shell, shell_mode),
         true,
         imports,
+        &TerminalReleaseRestore::default(),
         events,
         render_notify,
         render_dirty,
     )
+}
+
+/// Fork (suspended release): [`restore_handoff`], except that a suspended
+/// pane gets no shell: a handed-off one whose exit was observed and whose
+/// shell is idle is not adopted; its descriptor and shell go to `released`
+/// (ended by the importer once the handoff committed). One process-table
+/// scan for all of them.
+// The handoff restore's parameters plus the released shells.
+#[allow(clippy::too_many_arguments)]
+#[cfg(unix)]
+pub(crate) fn restore_handoff_releasing_suspended(
+    snapshot: &SessionSnapshot,
+    scrollback_limit_bytes: usize,
+    default_shell: &str,
+    shell_mode: crate::config::ShellModeConfig,
+    imports: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
+    released: &mut Vec<crate::app::terminal_release::ReleasedHandoffShell>,
+    events: mpsc::Sender<AppEvent>,
+    render_notify: Arc<Notify>,
+    render_dirty: Arc<RenderSignal>,
+) -> std::io::Result<RestoredSession> {
+    let suspended: HashSet<u32> = snapshot
+        .workspaces
+        .iter()
+        .flat_map(|workspace| &workspace.tabs)
+        .flat_map(|tab| &tab.panes)
+        .filter(|(_, pane)| restores_suspended(pane))
+        .map(|(old_id, _)| *old_id)
+        .collect();
+    let candidates: Vec<(u32, u32)> = imports
+        .iter()
+        .filter(|(old_id, imported)| {
+            suspended.contains(old_id) && !imported.state.suspended_exit_pending
+        })
+        .map(|(old_id, imported)| (*old_id, imported.state.child_pid))
+        .collect();
+    let release = TerminalReleaseRestore {
+        idle_imports: crate::app::terminal_release::idle_handoff_shells(&candidates),
+        ..TerminalReleaseRestore::enabled()
+    };
+    let restored = restore_with_imports_strict(
+        snapshot,
+        None,
+        24,
+        80,
+        scrollback_limit_bytes,
+        crate::pane::PaneShellConfig::new(default_shell, shell_mode),
+        true,
+        imports,
+        &release,
+        events,
+        render_notify,
+        render_dirty,
+    )?;
+    released.extend(release.shells.into_inner());
+    Ok(restored)
 }
 
 #[cfg(unix)]
@@ -189,6 +317,8 @@ fn collect_layout_snapshot_pane_ids(node: &LayoutSnapshot, ids: &mut Vec<u32>) {
 }
 
 #[cfg(unix)]
+// Fork (suspended release): the restore parameters plus the release policy.
+#[allow(clippy::too_many_arguments)]
 fn restore_with_imports_strict(
     snapshot: &SessionSnapshot,
     history: Option<&SessionHistorySnapshot>,
@@ -198,6 +328,7 @@ fn restore_with_imports_strict(
     shell_config: crate::pane::PaneShellConfig<'_>,
     resume_agents_on_restore: bool,
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
+    release: &TerminalReleaseRestore,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
     render_dirty: Arc<RenderSignal>,
@@ -211,6 +342,7 @@ fn restore_with_imports_strict(
         shell_config,
         resume_agents_on_restore,
         imported_panes,
+        release,
         events,
         render_notify,
         render_dirty,
@@ -229,6 +361,8 @@ fn restore_with_imports_strict(
     Ok(restored)
 }
 
+// Fork (suspended release): the restore parameters plus the release policy.
+#[allow(clippy::too_many_arguments)]
 fn restore_with_imports(
     snapshot: &SessionSnapshot,
     history: Option<&SessionHistorySnapshot>,
@@ -238,6 +372,7 @@ fn restore_with_imports(
     shell_config: crate::pane::PaneShellConfig<'_>,
     resume_agents_on_restore: bool,
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
+    release: &TerminalReleaseRestore,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
     render_dirty: Arc<RenderSignal>,
@@ -251,6 +386,7 @@ fn restore_with_imports(
         shell_config,
         resume_agents_on_restore,
         imported_panes,
+        release,
         events,
         render_notify,
         render_dirty,
@@ -258,6 +394,8 @@ fn restore_with_imports(
     .0
 }
 
+// Fork (suspended release): the restore parameters plus the release policy.
+#[allow(clippy::too_many_arguments)]
 fn restore_with_imports_and_failures(
     snapshot: &SessionSnapshot,
     history: Option<&SessionHistorySnapshot>,
@@ -267,6 +405,7 @@ fn restore_with_imports_and_failures(
     shell_config: crate::pane::PaneShellConfig<'_>,
     resume_agents_on_restore: bool,
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
+    release: &TerminalReleaseRestore,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
     render_dirty: Arc<RenderSignal>,
@@ -294,6 +433,7 @@ fn restore_with_imports_and_failures(
             render_notify: render_notify.clone(),
             render_dirty: render_dirty.clone(),
             saved_agent_sessions: saved_agent_sessions.clone(),
+            release,
         };
         let (restored, workspace_failed_imports) = restore_workspace(
             ws_snap,
@@ -663,10 +803,30 @@ fn restore_tab(
 
         let cwd = saved_cwd;
         let has_import = old_id.is_some_and(|old_id| imported_panes.contains_key(old_id));
+        // Fork (suspended release): a suspended pane restored cold gets no
+        // shell; a handed-off one only when its shell is idle. Its
+        // directory is looked at (and recreated) only on activation.
+        let released = runtime_context.release.enabled
+            && saved_pane.is_some_and(restores_suspended)
+            && if has_import {
+                #[cfg(unix)]
+                {
+                    old_id
+                        .is_some_and(|old_id| runtime_context.release.idle_imports.contains(old_id))
+                }
+                #[cfg(not(unix))]
+                {
+                    false
+                }
+            } else {
+                true
+            };
         // Fork: a missing directory under the home is recreated (src/app/missing_cwd.rs).
-        let cwd_recreated =
-            !has_import && !cwd.is_dir() && crate::app::missing_cwd::recreate_missing_cwd(&cwd);
-        if !has_import && !cwd.is_dir() {
+        let cwd_recreated = !has_import
+            && !released
+            && !cwd.is_dir()
+            && crate::app::missing_cwd::recreate_missing_cwd(&cwd);
+        if !has_import && !released && !cwd.is_dir() {
             let terminal = unavailable_restored_terminal(
                 saved_pane,
                 cwd,
@@ -755,6 +915,45 @@ fn restore_tab(
         let handoff_suspended_exit_pending = imported_runtime
             .as_ref()
             .is_some_and(|imported| imported.state.suspended_exit_pending);
+        // Fork (suspended release): the pane stays without a runtime.
+        if released {
+            #[cfg(unix)]
+            if let Some(imported) = imported_runtime {
+                runtime_context.release.shells.borrow_mut().push(
+                    crate::app::terminal_release::ReleasedHandoffShell {
+                        master_fd: imported.master_fd,
+                        child_pid: imported.state.child_pid,
+                    },
+                );
+            }
+            let mut terminal = TerminalState::new(TerminalId::alloc(), cwd.clone());
+            if was_imported {
+                if let Some(argv) = saved_launch_argv {
+                    terminal = terminal.with_launch_argv(argv).with_respawn_shell_on_exit();
+                }
+            }
+            if let Some(label) = saved_label {
+                terminal.set_manual_label(label);
+            }
+            if let Some(session) = restored_agent_session {
+                terminal.set_persisted_agent_session(session);
+                terminal.session_advanced_from = session_advanced_from.clone();
+            }
+            if let Some(resume) = restored_agent_resume {
+                terminal.restore_reported_resume(resume);
+            }
+            match (saved_agent_name, saved_managed_agent) {
+                (Some(agent_name), Some(agent)) if was_imported => {
+                    terminal.restore_managed_agent(agent_name, agent)
+                }
+                (Some(agent_name), None) if was_imported => terminal.set_agent_name(agent_name),
+                _ => {}
+            }
+            reinstate_suspended_agent(&mut terminal, saved_suspended_agent);
+            panes.insert(*id, PaneState::new(terminal.id.clone()));
+            terminals.push(terminal);
+            continue;
+        }
         let pending_native_agent_restore = if was_imported {
             None
         } else {
@@ -3045,6 +3244,169 @@ mod tests {
             handoff_runtimes.is_empty(),
             "handoff restore should not replace pending native agent resume with a shell runtime"
         );
+    }
+
+    /// Fork (suspended release): a suspended record whose saved session
+    /// reference is invalid is dropped on restore, so its pane is not
+    /// released: it gets its shell like any other pane.
+    #[tokio::test]
+    async fn fork_a_suspended_pane_with_an_invalid_session_is_not_released() {
+        let (mut snapshot, _) = snapshot_with_saved_pane_history();
+        let pane = snapshot.workspaces[0].tabs[0]
+            .panes
+            .values_mut()
+            .next()
+            .unwrap();
+        pane.suspended_agent = Some(super::super::snapshot::SuspendedAgentSnapshot {
+            agent: "claude".into(),
+            name: Some("reviewer".into()),
+            session: PaneAgentSessionSnapshot {
+                source: "herdr:claude".into(),
+                agent: "claude".into(),
+                kind: crate::agent_resume::AgentSessionRefKind::Id,
+                value: String::new(),
+                transcript_path: None,
+            },
+            suspended_by: None,
+            auto_suspended: false,
+        });
+        let (_, terminals, runtimes) = restore_releasing_suspended(
+            &snapshot,
+            None,
+            24,
+            80,
+            0,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            true,
+            mpsc::channel(8).0,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+        let terminal = terminals.values().next().unwrap();
+        assert!(
+            terminal.suspended_agent.is_none(),
+            "the invalid record is dropped"
+        );
+        assert_eq!(runtimes.len(), 1, "so the pane keeps a shell");
+        drop(runtimes);
+    }
+
+    /// Fork (suspended release): a live handoff with release on does not
+    /// adopt the idle shell of a suspended pane whose exit was observed: no
+    /// runtime, its descriptor and shell handed back (nothing ended yet, so
+    /// a rollback keeps it), no failed import. A pane still exiting, or
+    /// release off, is imported as before.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn fork_smoke_live_handoff_releases_only_the_idle_shell_of_an_exited_suspended_pane() {
+        for (exit_pending, release) in [(false, true), (true, true), (false, false)] {
+            let (snapshot, _) = snapshot_with_saved_pane_history();
+            let (events, _events_rx) = mpsc::channel(32);
+            let (workspaces, mut terminals, runtimes) = restore(
+                &snapshot,
+                None,
+                24,
+                80,
+                4096,
+                test_restore_shell(),
+                crate::config::ShellModeConfig::NonLogin,
+                false,
+                events.clone(),
+                Arc::new(Notify::new()),
+                Arc::new(RenderSignal::new()),
+            );
+            let session = crate::agent_resume::PersistedAgentSession {
+                source: "herdr:claude".into(),
+                agent: "claude".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::id("claude-session").unwrap(),
+                transcript_path: None,
+            };
+            terminals
+                .values_mut()
+                .next()
+                .unwrap()
+                .restore_suspended_agent("claude".into(), Some("reviewer".into()), session.clone());
+            let runtimes = crate::terminal::TerminalRuntimeRegistry::from(runtimes);
+            let runtime = runtimes.values().next().unwrap();
+            let child = runtime.child_pid().expect("a real shell");
+            let ready_by = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while crate::platform::available_pane_shell(child).is_none() {
+                assert!(
+                    std::time::Instant::now() < ready_by,
+                    "the shell reached its prompt"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let snapshot = crate::persist::capture(&workspaces, &terminals, &runtimes, Some(0), 0);
+            let pane_id = workspaces[0].tabs[0].panes.keys().next().copied().unwrap();
+            runtime
+                .pause_handoff_reader(std::time::Duration::from_secs(2))
+                .unwrap();
+            let mut state = runtime.handoff_runtime_state(pane_id.raw());
+            state.suspended_exit_pending = exit_pending;
+            let mut imports = HashMap::from([(
+                pane_id.raw(),
+                crate::handoff_runtime::ImportedHandoffRuntime {
+                    master_fd: runtime.duplicate_handoff_fd().unwrap(),
+                    state,
+                },
+            )]);
+            let mut released = Vec::new();
+            let (_, restored_terminals, restored_runtimes) = if release {
+                restore_handoff_releasing_suspended(
+                    &snapshot,
+                    4096,
+                    test_restore_shell(),
+                    crate::config::ShellModeConfig::NonLogin,
+                    &mut imports,
+                    &mut released,
+                    events,
+                    Arc::new(Notify::new()),
+                    Arc::new(RenderSignal::new()),
+                )
+            } else {
+                restore_handoff(
+                    &snapshot,
+                    4096,
+                    test_restore_shell(),
+                    crate::config::ShellModeConfig::NonLogin,
+                    &mut imports,
+                    events,
+                    Arc::new(Notify::new()),
+                    Arc::new(RenderSignal::new()),
+                )
+            }
+            .expect("the handoff restore succeeds (no failed import)");
+            assert!(imports.is_empty());
+            let terminal = restored_terminals.values().next().unwrap();
+            let record = terminal.suspended_agent.as_ref().expect("still suspended");
+            assert_eq!(record.session, session);
+            assert_eq!(terminal.agent_name.as_deref(), Some("reviewer"));
+            if release && !exit_pending {
+                assert!(
+                    restored_runtimes.is_empty(),
+                    "the idle shell is not adopted"
+                );
+                assert_eq!(released.len(), 1);
+                assert_eq!(released[0].child_pid, child);
+                assert!(
+                    crate::platform::process_exists(child),
+                    "nothing is ended before the handoff commits"
+                );
+                // SAFETY: the test owns the duplicated descriptor.
+                drop(unsafe {
+                    <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(
+                        released[0].master_fd,
+                    )
+                });
+            } else {
+                assert_eq!(restored_runtimes.len(), 1, "imported as before");
+                assert!(released.is_empty());
+            }
+            drop(restored_runtimes);
+            drop(runtimes);
+        }
     }
 
     #[tokio::test]

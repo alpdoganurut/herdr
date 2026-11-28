@@ -658,6 +658,9 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # silent while Claude's terminal title updates are turned off in its environment). Observe
 # only: shown by `herdr agent explain`; disagreements with screen detection go to the state dir.
 # program_status = true
+# A suspended agent's pane gives back its shell and pseudo-terminal (macOS allows 511 by
+# default): on a restore, a live handoff and 10 s after a suspend; activation starts a new one.
+# release_suspended_terminals = true
 
 # [agents.handoff]
 # Handoff, then compact (Claude Code): herdr saves the transcript, asks the agent for a

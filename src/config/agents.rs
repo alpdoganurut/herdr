@@ -1,7 +1,8 @@
 //! `[agents]`: how herdr+ wraps plain `claude` / `codex` launches in its
 //! panes and whether agents may show the user notices (fork).
 //!
-//! Everything but `notices` and `team_roster` is off by default: with `wrap` off (and no legacy
+//! Everything but `notices`, `team_roster`, `program_status` and
+//! `release_suspended_terminals` is off by default: with `wrap` off (and no legacy
 //! `[browser] wrap_agents = true`), a launch through the shell hook runs
 //! exactly as typed (Codex still gets `--no-daemon`, without which its
 //! sessions cannot be attributed to the pane). Changes apply on the next
@@ -43,6 +44,11 @@ pub struct AgentsConfig {
     /// disagreement log; screen detection still decides the state. Off: no
     /// reply, reports ignored. Applied live. Default: true.
     pub program_status: bool,
+    /// Fork (suspended release): a suspended agent's pane gives back its
+    /// shell and pseudo-terminal (on a restore, a live handoff, and once
+    /// its idle shell has sat 10 s after the suspend); activation starts a
+    /// new one. Off: a suspended pane keeps its shell. Default: true.
+    pub release_suspended_terminals: bool,
     /// `[agents.handoff]`: handoff, then compact, for Claude agents.
     pub handoff: AgentHandoffConfig,
     /// `[agents.autosuspend]`: park Claude agents left idle (fork).
@@ -179,6 +185,7 @@ impl Default for AgentsConfig {
             team_roster: true,
             context_window: std::collections::BTreeMap::new(),
             program_status: true,
+            release_suspended_terminals: true,
             handoff: AgentHandoffConfig::default(),
             autosuspend: AgentAutosuspendConfig::default(),
         }

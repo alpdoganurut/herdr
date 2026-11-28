@@ -531,6 +531,11 @@ pub struct PaneInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scroll: Option<PaneScrollInfo>,
     pub revision: u64,
+    /// Fork (suspended release): the pane hosts a suspended agent and has no
+    /// terminal (no shell, no PTY) until the agent is activated; reads and
+    /// input answer `terminal_released`. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_released: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

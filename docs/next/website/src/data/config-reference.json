@@ -2077,6 +2077,12 @@
           "description": "Answer the OSC 7501 Program Status probe and record what agents report (Claude Code 2.1.295+): one root record per pane plus one per background subagent, shown by `herdr agent explain` (`program_status`). When a record disagrees with screen detection for more than 2 seconds, one line goes to `program-status-disagreements.jsonl` in the state dir; screen detection still decides the state. Applies to agents started after the change: a running Claude that got no reply stays silent, one that got a reply keeps reporting (ignored while off). Claude Code sends nothing while `CLAUDE_CODE_DISABLE_TERMINAL_TITLE` is set. `false`: no reply, reports ignored, no log."
         },
         {
+          "key": "agents.release_suspended_terminals",
+          "type": "boolean",
+          "default": "true",
+          "description": "A suspended agent's pane gives back its shell and pseudo-terminal, so hundreds of parked agents do not run out of terminals (macOS allows 511 by default, `kern.tty.ptmx_max`). A restore starts no shell for a suspended pane; a live handoff ends the idle shell of one whose agent has exited; a pane whose agent was suspended while herdr runs gives it back once its shell has sat idle at its prompt for 10 seconds with nothing else running. The pane then shows that its terminal was released; typing there is ignored, and `pane.read`, `agent.read` and `pane.send_*` answer `terminal_released`. Activating the agent (its key, the tab menu, `herdr agent activate`, a message that wakes it) starts a new shell at the pane's size in its directory and resumes the agent there; when no terminal can be had (`terminal_unavailable`, for example out of pseudo-terminals) or the directory is gone (`cwd_unavailable`), the agent stays suspended and a waking message retries. The scrollback of a released pane is not kept. `false`: a suspended pane keeps its shell."
+        },
+        {
           "key": "agents.handoff.enabled",
           "type": "boolean",
           "default": "true",

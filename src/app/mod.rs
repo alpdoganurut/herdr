@@ -77,6 +77,8 @@ mod tab_pin;
 mod tab_remind;
 /// Fork: teams (`team.*`, following panes and agents).
 pub(crate) mod team;
+/// Fork (suspended release): a suspended pane's shell and PTY are given back.
+pub(crate) mod terminal_release;
 mod terminal_targets;
 mod terminal_titles;
 mod theme_sync;
@@ -253,6 +255,11 @@ pub struct App {
     pub(crate) agents_model: agents_model::AgentsModelRuntime,
     agent_transcript_backup_thread:
         Option<std::thread::JoinHandle<agent_transcripts::AgentTranscriptBackupPass>>,
+    /// Fork (suspended release): handed-off shells of suspended panes the
+    /// restore did not adopt, ended once the handoff committed
+    /// (src/app/terminal_release.rs).
+    #[cfg(unix)]
+    pub(crate) released_handoff_shells: Vec<terminal_release::ReleasedHandoffShell>,
     /// The most recent finished backup pass, for `agent.transcripts`.
     agent_transcript_backup_last: Option<agent_transcripts::AgentTranscriptBackupPass>,
     /// Sessions queued for the next backup pass ahead of the periodic
@@ -557,7 +564,13 @@ impl App {
                 .pane_history
                 .then(crate::persist::load_history)
                 .flatten();
-            let (ws, terminals, terminal_runtimes) = crate::persist::restore(
+            // Fork (suspended release): suspended panes get no shell.
+            let restore = if config.agents.release_suspended_terminals {
+                crate::persist::restore_releasing_suspended
+            } else {
+                crate::persist::restore
+            };
+            let (ws, terminals, terminal_runtimes) = restore(
                 &snap,
                 history.as_ref(),
                 24,
@@ -841,6 +854,8 @@ impl App {
                     .then(crate::coordinator::coordinator_dir),
             ),
             agent_transcript_backup_thread: None,
+            #[cfg(unix)]
+            released_handoff_shells: Vec::new(),
             agent_transcript_backup_last: None,
             agent_transcript_backup_pending: std::collections::BTreeMap::new(),
             codex_sessions: codex_sessions::CodexSessionProbe::default(),
@@ -927,16 +942,32 @@ impl App {
         ) {
             app.plugin_installation_cleanup_allowed = false;
         }
-        let (workspaces, terminals, runtimes) = crate::persist::restore_handoff(
-            snapshot,
-            config.advanced.scrollback_limit_bytes,
-            &config.terminal.default_shell,
-            config.terminal.shell_mode,
-            imports,
-            app.event_tx.clone(),
-            app.render_notify.clone(),
-            app.render_dirty.clone(),
-        )?;
+        // Fork (suspended release): the idle shells of suspended panes are
+        // not adopted; they are ended once the handoff commits.
+        let (workspaces, terminals, runtimes) = if config.agents.release_suspended_terminals {
+            crate::persist::restore_handoff_releasing_suspended(
+                snapshot,
+                config.advanced.scrollback_limit_bytes,
+                &config.terminal.default_shell,
+                config.terminal.shell_mode,
+                imports,
+                &mut app.released_handoff_shells,
+                app.event_tx.clone(),
+                app.render_notify.clone(),
+                app.render_dirty.clone(),
+            )?
+        } else {
+            crate::persist::restore_handoff(
+                snapshot,
+                config.advanced.scrollback_limit_bytes,
+                &config.terminal.default_shell,
+                config.terminal.shell_mode,
+                imports,
+                app.event_tx.clone(),
+                app.render_notify.clone(),
+                app.render_dirty.clone(),
+            )?
+        };
         let pane_id_aliases = crate::persist::handoff_pane_aliases(snapshot, &workspaces);
 
         app.state.pane_id_aliases = pane_id_aliases;
@@ -987,6 +1018,8 @@ impl App {
     #[cfg(unix)]
     pub fn assume_handoff_ownership(&mut self) {
         self.terminal_runtimes.assume_handoff_ownership();
+        // Fork (suspended release): only now, after the commit.
+        self.release_handoff_shells();
     }
 
     pub(crate) fn ensure_default_workspace(&mut self) -> bool {

@@ -638,6 +638,11 @@ impl App {
         };
         let Some((pane, workspace_id)) = self.lookup_runtime(resolved.ws_idx, resolved.pane_id)
         else {
+            // Fork (suspended release).
+            if let Some(message) = self.released_terminal_message(resolved.ws_idx, resolved.pane_id)
+            {
+                return encode_error(id, crate::app::terminal_release::TERMINAL_RELEASED, message);
+            }
             return agent_not_found(id, &params.target);
         };
         let snapshot = crate::app::api_helpers::read_terminal_snapshot(

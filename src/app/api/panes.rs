@@ -108,7 +108,11 @@ impl App {
         };
         let (target_tab_idx, new_pane) = match split_result {
             Some(Ok(result)) => result,
-            Some(Err(err)) => return encode_error(id, "pane_split_failed", err.to_string()),
+            Some(Err(err)) => {
+                // Fork (suspended release): out of terminals reads as such.
+                let message = self.describe_spawn_error(&err);
+                return encode_error(id, "pane_split_failed", message);
+            }
             None => return encode_error(id, "pane_not_found", "pane not found"),
         };
         if let Some(pane) = self.state.workspaces[ws_idx].pane_state_mut(new_pane.pane_id) {
@@ -532,10 +536,25 @@ impl App {
         let Some((ws_idx, pane_id)) = self.resolve_optional_pane(params.pane_id.as_deref()) else {
             return encode_error(id, "pane_not_found", "pane not found");
         };
-        let Some((runtime, _workspace_id)) = self.lookup_runtime(ws_idx, pane_id) else {
+        let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
             return encode_error(id, "pane_not_found", "pane not found");
         };
-        let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+        let Some((runtime, _workspace_id)) = self.lookup_runtime(ws_idx, pane_id) else {
+            // Fork (suspended release): no shell runs in a released pane.
+            if self.pane_terminal_released(ws_idx, pane_id) {
+                return encode_success(
+                    id,
+                    ResponseResult::PaneProcessInfo {
+                        process_info: PaneProcessInfo {
+                            pane_id: public_pane_id,
+                            shell_pid: None,
+                            foreground_process_group_id: None,
+                            tty: None,
+                            foreground_processes: Vec::new(),
+                        },
+                    },
+                );
+            }
             return encode_error(id, "pane_not_found", "pane not found");
         };
         let shell_pid = runtime.child_pid();
@@ -1604,6 +1623,10 @@ impl App {
             return pane_not_found(id, &params.pane_id);
         };
         let Some((pane, workspace_id)) = self.lookup_runtime(ws_idx, pane_id) else {
+            // Fork (suspended release).
+            if let Some(message) = self.released_terminal_message(ws_idx, pane_id) {
+                return encode_error(id, crate::app::terminal_release::TERMINAL_RELEASED, message);
+            }
             return pane_not_found(id, &params.pane_id);
         };
         let Some(tab_idx) = self
@@ -2019,6 +2042,10 @@ impl App {
             return pane_not_found(id, &params.pane_id);
         };
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
+            // Fork (suspended release): typing into a released pane is refused.
+            if let Some(message) = self.released_terminal_message(ws_idx, pane_id) {
+                return encode_error(id, crate::app::terminal_release::TERMINAL_RELEASED, message);
+            }
             return pane_not_found(id, &params.pane_id);
         };
         if let Err(err) = runtime.try_send_bytes(Bytes::from(params.text)) {
@@ -2043,6 +2070,10 @@ impl App {
             return pane_not_found(id, &params.pane_id);
         };
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
+            // Fork (suspended release): typing into a released pane is refused.
+            if let Some(message) = self.released_terminal_message(ws_idx, pane_id) {
+                return encode_error(id, crate::app::terminal_release::TERMINAL_RELEASED, message);
+            }
             return pane_not_found(id, &params.pane_id);
         };
         let bytes = match super::super::api_helpers::encode_api_input(
@@ -2160,6 +2191,10 @@ impl App {
             return pane_not_found(id, &params.pane_id);
         };
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
+            // Fork (suspended release): typing into a released pane is refused.
+            if let Some(message) = self.released_terminal_message(ws_idx, pane_id) {
+                return encode_error(id, crate::app::terminal_release::TERMINAL_RELEASED, message);
+            }
             return pane_not_found(id, &params.pane_id);
         };
         let encoded_keys = match encode_api_keys(runtime, &params.keys) {

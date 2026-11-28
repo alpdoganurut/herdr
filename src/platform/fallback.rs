@@ -235,6 +235,21 @@ pub fn session_processes(_child_pid: u32) -> Vec<u32> {
 /// Unsupported platform stub.
 pub fn signal_processes(_pids: &[u32], _signal: Signal) {}
 
+/// Unsupported platform stub (fork, suspended release).
+pub(crate) fn session_process_counts(_leaders: &[u32]) -> std::collections::HashMap<u32, usize> {
+    std::collections::HashMap::new()
+}
+
+/// Unsupported platform stub (fork, suspended release).
+pub(crate) fn pty_exhausted_errno(_code: i32) -> bool {
+    false
+}
+
+/// Unsupported platform stub (fork, suspended release).
+pub(crate) fn pty_limit() -> Option<super::PtyLimit> {
+    None
+}
+
 /// Unsupported platform stub.
 pub fn signal_process_group(_process_group_id: u32, _signal: Signal) {}
 

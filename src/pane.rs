@@ -2020,6 +2020,12 @@ fn truncate_handoff_history(history: String, max_bytes: usize) -> String {
     history[start..].to_owned()
 }
 
+/// Fork (suspended release): the shell a new pane runs for the configured
+/// `default_shell` (the configured one, else `$SHELL`, else the platform's).
+pub(crate) fn configured_pane_shell(configured_shell: &str) -> String {
+    pane_shell(configured_shell)
+}
+
 fn pane_shell(configured_shell: &str) -> String {
     pane_shell_from(configured_shell, std::env::var("SHELL").ok())
 }

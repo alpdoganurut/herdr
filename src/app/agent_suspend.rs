@@ -28,9 +28,6 @@ pub(crate) const SUSPEND_GRACEFUL_EXIT_GRACE: Duration = Duration::from_secs(5);
 /// How long a signaled foreground job gets before the next escalation step:
 /// `SIGTERM` after the graceful grace, then `SIGKILL` after this much more.
 pub(crate) const SUSPEND_SIGNAL_ESCALATION_GRACE: Duration = Duration::from_secs(2);
-/// Terminal size used for a relaunch when the pane has no runtime and no
-/// computed geometry yet; the next resize corrects it.
-const FALLBACK_RELAUNCH_SIZE: (u16, u16) = (24, 80);
 /// How long an `agent.restart` waits for the observed exit and an available
 /// shell prompt before it gives up and leaves the agent suspended. Covers the
 /// whole exit escalation (graceful grace, `SIGTERM`, `SIGKILL`) with room for
@@ -130,6 +127,34 @@ pub(super) enum AgentActivateError {
     ExitPending(String),
     InvalidArgument,
     InputFailed(String),
+    /// Fork (suspended release): the released pane could not get a terminal
+    /// again (`reason` is readable: no pseudo-terminal left, the shell
+    /// failed); the agent stays suspended and a retry may succeed.
+    TerminalUnavailable {
+        target: String,
+        reason: String,
+    },
+    /// Fork (suspended release): the released pane's directory is gone and
+    /// could not be recreated; the agent stays suspended.
+    CwdUnavailable {
+        target: String,
+        cwd: String,
+    },
+}
+
+impl AgentActivateError {
+    /// Fork (suspended release): the activation may succeed later as is
+    /// (the exit is still pending, the shell is busy, no terminal could be
+    /// had yet, the directory may come back); a wake or a restart retries.
+    pub(super) fn retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::ExitPending(_)
+                | Self::PaneNotAvailable(_)
+                | Self::TerminalUnavailable { .. }
+                | Self::CwdUnavailable { .. }
+        )
+    }
 }
 
 /// The parked agent's pids in the pane's foreground job, as the escalation
@@ -839,9 +864,9 @@ impl App {
                     );
                     changed = true;
                 }
-                Err(
-                    AgentActivateError::ExitPending(_) | AgentActivateError::PaneNotAvailable(_),
-                ) => {
+                // Fork (suspended release): a terminal that could not be had
+                // yet is retried like a shell that is not ready.
+                Err(err) if err.retryable() => {
                     if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
                         terminal.defer_suspended_agent_resume(now + RESTART_RESUME_POLL_INTERVAL);
                     }
@@ -1013,6 +1038,7 @@ impl App {
             return Err(AgentActivateError::NotSuspended(target.to_string()));
         };
         let kind = crate::detect::parse_agent_label(&record.agent);
+        let record_session = record.session.clone();
         // Fork (restart screen): what the relaunch shows until it is detected.
         let resume_kind = if record.resume_pending().is_some() {
             crate::terminal::AgentResumeKind::Restart
@@ -1078,27 +1104,58 @@ impl App {
                 terminal.set_persisted_agent_session(record.session);
             }
         } else {
-            let (rows, cols) = self
-                .state
-                .view
-                .pane_infos
-                .iter()
-                .find(|info| info.id == resolved.pane_id)
-                .map(|info| (info.inner_rect.height, info.inner_rect.width))
-                .filter(|(rows, cols)| *rows > 0 && *cols > 0)
-                .unwrap_or(FALLBACK_RELAUNCH_SIZE);
+            // Fork (suspended release): a released pane gets a new shell
+            // first; only once it runs is the record taken (a failure keeps
+            // the agent suspended). The resume line waits for the new
+            // shell's line editor (src/app/launch_gate.rs).
+            let shell_name = crate::pane::configured_pane_shell(&self.state.default_shell);
+            let argv = self.herdr_launch_argv(&plan.agent, plan.argv.clone());
+            let command = crate::platform::interactive_shell_command(&argv, &shell_name)
+                .ok_or(AgentActivateError::InvalidArgument)?;
+            let mut line = self.short_launch_line(command, &shell_name);
+            line.push('\r');
+            self.reacquire_terminal(target, resolved.ws_idx, resolved.pane_id, &terminal_id)?;
+            self.restore_agent_transcript_before_resume(&record_session);
+            let now = Instant::now();
             let terminal = self
                 .state
                 .terminals
                 .get_mut(&terminal_id)
                 .ok_or_else(not_found)?;
             let record = terminal.take_suspended_agent().ok_or_else(not_found)?;
-            terminal.pending_agent_resume_plan = Some(plan);
-            terminal.set_persisted_agent_session(record.session);
-            if let Some((name, kind)) = record.name.zip(kind) {
-                terminal.restore_managed_agent(name, kind);
+            let managed = record.name.clone().zip(kind);
+            if let Some((name, kind)) = managed.clone() {
+                terminal.begin_managed_agent(
+                    name,
+                    kind,
+                    now,
+                    AGENT_START_SETTLE_DELAY,
+                    DEFAULT_AGENT_START_TIMEOUT,
+                );
             }
-            self.start_pending_agent_resume_for_terminal(&terminal_id, rows, cols, true);
+            if let Err(err) = self.type_launch_when_ready(&terminal_id, line.into_bytes(), now) {
+                // The new shell stays (shutting it down would close the
+                // pane on its exit); the agent stays suspended.
+                if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
+                    if managed.is_some() {
+                        terminal.clear_agent_name();
+                    }
+                    let (suspended_by, auto) = (record.suspended_by.clone(), record.auto);
+                    terminal.restore_suspended_agent(record.agent, record.name, record.session);
+                    if let Some(restored) = terminal.suspended_agent.as_mut() {
+                        restored.suspended_by = suspended_by;
+                        restored.auto = auto;
+                    }
+                }
+                return Err(AgentActivateError::InputFailed(err));
+            }
+            if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
+                if managed.is_some() {
+                    terminal.set_managed_agent_launch_session(record.session);
+                } else {
+                    terminal.set_persisted_agent_session(record.session);
+                }
+            }
         }
 
         self.state.mark_session_dirty();
@@ -1603,6 +1660,21 @@ impl App {
             AgentActivateError::InputFailed(message) => crate::api::schema::ErrorBody {
                 code: "agent_activate_input_failed".into(),
                 message,
+            },
+            // Fork (suspended release).
+            AgentActivateError::TerminalUnavailable { target, reason } => {
+                crate::api::schema::ErrorBody {
+                    code: "terminal_unavailable".into(),
+                    message: format!(
+                        "could not start a terminal for suspended agent {target}: {reason}; it stays suspended, try again"
+                    ),
+                }
+            }
+            AgentActivateError::CwdUnavailable { target, cwd } => crate::api::schema::ErrorBody {
+                code: "cwd_unavailable".into(),
+                message: format!(
+                    "the directory {cwd} of suspended agent {target} is gone and could not be recreated; it stays suspended"
+                ),
             },
         }
     }
@@ -2203,35 +2275,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn activate_without_a_runtime_uses_the_pending_resume_path() {
-        let mut app = test_app();
-        let terminal_id = root_terminal_id(&app);
-        app.state
-            .terminals
-            .get_mut(&terminal_id)
-            .unwrap()
-            .restore_suspended_agent(
-                "claude".into(),
-                Some("reviewer".into()),
-                claude_session("claude-session"),
-            );
-        assert_eq!(agent_status(&mut app, "reviewer"), AgentStatus::Suspended);
-        app.state.default_shell = "__herdr_missing_activate_shell__".into();
-
-        let response = activate(&mut app, "reviewer");
-        assert_eq!(response["result"]["type"], "agent_activated", "{response}");
-        let terminal = &app.state.terminals[&terminal_id];
-        assert!(terminal.suspended_agent.is_none());
-        assert!(
-            terminal.pending_agent_resume_plan.is_none(),
-            "the plan was consumed by the deferred resume attempt"
-        );
-        assert!(
-            terminal.restore_error.is_some(),
-            "a failed shell spawn surfaces as a restore error like any deferred resume"
-        );
-    }
+    // Fork (suspended release): activation of a pane without a runtime is
+    // covered in src/app/terminal_release.rs.
 
     #[tokio::test]
     async fn suspended_exit_never_notifies_or_marks_the_pane_unseen() {
@@ -3280,7 +3325,10 @@ mod tests {
             .get_mut(&terminal_id)
             .unwrap()
             .restore_suspended_agent("claude".into(), Some("reviewer".into()), session);
-        app.state.default_shell = "__herdr_missing_activate_shell__".into();
+        // Fork (suspended release): the released pane gets a real shell; the
+        // resume line waits in the launch gate.
+        app.state.default_shell = "/bin/sh".into();
+        app.coordinator.assume_shell_starting = true;
         let response = activate(&mut app, "reviewer");
         assert_eq!(response["result"]["type"], "agent_activated", "{response}");
         app

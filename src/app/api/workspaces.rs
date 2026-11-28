@@ -80,7 +80,12 @@ impl App {
                         .expect("new workspace should produce a complete create response"),
                 )
             }
-            Err(err) => encode_error(id, "workspace_create_failed", err.to_string()),
+            // Fork (suspended release): out of terminals reads as such.
+            Err(err) => encode_error(
+                id,
+                "workspace_create_failed",
+                self.describe_spawn_error(&err),
+            ),
         }
     }
 

@@ -20,6 +20,10 @@ mod writer;
 
 pub use self::io::{clear_history, load, load_history};
 pub use self::restore::restore;
+// Fork (suspended release): restores that give suspended panes no shell.
+#[cfg(unix)]
+pub(crate) use self::restore::restore_handoff_releasing_suspended;
+pub(crate) use self::restore::restore_releasing_suspended;
 pub(crate) use self::restore::restored_worktree_space_membership;
 #[cfg(unix)]
 pub use self::restore::{handoff_pane_aliases, restore_handoff};

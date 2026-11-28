@@ -234,7 +234,8 @@ async fn forced_suspend_is_the_client_shells_alone() {
 /// A suspended pane survives capture, the session.json round trip and a
 /// restore with `resume_agents_on_restore` on as a parked pane: no resume
 /// plan, the record and name kept, reported as suspended to clients, and
-/// captured as suspended again.
+/// captured as suspended again. Fork (suspended release): with
+/// `[agents] release_suspended_terminals` (the default) it gets no shell.
 #[tokio::test]
 async fn session_restore_keeps_a_suspended_pane_parked() {
     let (mut server, _rx) = server_with_claude(Some(SESSION_ID));
@@ -258,7 +259,12 @@ async fn session_restore_keeps_a_suspended_pane_parked() {
     assert!(saved.suspended_agent.is_some(), "captured as suspended");
 
     let (events, _events_rx) = tokio::sync::mpsc::channel(32);
-    let (workspaces, terminals, runtimes) = crate::persist::restore(
+    assert!(
+        crate::config::Config::default()
+            .agents
+            .release_suspended_terminals
+    );
+    let (workspaces, terminals, runtimes) = crate::persist::restore_releasing_suspended(
         &snapshot,
         None,
         24,
@@ -287,6 +293,11 @@ async fn session_restore_keeps_a_suspended_pane_parked() {
     assert_eq!(record.session.session_ref.value, SESSION_ID);
     assert!(record.exit_observed());
     assert_eq!(terminal.agent_name.as_deref(), Some(AGENT_NAME));
+    assert!(
+        !runtimes.contains_key(&terminal_id),
+        "a suspended pane is restored without a shell or PTY"
+    );
+    assert!(runtimes.is_empty());
 
     let mut restored = test_headless_server();
     restored.app.state.workspaces = workspaces;

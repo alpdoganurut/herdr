@@ -2069,7 +2069,7 @@ impl App {
                 super::typing_guard::runtime_typing_block(None, runtime, now).is_some()
             });
         let outcome = if typing {
-            Err((false, false, USER_TYPING_WAKE_REASON.to_string()))
+            Err((false, false, true, USER_TYPING_WAKE_REASON.to_string()))
         } else {
             self.activate_agent(&pane).map_err(|err| {
                 let exiting = matches!(
@@ -2080,9 +2080,12 @@ impl App {
                     err,
                     super::agent_suspend::AgentActivateError::PaneNotAvailable(_)
                 );
+                // Fork (suspended release): no terminal yet is retried too.
+                let retryable = err.retryable();
                 (
                     exiting,
                     no_shell,
+                    retryable,
                     self.agent_activate_error_body(err).message,
                 )
             })
@@ -2098,11 +2101,11 @@ impl App {
                 );
                 Some(WAKING_REASON.to_string())
             }
-            Err((exiting, no_shell, reason)) => {
+            Err((exiting, no_shell, retryable, reason)) => {
                 // Fork (restart screen): a wake still waiting on the exit,
-                // the shell or the user's typing shows the pane waking (the
-                // queue pass retries it); any other failure gave up.
-                let retrying = typing || exiting || no_shell;
+                // the shell, a terminal or the user's typing shows the pane
+                // waking (the queue pass retries it); any other failure gave up.
+                let retrying = typing || retryable;
                 if let Some(terminal) = self.state.terminals.get_mut(target.terminal_id.as_str()) {
                     let changed = if retrying {
                         terminal.mark_suspended_agent_waking(now, now + WAKE_MARK_TTL)

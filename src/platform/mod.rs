@@ -194,6 +194,19 @@ pub(crate) fn local_stream_peer_description(_stream: &crate::ipc::LocalStream) -
     None
 }
 
+/// Fork (suspended release): the OS cap on pseudo-terminals, for the "out
+/// of terminals" message (src/pty/exhausted.rs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PtyLimit {
+    /// The OS, as people name it (`macOS`, `Linux`).
+    pub(crate) os: &'static str,
+    pub(crate) max: u32,
+    /// The setting that holds it (`kern.tty.ptmx_max`).
+    pub(crate) setting: &'static str,
+    /// A command that raises it.
+    pub(crate) raise_command: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
     Hangup,
