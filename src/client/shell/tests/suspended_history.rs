@@ -363,20 +363,30 @@ fn without_a_history_the_card_says_why_and_keeps_the_button() {
     );
     assert!(text.contains("▸ Activate"), "{text}");
     assert!(state.visible_endpoint_notice.is_none(), "never a notice");
-    let button = activate_hit(&state);
-    assert_eq!(
-        activations(&press(&mut state, button.x + 1, button.y)),
-        ["pane_1"]
-    );
     // Asked again only after a while.
     let mut outcome = ClientShellInput::default();
     state.tick_suspended_history(std::time::Instant::now(), &mut outcome);
     assert!(history_requests(&outcome).is_empty());
-    state.tick_suspended_history(
-        std::time::Instant::now() + std::time::Duration::from_secs(61),
-        &mut outcome,
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(61);
+    state.tick_suspended_history(later, &mut outcome);
+    let requests = history_requests(&outcome);
+    assert_eq!(requests.len(), 1);
+    // Never ahead of another command on the wire: the retry waits.
+    state.handle_endpoint_result(
+        "boot-1",
+        &requests[0],
+        Ok(ResponseResult::AgentHistory {
+            history: short_history(),
+        }),
     );
-    assert_eq!(history_requests(&outcome).len(), 1);
+    let button = {
+        pane_text(&mut state);
+        activate_hit(&state)
+    };
+    assert_eq!(
+        activations(&press(&mut state, button.x + 1, button.y)),
+        ["pane_1"]
+    );
 }
 
 #[test]
@@ -460,4 +470,22 @@ fn a_narrow_pane_keeps_the_short_box_and_hints() {
     assert!(text.contains("▸ Activate"), "{text}");
     assert!(text.contains("↑↓ wheel"), "{text}");
     assert!(text.contains("2 of 2"), "{text}");
+}
+
+#[test]
+fn without_a_suspend_time_the_view_says_last_active() {
+    let mut state = parked_state(tabs_config());
+    let mut reply = short_history();
+    reply.suspended_since_unix_ms = None;
+    load(
+        &mut state,
+        Ok(ResponseResult::AgentHistory { history: reply }),
+    );
+    let text = pane_text(&mut state);
+    assert!(text.contains("❯ last active 2h ago"), "{text}");
+    assert!(
+        text.contains("── last active 2h ago · claude session"),
+        "{text}"
+    );
+    assert!(!text.contains("exited"), "{text}");
 }

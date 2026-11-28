@@ -11,6 +11,8 @@ mod surface_delta_tests;
 #[path = "surface_interest.rs"]
 mod surface_interest_tests;
 // fork: smoke tests run by name in the sync gate (FORK.md section 10).
+#[path = "agent_history_smoke.rs"]
+mod agent_history_smoke;
 #[path = "agent_notices_smoke.rs"]
 mod agent_notices_smoke;
 #[path = "agents_model_smoke.rs"]

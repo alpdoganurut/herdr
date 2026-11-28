@@ -214,7 +214,11 @@ impl ClientShellState {
                 target: pane_id.clone(),
                 limit: None,
             });
-            if !self.endpoint_is_online(&self.active_endpoint_id) {
+            // Background read: never ahead of a command already on the wire
+            // (the endpoint lane serializes them; the user's go first).
+            if !self.endpoint_is_online(&self.active_endpoint_id)
+                || !self.pending_requests.is_empty()
+            {
                 continue;
             }
             if !self.supports_endpoint_method(&method) {
@@ -606,6 +610,7 @@ impl ClientShellState {
                 kind,
                 cwd,
                 ago: ago.as_deref(),
+                exited: history.suspended_since_unix_ms.is_some(),
             },
             &mut hits,
         );
@@ -802,8 +807,11 @@ impl ClientShellState {
             _ if narrow => (format!("{icon} suspended"), palette.overlay1),
             _ => (
                 match text.ago {
-                    Some(ago) => {
+                    Some(ago) if text.exited => {
                         format!("❯ agent exited {ago} — Activate to continue this conversation")
+                    }
+                    Some(ago) => {
+                        format!("❯ last active {ago} — Activate to continue this conversation")
                     }
                     None => "❯ suspended — Activate to continue this conversation".to_string(),
                 },
@@ -861,6 +869,8 @@ struct BoxText<'a> {
     kind: &'a str,
     cwd: &'a str,
     ago: Option<&'a str>,
+    /// `ago` is the suspend time (else the transcript's last write).
+    exited: bool,
 }
 
 /// The card's reason for an `agent.history` refusal.

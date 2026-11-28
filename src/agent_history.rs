@@ -307,7 +307,12 @@ fn build_entries(events: &[&Event]) -> Vec<AgentHistoryEntry> {
                 if let Some(id) = id {
                     calls.insert(id.as_str(), (index, entry.tools.len()));
                 }
-                entry.tools.push(tool.clone());
+                let mut tool = tool.clone();
+                tool.name = without_controls(&tool.name).replace('\n', " ");
+                tool.detail = tool
+                    .detail
+                    .map(|detail| without_controls(&detail).replace('\n', " "));
+                entry.tools.push(tool);
             }
             Event::Result { id, outcome } => {
                 let Some(&(entry, tool)) = calls.get(id.as_str()) else {
@@ -345,10 +350,31 @@ fn new_entry(role: AgentHistoryRole, at: Option<u64>) -> AgentHistoryEntry {
     }
 }
 
+/// `text` without control characters (escape sequences, BEL, CR, C1,
+/// DEL), which would reach a terminal as-is: tabs become spaces, line
+/// breaks stay.
+fn without_controls(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(|ch| ch.is_control() && ch != '\n') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(
+        text.chars()
+            .filter_map(|ch| match ch {
+                '\n' => Some('\n'),
+                '\t' => Some(' '),
+                ch if ch.is_control() => None,
+                ch => Some(ch),
+            })
+            .collect(),
+    )
+}
+
 fn append_text(entry: &mut AgentHistoryEntry, text: &str) {
     if entry.text_truncated {
         return;
     }
+    let text = without_controls(text);
+    let text = text.as_ref();
     if !entry.text.is_empty() {
         entry.text.push_str("\n\n");
     }
@@ -723,29 +749,42 @@ fn tag_body<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     Some(&text[start..end])
 }
 
-/// Text that opens with a `<tag…>` and closes with a `</tag>` (harness
-/// markup, not a person's words).
+/// The markup tags harnesses wrap their own text in (task results, hook
+/// output, local command output, environment context). A user's own
+/// markup (`<pasted_content>`, HTML) is kept.
+const HARNESS_TAGS: &[&str] = &[
+    "task-notification",
+    "system-reminder",
+    "local-command-stdout",
+    "local-command-stderr",
+    "local-command-caveat",
+    "bash-input",
+    "bash-stdout",
+    "bash-stderr",
+    "command-message",
+    "command-name",
+    "command-args",
+    "user-prompt-submit-hook",
+    "ide_opened_file",
+    "ide_selection",
+    "ide_diagnostics",
+    "environment_context",
+    "user_instructions",
+    "turn_aborted",
+    "subagent_notification",
+];
+
+/// Text that opens with a harness tag ([`HARNESS_TAGS`]) and closes with
+/// a `</tag>`: harness text, not a person's words.
 fn wrapped_in_markup(text: &str) -> bool {
-    let is_name = |name: &str| {
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    };
     let Some(rest) = text.strip_prefix('<') else {
         return false;
     };
-    let open_end = rest.find(['>', ' ']).unwrap_or(rest.len());
-    if !is_name(&rest[..open_end]) {
+    let open_end = rest.find(['>', ' ', '\n']).unwrap_or(rest.len());
+    if !HARNESS_TAGS.contains(&&rest[..open_end]) {
         return false;
     }
-    let Some(head) = text.strip_suffix('>') else {
-        return false;
-    };
-    let Some(close_start) = head.rfind("</") else {
-        return false;
-    };
-    is_name(&head[close_start + 2..])
+    text.trim_end().ends_with('>') && text.contains("</")
 }
 
 fn parse_codex(value: &serde_json::Value) -> Vec<Event> {

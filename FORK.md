@@ -437,6 +437,7 @@ src/app/agent_history.rs
 src/app/agent_history/tests.rs
 src/client/shell/suspended_history.rs
 src/client/shell/tests/suspended_history.rs
+src/server/headless/tests/agent_history_smoke.rs
 src/agent_handoff.rs
 src/agent_handoff/files.rs
 src/agent_handoff/tests.rs
@@ -2137,7 +2138,7 @@ src/server/headless/notifications.rs  additive: suspended release: the take_rele
 
 src/api/schema.rs  additive: suspended history: `pub mod agent_history;` directly before `pub mod agent_messages;` (no `pub use`); the AgentHistory row directly after agent.restart_force's
 src/api/schema/response.rs  additive: suspended history: ResponseResult::AgentHistory directly before AgentTranscripts
-src/api/schema/tests.rs  additive: suspended history: agent_history::method::HISTORY first in fork_method_constants_match_the_operations_table's list
+src/api/schema/tests.rs  additive: suspended history: agent_history::method::HISTORY directly before agent_notices::method::NOTIFY in fork_method_constants_match_the_operations_table's list
 src/server/client_commands.rs  additive: suspended history: the agent.history digest assert directly after agent.restart_force's; the length assert reads 104
 src/app/api.rs  additive: suspended history: the Method::AgentHistory invalid_request arm directly before AgentTranscripts'
 src/app/api/responses.rs  additive: suspended history: encode_error_body is pub(in crate::app) (src/app/agent_history.rs answers from its thread)
@@ -2149,6 +2150,7 @@ src/client/shell.rs  additive: suspended history: `mod suspended_history;` direc
 src/client/shell/state.rs  additive: suspended history: PendingEndpointKind::SuspendedHistory directly after ContextMenuSession; ClientShellState.suspended_history directly after suspended_pane_ids (struct and new())
 src/client/shell/worktrees.rs  additive: suspended history: PendingEndpointKind::SuspendedHistory { .. } in the exhaustive error arm directly after ContextMenuSession { .. }
 src/client/shell/tests/mod.rs  additive: suspended history: `mod suspended_history;` directly after `mod sticky_notifications;`
+src/server/headless/tests/mod.rs  additive: suspended history: `#[path = "agent_history_smoke.rs"] mod agent_history_smoke;` directly before agent_notices_smoke's #[path] line
 src/client/mod.rs  additive: suspended history: shell.tick_suspended_history(now, &mut outcome) directly after tick_teams
 docs/next/website/src/content/docs/socket-api.mdx  additive: suspended history: `agent.history` in the Agent row directly before `agent.transcripts`; its paragraph directly before agent.transcripts'
 docs/next/website/src/content/docs/configuration.mdx  additive: suspended history: the tabs-layout paragraph's suspended-pane sentence describes the history view (replaces the card sentence)
@@ -3919,6 +3921,7 @@ client::shell::tests::suspended_history::activate_click_activates_and_typing_nev
 app::agent_history::tests::a_suspended_agent_answers_with_its_transcript_tail
 agent_history::tests::tail_reads_across_chunk_boundaries_match_a_whole_read
 coordinator::mcp::tests::reading_a_suspended_agent_returns_its_transcript_history
+server::headless::tests::agent_history_smoke::fork_smoke_agent_history_is_answered_off_the_loop_for_a_suspended_agent
 ## 11. Fork changelog (moved out of docs/next/CHANGELOG.md)
 A user-facing feature or fix that changes what herdr+ offers also updates the showcase page `docs/fork/herdr-plus.html` (self-contained, no network resources, no personal data; mockups follow the current code), in the same change.
 ### Added

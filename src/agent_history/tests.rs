@@ -141,12 +141,19 @@ fn claude_skips_meta_sidechain_harness_and_synthetic_lines() {
         synthetic,
         api_error,
         claude_user("<b>bold</b> is fine inside a sentence", 0),
+        claude_user("<pasted_content>a paste</pasted_content>", 0),
+        claude_user("red \u{1b}[31mtext\u{7}\r\tdone", 0),
     ];
     let entries = read(ContextAgent::Claude, &lines, 30, CHUNK_BYTES).entries;
     let texts: Vec<&str> = entries.iter().map(|entry| entry.text.as_str()).collect();
     assert_eq!(
         texts,
-        ["/leap:plan do it", "<b>bold</b> is fine inside a sentence"]
+        [
+            "/leap:plan do it",
+            "<b>bold</b> is fine inside a sentence",
+            "<pasted_content>a paste</pasted_content>",
+            "red [31mtext done",
+        ]
     );
 }
 
@@ -452,4 +459,20 @@ fn codex_exec_patches_count_their_lines() {
         tool_line(&entries[0].tools[0]),
         "✎ apply_patch  src/a.rs  +2 −1"
     );
+}
+
+#[test]
+fn tool_details_lose_control_characters() {
+    let lines = vec![
+        claude_user("go", 0),
+        claude_tool_use(
+            "m1",
+            "c1",
+            "Bash",
+            json!({"command": "printf '\u{1b}]52;c;x\u{7}'"}),
+        ),
+    ];
+    let entries = read(ContextAgent::Claude, &lines, 30, CHUNK_BYTES).entries;
+    let detail = entries[1].tools[0].detail.as_deref().unwrap();
+    assert!(!detail.chars().any(char::is_control), "{detail:?}");
 }

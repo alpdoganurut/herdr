@@ -1177,16 +1177,36 @@ impl<A: Api> Session<A> {
         // Fork (suspended history): a suspended agent has no screen worth
         // reading; its last messages come from its own transcript.
         let messages = u64_arg(args, "messages")?;
+        let mut history_error = None;
         if let Some(pane) = self
             .find(caller, &target)
             .ok()
             .and_then(|found| found.pane)
             .filter(|pane| pane.suspended)
         {
-            if let Some(reply) = self.read_suspended_history(&target, &pane, messages) {
-                return Ok(reply);
+            match self.read_suspended_history(&target, &pane, messages) {
+                Ok(reply) => return Ok(reply),
+                Err(error) => history_error = Some(error),
             }
         }
+        let screen = self.read_screen(caller, &target, args);
+        match (screen, history_error) {
+            // A released terminal has no screen either: say why there is no
+            // history instead.
+            // A bad argument is still the caller's to fix.
+            (Err(screen), Some(error))
+                if screen.code != "invalid_request"
+                    && !matches!(error.code.as_str(), "unknown_method" | "invalid_request") =>
+            {
+                Err(error)
+            }
+            (screen, _) => screen,
+        }
+    }
+
+    /// The pane's screen as agents_read returns it.
+    fn read_screen(&self, caller: &Caller, target: &str, args: &Value) -> ToolResult {
+        let target = target.to_string();
         let lines = u64_arg(args, "lines")?
             .unwrap_or(READ_DEFAULT_LINES)
             .clamp(1, READ_MAX_LINES);
@@ -1232,25 +1252,22 @@ impl<A: Api> Session<A> {
     }
 
     /// Fork (suspended history): a suspended agent's last messages from its
-    /// transcript (`agent.history`). `None` (read the screen instead) when
-    /// the server has no history for it or does not know the method.
+    /// transcript (`agent.history`). An error (no session, no transcript, an
+    /// older server) makes agents_read read the screen instead.
     fn read_suspended_history(
         &self,
         target: &str,
         pane: &AgentsPaneInfo,
         messages: Option<u64>,
-    ) -> Option<Reply> {
+    ) -> Result<Reply, ApiError> {
         let limit = messages
             .unwrap_or(u64::from(HISTORY_DEFAULT))
             .clamp(1, u64::from(HISTORY_MAX)) as u32;
-        let result = self
-            .api
-            .call(Method::AgentHistory(AgentHistoryParams {
-                target: pane.pane_id.clone(),
-                limit: Some(limit),
-            }))
-            .ok()?;
-        let history: AgentHistoryInfo = typed(result, "history").ok()?;
+        let result = self.api.call(Method::AgentHistory(AgentHistoryParams {
+            target: pane.pane_id.clone(),
+            limit: Some(limit),
+        }))?;
+        let history: AgentHistoryInfo = typed(result, "history")?;
         let now = history.server_now_unix_ms;
         let age = |at: u64| crate::agent_history::compact_age(now.saturating_sub(at));
         let since = match (
@@ -1282,7 +1299,7 @@ impl<A: Api> Session<A> {
             &body,
             MAX_OUTPUT_BYTES.saturating_sub(HEADER_RESERVE + head.len() + 1),
         );
-        Some(Reply::new(
+        Ok(Reply::new(
             format!("{head}\n{body}"),
             json!({
                 "pane_id": history.pane_id,
@@ -4984,11 +5001,33 @@ mod tests {
         };
         assert_eq!(params.limit, Some(30), "the default");
 
+        // A released terminal has no screen either: the reason is the history's.
+        world.queue(
+            "agent.history",
+            Err(ApiError::new(
+                "no_session",
+                "no history: herdr has no session id",
+            )),
+        );
+        world.queue(
+            "agents.read",
+            Err(ApiError::new(
+                "terminal_released",
+                "the terminal was released",
+            )),
+        );
+        let out = call(&mut s, "agents_read", json!({ "target": "reviewer" }));
+        assert!(
+            out.is_error && out.text.contains("no_session"),
+            "{}",
+            out.text
+        );
+
         // A live agent reads its screen only.
         world.set("w3:p2", |reviewer| reviewer.status = "idle".into());
         let out = call(&mut s, "agents_read", json!({ "target": "reviewer" }));
         assert!(out.text.contains("untrusted screen text"), "{}", out.text);
-        assert_eq!(world.calls_of("agent.history").len(), 2);
+        assert_eq!(world.calls_of("agent.history").len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
