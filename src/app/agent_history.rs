@@ -147,9 +147,8 @@ impl App {
 /// The worker's part: follow, locate, read. File I/O only.
 pub(crate) fn run_history_job(job: &HistoryJob) -> Result<AgentHistoryInfo, ErrorBody> {
     let session = match job.agent {
-        ContextAgent::Claude => {
-            crate::agent_session_chain::advance(&job.session).unwrap_or_else(|| job.session.clone())
-        }
+        ContextAgent::Claude => crate::agent_session_chain::advance_for_read(&job.session)
+            .unwrap_or_else(|| job.session.clone()),
         ContextAgent::Codex => job.session.clone(),
     };
     let session_id = session.session_ref.value.clone();

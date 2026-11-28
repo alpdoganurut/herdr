@@ -141,6 +141,12 @@ impl HeadlessServer {
                 deferred_worktree.then(|| api_request_id.clone());
             client.shell_deferred_navigation_response = deferred_navigation.then(Vec::new);
         }
+        // Fork (suspended history): a background transcript read keeps the
+        // lane slot and the response waiter but is no user action: no
+        // foreground promotion, no navigation hooks, no state change.
+        if matches!(&request.method, api::schema::Method::AgentHistory(_)) {
+            return self.app.handle_deferred_agent_history(*request, respond_to);
+        }
         let foreground_changed = self.promote_client_to_foreground(client_id);
         foreground_changed
             | self.handle_client_shell_api_request(

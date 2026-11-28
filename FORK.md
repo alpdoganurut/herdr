@@ -2516,6 +2516,7 @@ src/persist/restore.rs  mid-logic: suspended release: restore_tab's released bra
 src/app/api.rs  mid-logic: suspended release: a PaneDied for a released pane (owed or not), or owed while a newer shell runs, returns before the popup, worktree and exit handling (take_released_runtime_exit); an upstream PaneDied consumer added before that point must be skipped for it too
 src/server/headless/notifications.rs  mid-logic: suspended release: the PaneDied arm returns before publish_pane_process_exit_if_agent for an owed exit
 
+src/server/headless/endpoint_requests.rs  mid-logic: suspended history: handle_client_shell_endpoint_request answers agent.history through App::handle_deferred_agent_history directly after the in-flight / response-waiter setup, before promote_client_to_foreground (a background read keeps the lane slot but never takes the foreground or runs the navigation hooks)
 src/client/shell/actions.rs  mid-logic: suspended history: handle_endpoint_result returns complete_suspended_history for PendingEndpointKind::SuspendedHistory directly after the ContextMenuSession return, before any notice
 src/client/shell/input.rs  mid-logic: suspended history: handle_key's press and forwarded-repeat paths offer a pane key to suspended_history_target_key (↑↓ PgUp PgDn Home End scroll a suspended pane's history) before push_pane_key
 src/client/shell/mouse.rs  mid-logic: suspended history: a left press on a locked pane calls suspended_history_press (▸ Activate, expand toggles); the pane wheel arm scrolls a suspended pane's history (suspended_history_wheel) before push_pane_mouse_event
@@ -3922,6 +3923,7 @@ app::agent_history::tests::a_suspended_agent_answers_with_its_transcript_tail
 agent_history::tests::tail_reads_across_chunk_boundaries_match_a_whole_read
 coordinator::mcp::tests::reading_a_suspended_agent_returns_its_transcript_history
 server::headless::tests::agent_history_smoke::fork_smoke_agent_history_is_answered_off_the_loop_for_a_suspended_agent
+server::headless::tests::agent_history_smoke::fork_smoke_a_background_history_read_never_takes_the_foreground
 ## 11. Fork changelog (moved out of docs/next/CHANGELOG.md)
 A user-facing feature or fix that changes what herdr+ offers also updates the showcase page `docs/fork/herdr-plus.html` (self-contained, no network resources, no personal data; mockups follow the current code), in the same change.
 ### Added

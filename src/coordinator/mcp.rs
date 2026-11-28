@@ -4969,7 +4969,7 @@ mod tests {
             out.text
         );
         assert!(
-            out.text.contains("you · 2h 1m ago\n  bump the pin"),
+            out.text.contains("user · 2h 1m ago\n  bump the pin"),
             "{}",
             out.text
         );

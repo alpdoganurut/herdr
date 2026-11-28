@@ -42,6 +42,8 @@ const FOLD_OVER_LINES: usize = 4;
 const FOLDED_LINES: usize = 3;
 /// Below this width the box and the hints take their short forms.
 const NARROW_WIDTH: u16 = 60;
+/// Below this content width a folded message's lead is short (`… +N`).
+const NARROW_FOLD_WIDTH: usize = 30;
 /// Rows below the transcript: the three-row box and the hint row.
 const CHROME_ROWS: u16 = 4;
 
@@ -56,9 +58,14 @@ pub(crate) struct SuspendedHistoryState {
 struct PaneHistory {
     endpoint_id: ClientEndpointId,
     boot_id: String,
-    /// The snapshot agent's `state_change_seq` the read was asked for.
+    /// The snapshot agent's `state_change_seq` the shown phase belongs to
+    /// (a loaded history: the one it was read for).
     seq: u64,
     phase: HistoryPhase,
+    /// A refresh of a loaded history for a newer `seq`: (that seq, when it
+    /// was asked, whether it failed). The shown history and its `seq` stay
+    /// until a refresh succeeds.
+    refresh: Option<(u64, Instant, bool)>,
     /// Lines scrolled up from the newest (0: at the newest).
     scroll: usize,
     expanded: HashSet<usize>,
@@ -80,6 +87,10 @@ enum HistoryPhase {
     Unavailable {
         reason: Option<String>,
         at: Instant,
+        /// Asking again cannot help (no session, an agent without a
+        /// transcript, a server without the method): only a new agent state
+        /// asks again.
+        permanent: bool,
     },
 }
 
@@ -201,9 +212,15 @@ impl ClientShellState {
                     HistoryPhase::Loading { since } => {
                         now.duration_since(*since) >= LOADING_TIMEOUT
                     }
-                    HistoryPhase::Loaded { .. } => view.seq != seq,
-                    HistoryPhase::Unavailable { at, .. } => {
-                        view.seq != seq || now.duration_since(*at) >= RETRY_AFTER
+                    HistoryPhase::Loaded { .. } => {
+                        view.seq != seq
+                            && view.refresh.is_none_or(|(asked, at, failed)| {
+                                let wait = if failed { RETRY_AFTER } else { LOADING_TIMEOUT };
+                                asked != seq || now.duration_since(at) >= wait
+                            })
+                    }
+                    HistoryPhase::Unavailable { at, permanent, .. } => {
+                        view.seq != seq || (!*permanent && now.duration_since(*at) >= RETRY_AFTER)
                     }
                 },
             };
@@ -232,6 +249,7 @@ impl ClientShellState {
                     HistoryPhase::Unavailable {
                         reason: None,
                         at: now,
+                        permanent: true,
                     },
                 );
                 outcome.repaint = true;
@@ -246,9 +264,10 @@ impl ClientShellState {
             ) {
                 let loading = HistoryPhase::Loading { since: now };
                 match self.suspended_history.views.get_mut(&pane_id) {
-                    // A refresh keeps the history shown until it answers.
+                    // A refresh keeps the history (and its seq) shown until
+                    // it succeeds.
                     Some(view) if matches!(view.phase, HistoryPhase::Loaded { .. }) => {
-                        view.seq = seq;
+                        view.refresh = Some((seq, now, false));
                     }
                     _ => self.set_history_phase(&pane_id, &endpoint_id, &boot_id, seq, loading),
                 }
@@ -275,6 +294,7 @@ impl ClientShellState {
                 phase: HistoryPhase::Loading {
                     since: Instant::now(),
                 },
+                refresh: None,
                 scroll: 0,
                 expanded: HashSet::new(),
                 layout: RefCell::new(None),
@@ -282,6 +302,7 @@ impl ClientShellState {
             });
         view.seq = seq;
         view.phase = phase;
+        view.refresh = None;
         view.layout.replace(None);
     }
 
@@ -298,10 +319,20 @@ impl ClientShellState {
         let now = Instant::now();
         match result {
             Ok(crate::api::schema::ResponseResult::AgentHistory { history }) => {
-                let fresh = !matches!(view.phase, HistoryPhase::Loaded { .. });
-                if fresh {
+                let changed = match &view.phase {
+                    HistoryPhase::Loaded { history: shown, .. } => {
+                        entries_key(shown) != entries_key(&history)
+                    }
+                    _ => true,
+                };
+                if changed {
+                    // Folds are by position; a new list keeps none, and the
+                    // view goes back to the newest message.
                     view.scroll = 0;
                     view.expanded.clear();
+                }
+                if let Some((seq, _, _)) = view.refresh.take() {
+                    view.seq = seq;
                 }
                 view.phase = HistoryPhase::Loaded {
                     history: Box::new(history),
@@ -310,6 +341,8 @@ impl ClientShellState {
             }
             Err(error) if error.code.as_deref() == Some("endpoint_cancelled") => {
                 if matches!(view.phase, HistoryPhase::Loaded { .. }) {
+                    // Asked again at the next tick.
+                    view.refresh = None;
                     return (false, Vec::new());
                 }
                 // Due again at the next tick.
@@ -318,18 +351,23 @@ impl ClientShellState {
             }
             Err(error) => {
                 if matches!(view.phase, HistoryPhase::Loaded { .. }) {
-                    // Keep what is shown; a refresh failed.
+                    // Keep what is shown; the refresh is asked again later.
+                    if let Some(refresh) = view.refresh.as_mut() {
+                        *refresh = (refresh.0, now, true);
+                    }
                     return (false, Vec::new());
                 }
                 view.phase = HistoryPhase::Unavailable {
                     reason: Some(unavailable_reason(error.code.as_deref(), &error.message)),
                     at: now,
+                    permanent: is_permanent(error.code.as_deref()),
                 };
             }
             Ok(_) => {
                 view.phase = HistoryPhase::Unavailable {
                     reason: Some("history unavailable: unexpected reply".into()),
                     at: now,
+                    permanent: false,
                 };
             }
         }
@@ -536,11 +574,17 @@ impl ClientShellState {
                     .left
                     .last()
                     .map_or(0, |span| span_width(&span.text) as u16);
-                hits.push(HistoryHit {
-                    pane_id: pane_id.to_string(),
-                    rect: Rect::new(text_left + width - words, y, words, 1),
-                    action: HistoryHitAction::Toggle(entry),
-                });
+                // Only where it was painted: a line cut at the edge has
+                // no button past it.
+                let start = text_left.saturating_add(width.saturating_sub(words));
+                let end = text_left.saturating_add(width).min(text_right);
+                if end > start {
+                    hits.push(HistoryHit {
+                        pane_id: pane_id.to_string(),
+                        rect: Rect::new(start, y, end - start, 1),
+                        action: HistoryHitAction::Toggle(entry),
+                    });
+                }
             }
         }
         // Messages above the viewport.
@@ -873,6 +917,26 @@ struct BoxText<'a> {
     exited: bool,
 }
 
+/// A refusal asking again cannot change while the agent's state is the
+/// same.
+fn is_permanent(code: Option<&str>) -> bool {
+    use crate::api::schema::agent_history::error_code;
+    matches!(
+        code,
+        Some(error_code::NO_SESSION | error_code::HISTORY_UNSUPPORTED)
+    )
+}
+
+/// What identifies a reply's message list: its length and its first and
+/// last message times.
+fn entries_key(history: &AgentHistoryInfo) -> (usize, Option<u64>, Option<u64>) {
+    (
+        history.entries.len(),
+        history.entries.first().and_then(|entry| entry.at_unix_ms),
+        history.entries.last().and_then(|entry| entry.at_unix_ms),
+    )
+}
+
 /// The card's reason for an `agent.history` refusal.
 fn unavailable_reason(code: Option<&str>, message: &str) -> String {
     use crate::api::schema::agent_history::error_code;
@@ -969,7 +1033,11 @@ fn layout_history(
         if body.len() > FOLD_OVER_LINES {
             let (lead, words) = if folded {
                 (
-                    format!("    … {} more lines  ", body.len() - FOLDED_LINES),
+                    if width < NARROW_FOLD_WIDTH {
+                        format!("    … +{}  ", body.len() - FOLDED_LINES)
+                    } else {
+                        format!("    … {} more lines  ", body.len() - FOLDED_LINES)
+                    },
                     "▸ expand",
                 )
             } else {

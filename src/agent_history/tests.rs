@@ -245,7 +245,7 @@ fn codex_rollouts_read_messages_and_tool_calls() {
         codex(
             "response_item",
             json!({"type": "custom_tool_call_output", "call_id": "k1",
-                "output": [{"type": "input_text", "text": "Exit code: 101\nerror[E0425]"}]}),
+                "output": [{"type": "input_text", "text": "Script failed\nWall time 0.1 seconds\nOutput:\n {\"chunk_id\":\"a1\",\"wall_time_seconds\":0.1,\"exit_code\":101,\"original_token_count\":3,\"output\":\"error\"}"}]}),
             2,
         ),
         codex(
@@ -433,7 +433,7 @@ fn plain_rendering_names_roles_ages_and_tools() {
     let text = render_plain(&entries, "claude", T0_MS + 3 * 3_600_000, usize::MAX);
     assert_eq!(
         text,
-        "you · 3h ago\n  hello\n  there\n\nclaude · 2h 59m ago\n  hi\n  ⚙ Read  a.rs\n"
+        "user · 3h ago\n  hello\n  there\n\nclaude · 2h 59m ago\n  hi\n  ⚙ Read  a.rs\n"
     );
 }
 
@@ -475,4 +475,80 @@ fn tool_details_lose_control_characters() {
     let entries = read(ContextAgent::Claude, &lines, 30, CHUNK_BYTES).entries;
     let detail = entries[1].tools[0].detail.as_deref().unwrap();
     assert!(!detail.chars().any(char::is_control), "{detail:?}");
+}
+
+#[test]
+fn the_byte_cap_drops_a_message_that_lost_its_start() {
+    let tool = claude_tool_use("m1", "c1", "Read", json!({"file_path": "a.rs"}));
+    let lines = [
+        claude_user("q1", 0),
+        claude_text("m1", "a1", 1),
+        tool.clone(),
+        claude_user("q2", 2),
+        claude_text("m2", "a2", 3),
+    ];
+    let text = lines.join("\n") + "\n";
+    let len = text.len() as u64;
+    // Room for the tool line of the first reply and the second turn only.
+    let cap = (1 + tool.len() + 1 + lines[3].len() + 1 + lines[4].len() + 1) as u64;
+    let history = read_history_from(
+        &mut Cursor::new(text.into_bytes()),
+        len,
+        ContextAgent::Claude,
+        30,
+        16,
+        cap,
+    )
+    .unwrap();
+    assert!(history.more_before);
+    let texts: Vec<&str> = history
+        .entries
+        .iter()
+        .map(|entry| entry.text.as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        ["q2", "a2"],
+        "no tool-only fragment of the first reply"
+    );
+}
+
+#[test]
+fn harness_and_herdr_text_is_not_the_users() {
+    let lines = vec![
+        claude_user("[Request interrupted by user]", 0),
+        claude_user("[herdr+ message m1 from lead — teammate] do the thing", 0),
+        claude_user(
+            "herdr+ 2 messages: read them with agents_messages id=a,b",
+            0,
+        ),
+        claude_user(
+            "herdr+ message m2 from lead: read it with agents_messages id=m2",
+            0,
+        ),
+        claude_user("herdr+ is a fork, right?", 0),
+    ];
+    let entries = read(ContextAgent::Claude, &lines, 30, CHUNK_BYTES).entries;
+    let texts: Vec<&str> = entries.iter().map(|entry| entry.text.as_str()).collect();
+    assert_eq!(texts, ["herdr+ is a fork, right?"]);
+}
+
+#[test]
+fn only_command_tools_read_exit_codes_and_test_counts() {
+    let lines = vec![
+        claude_user("go", 0),
+        claude_tool_use("m1", "r1", "Read", json!({"file_path": "notes.md"})),
+        claude_result("r1", "3 failed, 9 passed\nexit code: 2", false),
+        claude_tool_use("m1", "g1", "Grep", json!({"pattern": "x"})),
+        claude_result("g1", "no matches", true),
+    ];
+    let entries = read(ContextAgent::Claude, &lines, 30, CHUNK_BYTES).entries;
+    let tools = &entries[1].tools;
+    assert_eq!(tools[0].failed, None, "a file's text is not a test run");
+    assert_eq!(tools[0].result, None);
+    assert_eq!(
+        tool_line(&tools[1]),
+        "⚙ Grep  \"x\"  ✗ error",
+        "is_error holds for any tool"
+    );
 }

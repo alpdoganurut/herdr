@@ -363,30 +363,179 @@ fn without_a_history_the_card_says_why_and_keeps_the_button() {
     );
     assert!(text.contains("▸ Activate"), "{text}");
     assert!(state.visible_endpoint_notice.is_none(), "never a notice");
-    // Asked again only after a while.
+    let button = activate_hit(&state);
+    assert_eq!(
+        activations(&press(&mut state, button.x + 1, button.y)),
+        ["pane_1"]
+    );
+}
+
+fn tick(state: &mut ClientShellState, after_secs: u64) -> Vec<String> {
     let mut outcome = ClientShellInput::default();
-    state.tick_suspended_history(std::time::Instant::now(), &mut outcome);
-    assert!(history_requests(&outcome).is_empty());
-    let later = std::time::Instant::now() + std::time::Duration::from_secs(61);
-    state.tick_suspended_history(later, &mut outcome);
-    let requests = history_requests(&outcome);
-    assert_eq!(requests.len(), 1);
-    // Never ahead of another command on the wire: the retry waits.
+    state.tick_suspended_history(
+        std::time::Instant::now() + std::time::Duration::from_secs(after_secs),
+        &mut outcome,
+    );
+    history_requests(&outcome)
+}
+
+fn bump_seq(state: &mut ClientShellState) {
+    let mut snapshot = state.snapshot.as_deref().unwrap().clone();
+    snapshot.agents[0].state_change_seq += 1;
+    state.set_snapshot(Box::new(snapshot));
+}
+
+fn refused(code: &str) -> Result<ResponseResult, ClientShellEndpointError> {
+    Err(ClientShellEndpointError {
+        code: Some(code.into()),
+        message: format!("{code} message"),
+    })
+}
+
+#[test]
+fn permanent_refusals_ask_again_only_for_a_new_agent_state() {
+    for code in ["no_session", "history_unsupported"] {
+        let mut state = parked_state(tabs_config());
+        load(&mut state, refused(code));
+        assert!(tick(&mut state, 0).is_empty());
+        assert!(
+            tick(&mut state, 3_600).is_empty(),
+            "{code}: never on a timer"
+        );
+        bump_seq(&mut state);
+        assert_eq!(tick(&mut state, 0).len(), 1, "{code}: a new state asks");
+    }
+}
+
+#[test]
+fn a_missing_transcript_is_asked_again_after_a_while() {
+    let mut state = parked_state(tabs_config());
+    load(&mut state, refused("transcript_not_found"));
+    assert!(tick(&mut state, 0).is_empty());
+    assert!(tick(&mut state, 30).is_empty());
+    assert_eq!(tick(&mut state, 61).len(), 1);
+}
+
+#[test]
+fn a_read_waits_for_a_command_already_on_the_wire() {
+    let mut state = parked_state(tabs_config());
+    pane_text(&mut state);
+    // The user's click is in flight: the read waits.
+    let button = activate_hit(&state);
+    assert_eq!(
+        activations(&press(&mut state, button.x + 1, button.y)),
+        ["pane_1"]
+    );
+    assert!(tick(&mut state, 0).is_empty());
+    state.pending_requests.clear();
+    assert_eq!(tick(&mut state, 0).len(), 1);
+}
+
+#[test]
+fn a_cancelled_read_is_asked_again_at_the_next_tick() {
+    let mut state = parked_state(tabs_config());
+    let requests = tick(&mut state, 0);
+    state.handle_endpoint_result("boot-1", &requests[0], refused("endpoint_cancelled"));
+    assert_eq!(tick(&mut state, 0).len(), 1);
+}
+
+#[test]
+fn a_failed_refresh_keeps_the_history_and_retries_later() {
+    let mut state = parked_state(tabs_config());
+    load(
+        &mut state,
+        Ok(ResponseResult::AgentHistory {
+            history: short_history(),
+        }),
+    );
+    bump_seq(&mut state);
+    let requests = tick(&mut state, 0);
+    assert_eq!(requests.len(), 1, "a new state refreshes");
+    assert!(
+        tick(&mut state, 1).is_empty(),
+        "not every tick while it runs"
+    );
+    state.handle_endpoint_result("boot-1", &requests[0], refused("transcript_not_found"));
+    assert!(
+        pane_text(&mut state).contains("can the tab show its last messages?"),
+        "the history stays"
+    );
+    assert!(tick(&mut state, 30).is_empty(), "backs off");
+    let retry = tick(&mut state, 61);
+    assert_eq!(retry.len(), 1, "then asks again");
     state.handle_endpoint_result(
+        "boot-1",
+        &retry[0],
+        Ok(ResponseResult::AgentHistory {
+            history: short_history(),
+        }),
+    );
+    assert!(tick(&mut state, 3_600).is_empty(), "current now");
+}
+
+#[test]
+fn a_refresh_with_other_messages_drops_folds_and_scroll() {
+    let long = (1..=7)
+        .map(|line| format!("line {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let many = |count: usize| {
+        let mut entries: Vec<_> = (0..count)
+            .map(|index| text(AgentHistoryRole::User, &format!("m{index}"), 1))
+            .collect();
+        entries.push(text(AgentHistoryRole::Assistant, &long, 1));
+        history(entries)
+    };
+    let mut state = parked_state(tabs_config());
+    load(
+        &mut state,
+        Ok(ResponseResult::AgentHistory { history: many(8) }),
+    );
+    pane_text(&mut state);
+    let toggle = state
+        .suspended_history_hits()
+        .into_iter()
+        .find(|hit| {
+            matches!(
+                hit.action,
+                super::super::suspended_history::HistoryHitAction::Toggle(_)
+            )
+        })
+        .expect("a toggle");
+    press(&mut state, toggle.rect.x + 1, toggle.rect.y);
+    key(&mut state, KeyCode::Up);
+    assert!(pane_text(&mut state).contains("▴ collapse"));
+    // The click's pane.focus was answered.
+    state.pending_requests.clear();
+    bump_seq(&mut state);
+    let requests = tick(&mut state, 0);
+    state.handle_endpoint_result(
+        "boot-1",
+        &requests[0],
+        Ok(ResponseResult::AgentHistory { history: many(9) }),
+    );
+    assert_eq!(state.suspended_history_scroll("pane_1"), Some(0));
+    assert!(!pane_text(&mut state).contains("▴ collapse"), "folds reset");
+}
+
+#[test]
+fn a_reply_for_a_view_that_is_gone_is_ignored() {
+    let mut state = parked_state(tabs_config());
+    let requests = tick(&mut state, 0);
+    // The agent was activated meanwhile: the view goes.
+    let mut snapshot = state.snapshot.as_deref().unwrap().clone();
+    snapshot.agents[0].agent_status = AgentStatus::Idle;
+    state.set_snapshot(Box::new(snapshot));
+    assert!(tick(&mut state, 0).is_empty());
+    let (repaint, _) = state.handle_endpoint_result(
         "boot-1",
         &requests[0],
         Ok(ResponseResult::AgentHistory {
             history: short_history(),
         }),
     );
-    let button = {
-        pane_text(&mut state);
-        activate_hit(&state)
-    };
-    assert_eq!(
-        activations(&press(&mut state, button.x + 1, button.y)),
-        ["pane_1"]
-    );
+    assert!(!repaint);
+    assert_eq!(state.suspended_history_scroll("pane_1"), None);
 }
 
 #[test]

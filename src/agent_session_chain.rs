@@ -215,14 +215,31 @@ pub fn session_chain(session: &PersistedAgentSession) -> Vec<String> {
 /// The same Claude session advanced to the newest link of its chain (its id
 /// and transcript path), or `None` when there is nothing to advance.
 pub fn advance(session: &PersistedAgentSession) -> Option<PersistedAgentSession> {
+    let next = newest_link(session)?;
+    tracing::info!(
+        from = %session.session_ref.value,
+        to = %next.session_ref.value,
+        "the Claude session was continued in another session; following it"
+    );
+    Some(next)
+}
+
+/// Fork (suspended history): [`advance`] for a read (`agent.history`),
+/// which resumes nothing: logged at debug only.
+pub fn advance_for_read(session: &PersistedAgentSession) -> Option<PersistedAgentSession> {
+    let next = newest_link(session)?;
+    tracing::debug!(
+        from = %session.session_ref.value,
+        to = %next.session_ref.value,
+        "reading the newest session of a continued Claude session"
+    );
+    Some(next)
+}
+
+fn newest_link(session: &PersistedAgentSession) -> Option<PersistedAgentSession> {
     let dir = project_dir(session)?;
     let newest = chain_in(&dir, &session.session_ref.value).pop()?;
     let session_ref = AgentSessionRef::id(newest.clone())?;
-    tracing::info!(
-        from = %session.session_ref.value,
-        to = %newest,
-        "the Claude session was continued in another session; following it"
-    );
     Some(PersistedAgentSession {
         source: session.source.clone(),
         agent: session.agent.clone(),

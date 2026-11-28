@@ -120,9 +120,15 @@ pub fn read_history_from<R: Read + Seek>(
                 });
             }
             if !chunk_done {
+                let stopped_early = lines.stopped_early();
+                // Stopped at the byte cap: the oldest message may have
+                // lost its start (a reply's text before its tool calls).
+                if stopped_early && entries.len() > 1 {
+                    entries.remove(0);
+                }
                 return Ok(HistoryRead {
                     entries,
-                    more_before: lines.stopped_early(),
+                    more_before: stopped_early,
                 });
             }
         }
@@ -266,11 +272,28 @@ impl Event {
 /// What a tool result adds to its call's line.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct ToolOutcome {
+    /// The agent marked the call failed (Claude's `is_error`, Codex's
+    /// `Script failed`): true for any tool.
+    error: bool,
+    /// From the output text (an exit code, a test count): read only for
+    /// command tools ([`COMMAND_TOOLS`]), where it means that.
     failed: Option<bool>,
     result: Option<String>,
     added: Option<u32>,
     removed: Option<u32>,
 }
+
+/// The tools whose output is a command's: only theirs is read for an exit
+/// code or a test count (a file a `Read` shows can say "3 failed").
+const COMMAND_TOOLS: &[&str] = &[
+    "Bash",
+    "shell",
+    "shell_command",
+    "local_shell",
+    "container.exec",
+    "exec",
+    "exec_command",
+];
 
 /// The messages `events` (oldest first) make.
 fn build_entries(events: &[&Event]) -> Vec<AgentHistoryEntry> {
@@ -324,11 +347,16 @@ fn build_entries(events: &[&Event]) -> Vec<AgentHistoryEntry> {
                 else {
                     continue;
                 };
-                if outcome.failed.is_some() {
-                    tool.failed = outcome.failed;
+                if COMMAND_TOOLS.contains(&tool.name.as_str()) {
+                    if outcome.failed.is_some() {
+                        tool.failed = outcome.failed;
+                    }
+                    if outcome.result.is_some() {
+                        tool.result = outcome.result.clone();
+                    }
                 }
-                if outcome.result.is_some() {
-                    tool.result = outcome.result.clone();
+                if outcome.error {
+                    tool.failed = Some(true);
                 }
                 if outcome.added.is_some() || outcome.removed.is_some() {
                     tool.added = outcome.added;
@@ -482,9 +510,7 @@ fn parse_claude(value: &serde_json::Value) -> Vec<Event> {
                             let failed = flag(block, "is_error");
                             let body = block_text(block.get("content"));
                             let mut outcome = summarize_result(&body);
-                            if failed {
-                                outcome.failed = Some(true);
-                            }
+                            outcome.error |= failed;
                             if let Some((added, removed)) = patch {
                                 outcome.added = Some(added);
                                 outcome.removed = Some(removed);
@@ -734,10 +760,28 @@ fn clean_user_text(text: &str) -> Option<String> {
         let line = line.trim();
         return (!line.is_empty()).then(|| line.to_string());
     }
-    if wrapped_in_markup(text) {
+    if wrapped_in_markup(text) || not_the_users_words(text) {
         return None;
     }
     Some(text.to_string())
+}
+
+/// Text typed in by herdr or the harness rather than the user: an
+/// interruption marker, another agent's message as herdr+ delivers it
+/// (`[herdr+ message …]`, `herdr+ N messages: …`, `herdr+ message <id> from
+/// …`). Shown as the user's words it would misattribute them.
+fn not_the_users_words(text: &str) -> bool {
+    if text.starts_with("[Request interrupted") || text.starts_with("[herdr+ ") {
+        return true;
+    }
+    let Some(rest) = text.strip_prefix("herdr+ ") else {
+        return false;
+    };
+    if rest.starts_with("message ") {
+        return true;
+    }
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && rest[digits..].starts_with(" messages")
 }
 
 /// The text between `<tag>` and `</tag>`.
@@ -1030,7 +1074,11 @@ fn js_string_arg(text: &str, key: &str) -> Option<String> {
 fn summarize_result(body: &str) -> ToolOutcome {
     let head = prefix_at_char(body, RESULT_SCAN_BYTES);
     let tail = suffix_at_char(body, RESULT_SCAN_BYTES);
-    let mut outcome = ToolOutcome::default();
+    let mut outcome = ToolOutcome {
+        // Codex's exec tool: the script itself threw.
+        error: body.trim_start().starts_with("Script failed"),
+        ..ToolOutcome::default()
+    };
     if let Some(code) = exit_code(head) {
         outcome.failed = Some(code != 0);
         if code != 0 {
@@ -1154,7 +1202,8 @@ pub fn tool_trailer(tool: &AgentHistoryTool) -> Option<String> {
 }
 
 /// The history as plain text for an agent to read (agents_read): a role
-/// line with the message's age, the text indented two (at most
+/// line (`user`, never "you": the reader is another agent) with the
+/// message's age, the text indented two (at most
 /// `max_text_chars` of it), then its tool lines.
 pub fn render_plain(
     entries: &[AgentHistoryEntry],
@@ -1168,7 +1217,7 @@ pub fn render_plain(
             out.push('\n');
         }
         let role = match entry.role {
-            AgentHistoryRole::User => "you",
+            AgentHistoryRole::User => "user",
             _ => agent,
         };
         out.push_str(role);
