@@ -4594,6 +4594,10 @@ mod tests {
                         .collect();
                     Ok(json!({ "type": "agents_inbox", "messages": messages }))
                 }
+                // Fork (suspended history): no transcript unless queued.
+                Method::AgentHistory(_) => {
+                    Err(ApiError::new("transcript_not_found", "no transcript found"))
+                }
                 other => panic!("unexpected request {other:?}"),
             }
         }

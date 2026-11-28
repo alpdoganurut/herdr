@@ -438,3 +438,18 @@ fn compact_ages() {
     assert_eq!(compact_age(2 * 3_600_000 + 40 * 60_000), "2h 40m");
     assert_eq!(compact_age(3 * 86_400_000), "3d");
 }
+
+#[test]
+fn codex_exec_patches_count_their_lines() {
+    let script = "text(await tools.apply_patch(`*** Begin Patch\n*** Update File: src/a.rs\n@@\n-x\n+y\n+z\n*** End Patch`))";
+    let lines = vec![codex(
+        "response_item",
+        json!({"type": "custom_tool_call", "name": "exec", "call_id": "k", "input": script}),
+        1,
+    )];
+    let entries = read(ContextAgent::Codex, &lines, 30, CHUNK_BYTES).entries;
+    assert_eq!(
+        tool_line(&entries[0].tools[0]),
+        "✎ apply_patch  src/a.rs  +2 −1"
+    );
+}

@@ -354,14 +354,12 @@ fn append_text(entry: &mut AgentHistoryEntry, text: &str) {
     }
     let used = entry.text.chars().count();
     let room = MAX_TEXT_CHARS.saturating_sub(used);
-    let mut taken = 0;
-    for ch in text.chars() {
+    for (taken, ch) in text.chars().enumerate() {
         if taken == room {
             entry.text_truncated = true;
             break;
         }
         entry.text.push(ch);
-        taken += 1;
     }
 }
 
@@ -939,6 +937,10 @@ fn exec_tool(script: &str) -> AgentHistoryTool {
     };
     let name = found.get(1).map_or("exec", |name| name.as_str());
     let rest = found.get(0).map_or("", |whole| &script[whole.end()..]);
+    if name == "apply_patch" {
+        // The patch is the call's (template string) argument.
+        return patch_tool(name, rest);
+    }
     let detail = ["cmd", "command", "path", "target", "to", "prompt"]
         .iter()
         .find_map(|key| js_string_arg(rest, key));
