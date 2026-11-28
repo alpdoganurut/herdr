@@ -1082,12 +1082,15 @@ impl App {
                     terminal.clear_agent_name();
                 }
                 let (suspended_by, auto) = (record.suspended_by.clone(), record.auto);
+                let suspended_at_unix_ms = record.suspended_at_unix_ms;
                 terminal.restore_suspended_agent(record.agent, record.name, record.session);
                 // Fork: the record stays whoever's it was (a message's wake
-                // retries an auto-suspended one).
+                // retries an auto-suspended one), and keeps its suspend time
+                // (suspended history).
                 if let Some(restored) = terminal.suspended_agent.as_mut() {
                     restored.suspended_by = suspended_by;
                     restored.auto = auto;
+                    restored.suspended_at_unix_ms = suspended_at_unix_ms;
                 }
                 let err = err.to_string();
                 // Fork (suspended release): the reinstated record is looked
@@ -1145,10 +1148,12 @@ impl App {
                         terminal.clear_agent_name();
                     }
                     let (suspended_by, auto) = (record.suspended_by.clone(), record.auto);
+                    let suspended_at_unix_ms = record.suspended_at_unix_ms;
                     terminal.restore_suspended_agent(record.agent, record.name, record.session);
                     if let Some(restored) = terminal.suspended_agent.as_mut() {
                         restored.suspended_by = suspended_by;
                         restored.auto = auto;
+                        restored.suspended_at_unix_ms = suspended_at_unix_ms;
                     }
                 }
                 self.schedule_next_release_scan();

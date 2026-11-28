@@ -1191,8 +1191,22 @@ impl<A: Api> Session<A> {
         }
         let screen = self.read_screen(caller, &target, args);
         match (screen, history_error) {
-            // A released terminal has no screen either: say why there is no
-            // history instead.
+            // Fork (suspended release): a released terminal has no screen
+            // either: why there is no history, and the way back. A server
+            // without `agent.history` says only that it is released.
+            (Err(screen), Some(error))
+                if screen.code == crate::app::terminal_release::TERMINAL_RELEASED
+                    && error.code != "unknown_method" =>
+            {
+                Err(err(
+                    &error.code,
+                    format!(
+                        "{}; no screen either: its terminal was released (no shell runs there). Activate the agent (agents_activate) to read it",
+                        error.message
+                    ),
+                ))
+            }
+            // Any other failed screen: the history's reason.
             // A bad argument is still the caller's to fix.
             (Err(screen), Some(error))
                 if screen.code != "invalid_request"
@@ -4928,7 +4942,7 @@ mod tests {
     }
 
     #[test]
-    fn reading_a_suspended_agent_returns_its_transcript_history() {
+    fn fork_smoke_reading_a_suspended_agent_returns_its_transcript_history() {
         let (dir, world) = world("mcp-read-history");
         world.set("w3:p2", |reviewer| reviewer.status = "suspended".into());
         let mut s = session(&world, "w2:p3", Verdict::Verified);
@@ -5001,7 +5015,8 @@ mod tests {
         };
         assert_eq!(params.limit, Some(30), "the default");
 
-        // A released terminal has no screen either: the reason is the history's.
+        // A released terminal has no screen either: the history's reason,
+        // that the terminal was released, and the way back.
         world.queue(
             "agent.history",
             Err(ApiError::new(
@@ -5017,11 +5032,15 @@ mod tests {
             )),
         );
         let out = call(&mut s, "agents_read", json!({ "target": "reviewer" }));
-        assert!(
-            out.is_error && out.text.contains("no_session"),
-            "{}",
-            out.text
-        );
+        assert!(out.is_error, "{}", out.text);
+        for expected in [
+            "error no_session",
+            "herdr has no session id",
+            "its terminal was released",
+            "agents_activate",
+        ] {
+            assert!(out.text.contains(expected), "{expected}: {}", out.text);
+        }
 
         // A live agent reads its screen only.
         world.set("w3:p2", |reviewer| reviewer.status = "idle".into());

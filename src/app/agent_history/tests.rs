@@ -65,7 +65,7 @@ fn ask(app: &mut App, target: &str, limit: Option<u32>) -> serde_json::Value {
 }
 
 #[test]
-fn a_suspended_agent_answers_with_its_transcript_tail() {
+fn fork_smoke_a_suspended_agent_answers_with_its_transcript_tail() {
     let project = Project::new("history-parked");
     project.write(
         ID,
@@ -100,6 +100,43 @@ fn a_suspended_agent_answers_with_its_transcript_tail() {
             .len(),
         3
     );
+}
+
+/// Fork (suspended release + history): a released pane (suspended, no
+/// shell or pty) still answers with its transcript, and the agents directory
+/// still reports it suspended, which is what makes agents_read ask for the
+/// history instead of the screen (`terminal_released`).
+#[test]
+fn fork_smoke_a_released_suspended_pane_still_answers_its_history() {
+    let project = Project::new("history-released");
+    project.write(ID, &[user_line("before the release")]);
+    let mut app = test_app();
+    park(&mut app, project.session(ID));
+    let root = app.state.workspaces[0].tabs[0].root_pane;
+    assert!(app.pane_terminal_released(0, root), "no runtime: released");
+    let pane = app.public_pane_id(0, root).unwrap();
+
+    let response = ask(&mut app, &pane, None);
+    let history = &response["result"]["history"];
+    assert_eq!(history["suspended"], true, "{response}");
+    assert_eq!(history["entries"][0]["text"], "before the release");
+
+    let directory: serde_json::Value = serde_json::from_str(&app.handle_api_request(Request {
+        id: "d".into(),
+        method: Method::AgentsDirectory(crate::api::schema::agents_model::AgentsDirectoryParams {
+            all: true,
+            ..Default::default()
+        }),
+    }))
+    .unwrap();
+    let listed = directory["result"]["directory"]["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|tab| tab["panes"].as_array().cloned().unwrap_or_default())
+        .find(|row| row["pane_id"] == pane.as_str())
+        .unwrap_or_else(|| panic!("{directory}"));
+    assert_eq!(listed["suspended"], true, "{listed}");
 }
 
 #[test]

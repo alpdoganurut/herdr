@@ -209,7 +209,7 @@ fn activate_hit(state: &ClientShellState) -> Rect {
 }
 
 #[test]
-fn a_shown_suspended_pane_reads_its_history_once_and_paints_it() {
+fn fork_smoke_a_shown_suspended_pane_reads_its_history_once_and_paints_it() {
     let mut state = parked_state(tabs_config());
     load(
         &mut state,
@@ -243,7 +243,7 @@ fn a_shown_suspended_pane_reads_its_history_once_and_paints_it() {
 }
 
 #[test]
-fn activate_click_activates_and_typing_never_does() {
+fn fork_smoke_activate_click_activates_and_typing_never_does() {
     let mut state = parked_state(tabs_config());
     load(
         &mut state,

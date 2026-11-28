@@ -313,7 +313,7 @@ fn long_claude_transcript() -> Vec<String> {
 }
 
 #[test]
-fn tail_reads_across_chunk_boundaries_match_a_whole_read() {
+fn fork_smoke_tail_reads_across_chunk_boundaries_match_a_whole_read() {
     let lines = long_claude_transcript();
     let whole = read(ContextAgent::Claude, &lines, 1_000, CHUNK_BYTES);
     assert_eq!(whole.entries.len(), 40);
