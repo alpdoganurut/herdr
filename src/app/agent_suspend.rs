@@ -1089,7 +1089,11 @@ impl App {
                     restored.suspended_by = suspended_by;
                     restored.auto = auto;
                 }
-                return Err(AgentActivateError::InputFailed(err.to_string()));
+                let err = err.to_string();
+                // Fork (suspended release): the reinstated record is looked
+                // at again once settled.
+                self.schedule_next_release_scan();
+                return Err(AgentActivateError::InputFailed(err));
             }
             // Fork (agents v2): a scripted write, for the turn origin.
             terminal.turn_mut().note_input(
@@ -1147,6 +1151,7 @@ impl App {
                         restored.auto = auto;
                     }
                 }
+                self.schedule_next_release_scan();
                 return Err(AgentActivateError::InputFailed(err));
             }
             if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {

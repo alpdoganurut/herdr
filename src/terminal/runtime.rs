@@ -610,6 +610,18 @@ impl TerminalRuntime {
         self.0.child_exited()
     }
 
+    /// Fork (suspended release): shut down with the session escalation on a
+    /// background thread (`PaneRuntime::shutdown_in_background`).
+    pub(crate) fn shutdown_in_background(self) {
+        self.0.shutdown_in_background();
+    }
+
+    /// Fork (suspended release), tests: the child is known to have exited.
+    #[cfg(test)]
+    pub(crate) fn mark_child_exited_for_test(&self) {
+        self.0.mark_child_exited_for_test();
+    }
+
     /// Fork: whether a line editor reads the pane's input (`PaneRuntime::input_is_raw`).
     pub fn input_is_raw(&self) -> Option<bool> {
         self.0.input_is_raw()

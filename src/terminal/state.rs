@@ -161,6 +161,11 @@ pub struct SuspendedAgent {
     /// record reinstated), pushed by a pass that found the shell busy,
     /// cleared once released. Never persisted.
     release_check_at: Option<Instant>,
+    /// Fork (suspended release): when the exit was observed (or the record
+    /// reinstated). Input into the pane's shell after it (the user's or a
+    /// programmatic write) keeps the shell: it may hold state the user made.
+    /// Never persisted.
+    exit_observed_at: Option<Instant>,
 }
 
 /// Fork (suspended release): how long a suspended pane's idle shell stays
@@ -255,6 +260,12 @@ impl SuspendedAgent {
     /// the terminal was released).
     pub fn set_release_check_at(&mut self, at: Option<Instant>) {
         self.release_check_at = at;
+    }
+
+    /// Fork (suspended release): when the exit was observed (or the record
+    /// reinstated).
+    pub fn exit_observed_at(&self) -> Option<Instant> {
+        self.exit_observed_at
     }
 
     /// Fork (suspended release): the parked agent is settled at `now`: its
@@ -2972,6 +2983,7 @@ impl TerminalState {
             waking_until: None,
             wake_failed: false,
             release_check_at: None,
+            exit_observed_at: None,
         });
         self.revision = self.revision.saturating_add(1);
     }
@@ -3043,6 +3055,7 @@ impl TerminalState {
             // Fork (suspended release): a reinstated record's shell (one
             // kept by a handoff, or a restore with release off) may go too.
             release_check_at: Some(Instant::now() + SUSPENDED_RELEASE_SETTLE),
+            exit_observed_at: Some(Instant::now()),
         });
     }
 
@@ -3058,6 +3071,9 @@ impl TerminalState {
         record.escalation = SuspendExitEscalation::Pending;
         record.exit_observed = false;
         record.probe_retries = 0;
+        // Fork (suspended release): not settled until the exit is seen here.
+        record.release_check_at = None;
+        record.exit_observed_at = None;
         self.revision = self.revision.saturating_add(1);
         true
     }
@@ -3386,6 +3402,7 @@ impl TerminalState {
             // Fork (suspended release): the idle shell may go once settled.
             if !record.exit_observed {
                 record.release_check_at = Some(now + SUSPENDED_RELEASE_SETTLE);
+                record.exit_observed_at = Some(now);
             }
             record.exit_observed = true;
             return;

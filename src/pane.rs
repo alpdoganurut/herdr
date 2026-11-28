@@ -2448,6 +2448,49 @@ impl PaneRuntime {
         self.preserve_processes_on_drop = true;
     }
 
+    /// Fork (suspended release): [`Self::shutdown`], but the session's
+    /// hangup / terminate / kill escalation (process scan, up to 750 ms)
+    /// runs on a background thread: the caller (the server loop) only aborts
+    /// the tasks and shuts the PTY I/O down. The child watcher still sends
+    /// its `PaneDied`.
+    pub(crate) fn shutdown_in_background(mut self) {
+        if let Some(handle) = self.detect_handle.take() {
+            handle.abort();
+        }
+        self.compression.abort();
+        self.io.shutdown();
+        self.preserve_processes_on_drop = true;
+        let pane_id = self.pane_id;
+        let child_pid = self.child_pid.load(Ordering::Acquire);
+        if child_pid == 0 {
+            return;
+        }
+        let payload = (pane_id, child_pid, self.child_wait_completed.clone());
+        if let Err(((pane_id, child_pid, child_wait_completed), err)) =
+            crate::thread_spawn::spawn_named_with(
+                "herdr-pane-shutdown",
+                payload,
+                |(pane_id, child_pid, child_wait_completed)| {
+                    shutdown_pane_processes(pane_id, child_pid, child_wait_completed.as_deref());
+                },
+            )
+        {
+            warn!(
+                event = "agent.suspend.release",
+                pane = pane_id.raw(),
+                err = %err,
+                "cannot spawn the pane shutdown thread; shutting the session down inline"
+            );
+            shutdown_pane_processes(pane_id, child_pid, child_wait_completed.as_deref());
+        }
+    }
+
+    /// Fork (suspended release), tests: the child is known to have exited.
+    #[cfg(test)]
+    pub(crate) fn mark_child_exited_for_test(&self) {
+        self.cwd_process_exited.store(true, Ordering::Release);
+    }
+
     #[cfg(unix)]
     pub fn duplicate_handoff_fd(&self) -> std::io::Result<std::os::fd::RawFd> {
         self.io.duplicate_handoff_fd()

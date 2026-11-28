@@ -220,15 +220,41 @@ pub(crate) fn restore_handoff_releasing_suspended(
         .filter(|(_, pane)| restores_suspended(pane))
         .map(|(old_id, _)| *old_id)
         .collect();
-    let candidates: Vec<(u32, u32)> = imports
+    let imported_suspended: Vec<_> = imports
         .iter()
-        .filter(|(old_id, imported)| {
-            suspended.contains(old_id) && !imported.state.suspended_exit_pending
-        })
-        .map(|(old_id, imported)| (*old_id, imported.state.child_pid))
+        .filter(|(old_id, _)| suspended.contains(old_id))
         .collect();
+    let exit_pending = imported_suspended
+        .iter()
+        .filter(|(_, imported)| imported.state.suspended_exit_pending)
+        .count();
+    let candidates: Vec<(u32, u32)> = imported_suspended
+        .iter()
+        .filter(|(_, imported)| !imported.state.suspended_exit_pending)
+        .map(|(old_id, imported)| (**old_id, imported.state.child_pid))
+        .collect();
+    let pids: Vec<u32> = candidates.iter().map(|(_, pid)| *pid).collect();
+    let shells = crate::app::terminal_release::classify_shells(&pids);
+    let idle_imports: HashSet<u32> = candidates
+        .iter()
+        .filter(|(_, pid)| shells.idle.contains(pid))
+        .map(|(old_id, _)| *old_id)
+        .collect();
+    // One line per handoff: a prompt helper sharing every shell's session
+    // (gitstatusd, zsh-async) would otherwise silently keep them all.
+    tracing::info!(
+        event = "agent.suspend.release.handoff",
+        suspended = suspended.len(),
+        imported = imported_suspended.len(),
+        candidates = candidates.len(),
+        idle = idle_imports.len(),
+        refused_exit_pending = exit_pending,
+        refused_session_busy = shells.session_busy,
+        refused_not_at_prompt = shells.not_at_prompt,
+        "suspended shells taken over by the handoff"
+    );
     let release = TerminalReleaseRestore {
-        idle_imports: crate::app::terminal_release::idle_handoff_shells(&candidates),
+        idle_imports,
         ..TerminalReleaseRestore::enabled()
     };
     let restored = restore_with_imports_strict(

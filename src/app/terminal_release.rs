@@ -68,29 +68,37 @@ pub(crate) struct ReleasedHandoffShell {
 /// session (no background job, nothing it started). Only an idle shell is
 /// ever ended. One process-table scan for all of them.
 pub(crate) fn idle_shell_pids(pids: &[u32]) -> std::collections::HashSet<u32> {
-    if pids.is_empty() {
-        return std::collections::HashSet::new();
-    }
-    let sessions = crate::platform::session_process_counts(pids);
-    pids.iter()
-        .copied()
-        .filter(|pid| {
-            sessions.get(pid) == Some(&1) && crate::platform::available_pane_shell(*pid).is_some()
-        })
-        .collect()
+    classify_shells(pids).idle
 }
 
-/// Of the handed-off shells `candidates` (by old pane id), the ones that
-/// are idle ([`idle_shell_pids`]).
-#[cfg(unix)]
-pub(crate) fn idle_handoff_shells(candidates: &[(u32, u32)]) -> std::collections::HashSet<u32> {
-    let pids: Vec<u32> = candidates.iter().map(|(_, pid)| *pid).collect();
-    let idle = idle_shell_pids(&pids);
-    candidates
-        .iter()
-        .filter(|(_, pid)| idle.contains(pid))
-        .map(|(old_id, _)| *old_id)
-        .collect()
+/// [`idle_shell_pids`] with the refusals counted by reason, for the logs.
+#[derive(Debug, Default)]
+pub(crate) struct ShellIdleness {
+    pub(crate) idle: std::collections::HashSet<u32>,
+    /// Another process shares the session (a background job, a prompt
+    /// helper), or the session could not be read.
+    pub(crate) session_busy: usize,
+    /// Alone, but not at its prompt (a foreground job, not a shell).
+    pub(crate) not_at_prompt: usize,
+}
+
+/// Classify the shells `pids` (one process-table scan).
+pub(crate) fn classify_shells(pids: &[u32]) -> ShellIdleness {
+    let mut out = ShellIdleness::default();
+    if pids.is_empty() {
+        return out;
+    }
+    let sessions = crate::platform::session_process_counts(pids);
+    for &pid in pids {
+        if sessions.get(&pid) != Some(&1) {
+            out.session_busy += 1;
+        } else if crate::platform::available_pane_shell(pid).is_none() {
+            out.not_at_prompt += 1;
+        } else {
+            out.idle.insert(pid);
+        }
+    }
+    out
 }
 
 impl App {
@@ -262,7 +270,11 @@ impl App {
         if let Err(err) =
             crate::thread_spawn::spawn_named("herdr-release-shells", move || end_shells(&pids))
         {
-            tracing::warn!(err = %err, "failed to spawn the suspended shell release thread");
+            tracing::warn!(
+                event = "agent.suspend.release",
+                err = %err,
+                "failed to spawn the suspended shell release thread"
+            );
         }
     }
 }
@@ -294,6 +306,7 @@ fn end_shells(pids: &[u32]) {
     // A shell whose parent (the old server) has not reaped it yet still
     // shows; it is gone once that server exits.
     tracing::info!(
+        event = "agent.suspend.release",
         remaining = alive.len(),
         "released suspended shells not yet reaped after the kill"
     );
@@ -302,11 +315,9 @@ fn end_shells(pids: &[u32]) {
 /// A pane whose shell was busy (typing, a job, another process in its
 /// session, an overlay) is looked at again after this.
 pub(crate) const RELEASE_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
-/// At most this many shells are ended per pass (each shutdown blocks up to
-/// 750 ms); the rest are due at once on the next pass.
+/// At most this many shells are ended per pass (the session escalation
+/// runs off the loop); the rest are due at once on the next pass.
 pub(crate) const RELEASES_PER_PASS: usize = 4;
-/// A released runtime's exit that never arrived is forgotten after this.
-pub(crate) const RELEASED_EXIT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Fork (suspended release): the live release pass's state.
 #[derive(Debug, Default)]
@@ -315,9 +326,9 @@ pub(crate) struct TerminalReleaseRuntime {
     /// (set again when an exit is observed); `None`: nothing to look at.
     pub(crate) next_scan: Option<std::time::Instant>,
     /// Per pane: the exits (`PaneDied`) still owed by runtimes the pass shut
-    /// down, and when the last one was shut down. Such an exit closes
-    /// nothing.
-    pub(crate) owed_exits: std::collections::HashMap<PaneId, (u32, std::time::Instant)>,
+    /// down. Such an exit closes nothing, also once the pane has a newer
+    /// shell. Kept until consumed; dropped once the pane is gone.
+    pub(crate) owed_exits: std::collections::HashMap<PaneId, u32>,
 }
 
 impl App {
@@ -362,10 +373,18 @@ impl App {
         {
             return false;
         }
-        self.expire_owed_exits(now);
+        self.prune_owed_exits();
         // Due records, after the state-only guards.
         let mut due = Vec::new();
+        let mut used_after_exit = 0usize;
         for terminal in self.state.terminals.values_mut() {
+            // Input into the shell since the exit (the user's or a
+            // programmatic write): it may hold state the user made.
+            let last_input = terminal
+                .turn()
+                .last_client_input()
+                .max(terminal.turn().last_programmatic());
+            let resuming = terminal.agent_resuming.is_some();
             let Some(record) = terminal.suspended_agent.as_mut() else {
                 continue;
             };
@@ -375,24 +394,42 @@ impl App {
             if now < at {
                 continue;
             }
-            if !record.settled_for_release(now) || terminal.agent_resuming.is_some() {
+            if !record.settled_for_release(now) || resuming {
                 record.set_release_check_at(Some(now + RELEASE_RETRY));
                 continue;
             }
-            due.push(terminal.id.clone());
+            let Some(exited) = record.exit_observed_at() else {
+                record.set_release_check_at(Some(now + RELEASE_RETRY));
+                continue;
+            };
+            if last_input.is_some_and(|input| input > exited) {
+                record.set_release_check_at(None);
+                used_after_exit += 1;
+                continue;
+            }
+            due.push((terminal.id.clone(), exited));
         }
         if due.is_empty() {
+            if used_after_exit > 0 {
+                tracing::debug!(
+                    event = "agent.suspend.release.pass",
+                    used_after_exit,
+                    "suspended panes whose shell was used after the exit keep it"
+                );
+            }
             self.schedule_next_release_scan();
             return false;
         }
-        let panes = self.panes_by_terminal(&due);
+        let due_ids: Vec<TerminalId> = due.iter().map(|(id, _)| id.clone()).collect();
+        let panes = self.panes_by_terminal(&due_ids);
         let popup = self
             .state
             .popup_pane
             .as_ref()
             .map(|popup| popup.terminal_id.clone());
         let mut probe = Vec::new();
-        for terminal_id in due {
+        let mut busy_guard = 0usize;
+        for (terminal_id, exited) in due {
             let retry = |app: &mut App| {
                 if let Some(record) = app
                     .state
@@ -419,20 +456,47 @@ impl App {
                 retry(self);
                 continue;
             };
+            // A client keystroke since the exit keeps the shell for good.
+            if runtime
+                .last_user_input()
+                .is_some_and(|input| input > exited)
+            {
+                if let Some(record) = self
+                    .state
+                    .terminals
+                    .get_mut(&terminal_id)
+                    .and_then(|terminal| terminal.suspended_agent.as_mut())
+                {
+                    record.set_release_check_at(None);
+                }
+                used_after_exit += 1;
+                continue;
+            }
             if popup.as_ref() == Some(&terminal_id)
                 || self.overlay_panes.contains_key(&pane_id)
                 || super::typing_guard::runtime_typing_block(None, runtime, now).is_some()
             {
+                busy_guard += 1;
                 retry(self);
                 continue;
             }
             probe.push((terminal_id, runtime.child_pid()));
         }
+        let probed = probe.len();
         let idle = if probe.is_empty() {
             std::collections::HashSet::new()
         } else {
             idle(&probe)
         };
+        tracing::debug!(
+            event = "agent.suspend.release.pass",
+            probed,
+            idle = idle.len(),
+            busy_shell = probed - probe.iter().filter(|(id, _)| idle.contains(id)).count(),
+            busy_guard,
+            used_after_exit,
+            "suspended release pass"
+        );
         let mut released = 0;
         let mut changed = false;
         for (terminal_id, _) in probe {
@@ -454,7 +518,7 @@ impl App {
             let Some(&(ws_idx, pane_id)) = panes.get(&terminal_id) else {
                 continue;
             };
-            self.release_terminal(ws_idx, pane_id, &terminal_id, now);
+            self.release_terminal(ws_idx, pane_id, &terminal_id);
             released += 1;
             changed = true;
         }
@@ -462,32 +526,20 @@ impl App {
         changed
     }
 
-    /// The next pass: the earliest record still to look at (or owed exit to
-    /// forget). O(terminals), once per pass and after a restore.
+    /// The next pass: the earliest record still to look at. O(terminals),
+    /// once per pass, after a restore and when a record is reinstated.
     pub(crate) fn schedule_next_release_scan(&mut self) {
-        let records = self
+        self.terminal_release.next_scan = self
             .state
             .terminals
             .values()
-            .filter_map(|terminal| terminal.suspended_agent.as_ref()?.release_check_at());
-        // Owed exits that never arrive are forgotten on a pass too.
-        let owed = self
-            .terminal_release
-            .owed_exits
-            .values()
-            .map(|(_, at)| *at + RELEASED_EXIT_TTL);
-        self.terminal_release.next_scan = records.chain(owed).min();
+            .filter_map(|terminal| terminal.suspended_agent.as_ref()?.release_check_at())
+            .min();
     }
 
     /// Shut the pane's runtime down, keeping its directory; the exit it
     /// owes closes nothing.
-    fn release_terminal(
-        &mut self,
-        ws_idx: usize,
-        pane_id: PaneId,
-        terminal_id: &TerminalId,
-        now: std::time::Instant,
-    ) {
+    fn release_terminal(&mut self, ws_idx: usize, pane_id: PaneId, terminal_id: &TerminalId) {
         let cwd = self
             .terminal_runtimes
             .get(terminal_id)
@@ -501,20 +553,18 @@ impl App {
             }
             terminal.revision = terminal.revision.saturating_add(1);
         }
-        let owed = self
-            .terminal_release
-            .owed_exits
-            .entry(pane_id)
-            .or_insert((0, now));
-        owed.0 += 1;
-        owed.1 = now;
+        *self.terminal_release.owed_exits.entry(pane_id).or_insert(0) += 1;
         tracing::info!(
             event = "agent.suspend.release",
             pane = pane_id.raw(),
             terminal = %terminal_id,
             "released the idle shell of a suspended pane"
         );
-        self.shutdown_terminal_runtime(terminal_id.clone());
+        // The session escalation runs off the loop; the watcher's PaneDied
+        // still arrives and is owed.
+        if let Some(runtime) = self.terminal_runtimes.remove(terminal_id) {
+            runtime.shutdown_in_background();
+        }
         self.emit_pane_updated(ws_idx, pane_id);
         self.state.mark_session_dirty();
         self.schedule_session_save();
@@ -522,47 +572,91 @@ impl App {
         self.render_notify.notify_one();
     }
 
-    /// Fork (suspended release): whether `PaneDied` for `pane_id` is the
-    /// exit of a runtime the release pass shut down: owed, and the pane has
-    /// no runtime or one whose child still runs (a newer shell). Consumed
-    /// when it is.
+    /// Fork (suspended release): whether `PaneDied` for `pane_id` closes
+    /// nothing (consumed when so). It does for a released pane (no runtime, a
+    /// suspended record), owed or not (a late exit of the shell the pass or
+    /// a handoff gave back), and for a pane whose newer shell still runs
+    /// while an exit is owed (the stale exit of the released shell). A pane a
+    /// worktree removal expects to exit is never swallowed.
     pub(crate) fn take_released_runtime_exit(&mut self, pane_id: PaneId) -> bool {
-        let Some((owed, _)) = self.terminal_release.owed_exits.get(&pane_id).copied() else {
+        if self
+            .pending_worktree_remove_runtime_exits
+            .contains_key(&pane_id)
+        {
+            return false;
+        }
+        let Some(terminal_id) = self
+            .find_pane(pane_id)
+            .map(|(_, pane)| pane.attached_terminal_id.clone())
+        else {
+            self.terminal_release.owed_exits.remove(&pane_id);
             return false;
         };
-        let current_alive = self
-            .find_pane(pane_id)
-            .and_then(|(_, pane)| self.terminal_runtimes.get(&pane.attached_terminal_id))
-            .map(|runtime| !runtime.child_exited());
-        if current_alive == Some(false) {
-            return false;
+        let owed = self
+            .terminal_release
+            .owed_exits
+            .get(&pane_id)
+            .copied()
+            .unwrap_or(0);
+        match self.terminal_runtimes.get(&terminal_id) {
+            None => {
+                let suspended = self
+                    .state
+                    .terminals
+                    .get(&terminal_id)
+                    .is_some_and(|terminal| terminal.suspended_agent.is_some());
+                if !suspended && owed == 0 {
+                    return false;
+                }
+                if owed == 0 {
+                    tracing::info!(
+                        event = "agent.suspend.release.late_exit",
+                        pane = pane_id.raw(),
+                        terminal = %terminal_id,
+                        "an exit for a released suspended pane closes nothing"
+                    );
+                }
+            }
+            Some(runtime) => {
+                if owed == 0 || runtime.child_exited() {
+                    return false;
+                }
+                tracing::info!(
+                    event = "agent.suspend.release.stale_exit",
+                    pane = pane_id.raw(),
+                    terminal = %terminal_id,
+                    "the released shell's exit arrived after the pane got a new one; it closes nothing"
+                );
+            }
         }
         if owed <= 1 {
             self.terminal_release.owed_exits.remove(&pane_id);
         } else if let Some(entry) = self.terminal_release.owed_exits.get_mut(&pane_id) {
-            entry.0 -= 1;
+            *entry -= 1;
         }
         tracing::debug!(
+            event = "agent.suspend.release.exit_swallowed",
             pane = pane_id.raw(),
             "the exit of a released suspended pane's shell closes nothing"
         );
         true
     }
 
-    fn expire_owed_exits(&mut self, now: std::time::Instant) {
-        self.terminal_release
+    /// Owed exits of panes that are gone are dropped.
+    fn prune_owed_exits(&mut self) {
+        if self.terminal_release.owed_exits.is_empty() {
+            return;
+        }
+        let gone: Vec<PaneId> = self
+            .terminal_release
             .owed_exits
-            .retain(|pane_id, (owed, at)| {
-                let keep = now < *at + RELEASED_EXIT_TTL;
-                if !keep {
-                    tracing::warn!(
-                        pane = pane_id.raw(),
-                        owed = *owed,
-                        "a released suspended shell's exit never arrived; forgetting it"
-                    );
-                }
-                keep
-            });
+            .keys()
+            .copied()
+            .filter(|pane_id| self.find_pane(*pane_id).is_none())
+            .collect();
+        for pane_id in gone {
+            self.terminal_release.owed_exits.remove(&pane_id);
+        }
     }
 
     /// `(ws_idx, pane_id)` of the panes attached to `terminal_ids`. One walk
@@ -687,6 +781,8 @@ mod tests {
             .agent_status
     }
 
+    // Spawns /bin/sh.
+    #[cfg(unix)]
     fn shutdown_runtimes(app: &mut App) {
         for (_, runtime) in app.terminal_runtimes.drain() {
             runtime.shutdown();
@@ -737,6 +833,8 @@ mod tests {
         assert_eq!(status(&mut app), AgentStatus::Suspended);
     }
 
+    // Spawns /bin/sh.
+    #[cfg(unix)]
     #[tokio::test]
     async fn fork_smoke_activating_a_released_pane_starts_a_shell_then_types_the_resume_through_the_gate(
     ) {
@@ -789,6 +887,8 @@ mod tests {
         shutdown_runtimes(&mut app);
     }
 
+    // Spawns /bin/sh.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_wake_of_an_auto_suspended_released_pane_without_a_terminal_is_retried() {
         let (mut app, terminal_id) = released_app();
@@ -1140,6 +1240,12 @@ mod live_tests {
                 let terminal = app.state.terminals.get_mut(id).unwrap();
                 terminal.suspended_agent = None;
                 terminal.begin_agent_suspend(session(), Instant::now() + Duration::from_secs(5));
+                // Due, so the exit guard itself is reached.
+                terminal
+                    .suspended_agent
+                    .as_mut()
+                    .unwrap()
+                    .set_release_check_at(Some(Instant::now()));
             }),
             ("restart pending", |app, id| {
                 app.state
@@ -1255,17 +1361,6 @@ mod live_tests {
         assert!(app.release_suspended_terminals_with(at, all_idle));
         assert_eq!(
             app.next_terminal_release_deadline(),
-            Some(at + super::RELEASED_EXIT_TTL),
-            "only the owed exit's expiry is left"
-        );
-        // The exit arrives; the next pass finds nothing to look at.
-        app.handle_internal_event(AppEvent::PaneDied {
-            pane_id: pane_of(&app, 0),
-            exit_reason: crate::platform::ChildExitReason::Exited,
-        });
-        assert!(!app.release_suspended_terminals_with(at + super::RELEASED_EXIT_TTL, all_idle));
-        assert_eq!(
-            app.next_terminal_release_deadline(),
             None,
             "nothing left to look at"
         );
@@ -1290,14 +1385,151 @@ mod live_tests {
         assert!(app.find_pane(pane_id).is_some(), "the pane stays");
         assert!(app.state.terminals[&ids[0]].suspended_agent.is_some());
         assert!(app.terminal_release.owed_exits.is_empty(), "consumed once");
-        // A second exit is not owed: it closes the pane as before.
+        // A later exit for the still-released pane (not owed any more, long
+        // after) closes nothing either.
+        assert!(
+            !app.release_suspended_terminals_with(settled() + Duration::from_secs(120), all_idle)
+        );
         app.handle_internal_event(AppEvent::PaneDied {
             pane_id,
             exit_reason: crate::platform::ChildExitReason::Exited,
         });
-        assert!(app.find_pane(pane_id).is_none());
+        assert!(
+            app.find_pane(pane_id).is_some(),
+            "a late exit keeps the pane"
+        );
+        assert!(app.state.terminals[&ids[0]].suspended_agent.is_some());
     }
 
+    #[tokio::test]
+    async fn fork_smoke_an_owed_exit_with_a_newer_shell_that_exited_closes_the_pane() {
+        let (mut app, ids) = app_with_suspended(1);
+        let pane_id = pane_of(&app, 0);
+        assert!(app.release_suspended_terminals_with(settled(), all_idle));
+        // The pane got a new shell (activation) whose own child then exited.
+        app.state
+            .terminals
+            .get_mut(&ids[0])
+            .unwrap()
+            .suspended_agent = None;
+        let (runtime, _rx) = TerminalRuntime::test_with_channel(80, 24);
+        runtime.mark_child_exited_for_test();
+        app.terminal_runtimes.insert(ids[0].clone(), runtime);
+        assert_eq!(app.terminal_release.owed_exits.get(&pane_id), Some(&1));
+        app.handle_internal_event(AppEvent::PaneDied {
+            pane_id,
+            exit_reason: crate::platform::ChildExitReason::Exited,
+        });
+        assert!(
+            app.find_pane(pane_id).is_none(),
+            "the newer shell's own exit closes the pane as before"
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_smoke_a_shell_used_after_the_exit_is_never_released() {
+        type Use = fn(&mut App, &TerminalId);
+        let uses: [(&str, Use); 2] = [
+            ("a client keystroke", |app, id| {
+                app.terminal_runtimes
+                    .get(id)
+                    .unwrap()
+                    .note_user_input(Instant::now());
+            }),
+            ("a programmatic write", |app, id| {
+                app.state
+                    .terminals
+                    .get_mut(id)
+                    .unwrap()
+                    .turn_mut()
+                    .note_input(
+                        &crate::agents_model::InputSource::Programmatic(
+                            crate::agents_model::Programmatic::Api,
+                        ),
+                        Instant::now(),
+                    );
+            }),
+        ];
+        for (what, used) in uses {
+            let (mut app, ids) = app_with_suspended(1);
+            std::thread::sleep(Duration::from_millis(5));
+            used(&mut app, &ids[0]);
+            // Long after the user stopped (past the typing guard).
+            let later = settled() + Duration::from_secs(60);
+            assert!(
+                !app.release_suspended_terminals_with(later, all_idle),
+                "{what}"
+            );
+            assert!(app.terminal_runtimes.get(&ids[0]).is_some(), "{what}: kept");
+            assert_eq!(
+                app.state.terminals[&ids[0]]
+                    .suspended_agent
+                    .as_ref()
+                    .unwrap()
+                    .release_check_at(),
+                None,
+                "{what}: never looked at again"
+            );
+        }
+    }
+
+    /// The session escalation (hangup, terminate, kill: up to 750 ms) runs
+    /// off the loop: a pass that releases a shell ignoring hangup and
+    /// terminate returns at once, and the shell is still killed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fork_smoke_a_release_pass_never_waits_for_the_shell_to_die() {
+        let (mut app, ids) = app_with_suspended(1);
+        let (events, _rx) = tokio::sync::mpsc::channel(64);
+        let runtime = TerminalRuntime::spawn(
+            pane_of(&app, 0),
+            24,
+            80,
+            std::env::current_dir().unwrap(),
+            0,
+            crate::terminal_theme::TerminalTheme::default(),
+            None,
+            crate::pane::PaneShellConfig::new("/bin/sh", crate::config::ShellModeConfig::NonLogin),
+            &crate::pane::PaneLaunchEnv::default(),
+            events,
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            std::sync::Arc::new(crate::render_signal::RenderSignal::new()),
+        )
+        .expect("spawn a shell");
+        let pid = runtime.child_pid().unwrap();
+        let ready = Instant::now() + Duration::from_secs(10);
+        while crate::platform::available_pane_shell(pid).is_none() {
+            assert!(Instant::now() < ready, "the shell reached its prompt");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        runtime
+            .try_send_bytes(bytes::Bytes::from_static(b"trap '' HUP TERM\r"))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        if let Some(old) = app.terminal_runtimes.insert(ids[0].clone(), runtime) {
+            old.shutdown();
+        }
+        let started = Instant::now();
+        assert!(app.release_suspended_terminals_with(settled(), all_idle));
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "the pass took {:?}",
+            started.elapsed()
+        );
+        assert!(app.terminal_runtimes.get(&ids[0]).is_none());
+        let gone_by = Instant::now() + Duration::from_secs(5);
+        while crate::platform::process_exists(pid) {
+            assert!(
+                Instant::now() < gone_by,
+                "the shell was killed in the background"
+            );
+            // Lets the child watcher run and reap it.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    // Spawns /bin/sh.
+    #[cfg(unix)]
     #[tokio::test]
     async fn fork_smoke_a_stale_exit_after_release_and_activation_keeps_the_new_shell() {
         let (mut app, ids) = app_with_suspended(1);
@@ -1308,6 +1540,8 @@ mod live_tests {
         let public = app.public_pane_id(0, pane_id).unwrap();
         assert!(app.activate_agent(&public).is_ok());
         assert!(app.terminal_runtimes.get(&ids[0]).is_some());
+        // Long after (a pass runs meanwhile): the owed exit is still owed.
+        app.release_suspended_terminals_with(settled() + Duration::from_secs(120), all_idle);
 
         app.handle_internal_event(AppEvent::PaneDied {
             pane_id,
@@ -1323,6 +1557,8 @@ mod live_tests {
         }
     }
 
+    // Spawns /bin/sh.
+    #[cfg(unix)]
     #[tokio::test]
     async fn shutting_a_spawned_runtime_down_sends_exactly_one_exit() {
         let (events, mut rx) = tokio::sync::mpsc::channel(16);

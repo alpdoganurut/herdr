@@ -656,6 +656,11 @@ impl TurnState {
         self.prov.last_client_input
     }
 
+    /// Fork (suspended release): the last programmatic write.
+    pub fn last_programmatic(&self) -> Option<Instant> {
+        self.prov.last_programmatic
+    }
+
     /// The last idle edge and whether a hook reported it.
     pub fn last_idle(&self) -> Option<(Instant, bool)> {
         self.prov
