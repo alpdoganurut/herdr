@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+pub mod agent_change_dir;
 pub mod agent_history;
 pub mod agent_messages;
 pub mod agent_notices;
@@ -146,6 +147,9 @@ operations::define_operations! {
     /// Fork (suspended history): an agent's last conversation from its
     /// native transcript; works while it is suspended.
     AgentHistory(agent_history::AgentHistoryParams) => "agent.history", false, true;
+    /// Fork (agent change dir): move a live Claude Code session to another
+    /// directory with its own `/cd`.
+    AgentChangeDir(agent_change_dir::AgentChangeDirParams) => "agent.change_dir", true, false;
     AgentTranscripts(EmptyParams) => "agent.transcripts", false, true;
     AgentNotify(agent_notices::AgentNotifyParams) => "agent.notify", false, false;
     AgentNotices(EmptyParams) => "agent.notices", false, false;

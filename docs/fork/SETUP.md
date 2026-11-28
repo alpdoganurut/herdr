@@ -288,6 +288,7 @@ change and backs up each file first. Run it again any time to re-check your setu
 
 | Skill | What it does |
 |---|---|
+| `/plus:cd` | Moves idle Claude agents to a new directory (`agents_change_dir`), then checks read-only what did not follow (local MCP servers, ignored files, memory, processes) and reports the exact commands left to run. Never edits config itself. |
 | `/plus:notes` | Writes or refreshes this session's notes in the notes pane (context, work in flight, plan). Only on request. |
 | `/plus:notify` | Sets, shows or clears when this agent should alert you through `agents_notify`. |
 | `/plus:setup` | Guided onboarding and check-up: tour, options, installs, health check, a safe restart. Asks before every change and backs up each file first. Re-run any time. |

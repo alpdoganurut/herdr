@@ -28,6 +28,7 @@ pub(super) fn run_agent_command(args: &[String]) -> std::io::Result<i32> {
         Some("activate") => return agent_activate(&args[1..]),
         Some("restart") => return agent_restart(&args[1..]),
         Some("handoff") => return agent_handoff(&args[1..]),
+        Some("cd") => return agent_cd(&args[1..]),
         Some("transcripts") => return agent_transcripts(&args[1..]),
         Some("wrap") => return super::agent_wrap::run(&args[1..]),
         Some("notify") => return super::agent_notify::run(&args[1..]),
@@ -652,6 +653,35 @@ fn agent_restart(args: &[String]) -> std::io::Result<i32> {
                 method: Method::AgentRestart(AgentRestartParams {
                     target: target.clone(),
                 }),
+            })?)
+        }
+    }
+}
+
+/// Fork (agent change dir): `agent.change_dir`. The directory is made
+/// absolute against this shell's directory (the server's is another).
+/// Inside an agent it is checked as that agent, like `agent restart`.
+fn agent_cd(args: &[String]) -> std::io::Result<i32> {
+    let [target, dir] = args else {
+        eprintln!("usage: herdr agent cd <target> <dir>");
+        return Ok(2);
+    };
+    let cwd = std::path::absolute(dir)?.display().to_string();
+    let params = |caller_pane| crate::api::schema::agent_change_dir::AgentChangeDirParams {
+        target: target.clone(),
+        cwd: cwd.clone(),
+        caller_pane,
+    };
+    match super::agent_route::route()? {
+        Err(code) => Ok(code),
+        Ok(super::agent_route::Route::Agent(pane)) => super::agent_route::call(
+            "cli:agent.change_dir",
+            Method::AgentChangeDir(params(Some(pane))),
+        ),
+        Ok(super::agent_route::Route::User | super::agent_route::Route::OldServer) => {
+            super::print_response(&super::send_request(&Request {
+                id: "cli:agent.change_dir".into(),
+                method: Method::AgentChangeDir(params(None)),
             })?)
         }
     }

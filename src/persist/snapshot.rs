@@ -209,6 +209,12 @@ pub struct PaneSnapshot {
     /// (src/app/agent_times.rs). An older build drops it on read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_state_since: Option<PaneAgentStateSinceSnapshot>,
+    /// Fork (agent change dir): the directory the pane's Claude session moved
+    /// to with `/cd` (TerminalState::agent_dir), so a restore or live
+    /// handoff keeps it over the adopted shell's own directory. An older
+    /// build drops it on read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_dir: Option<PathBuf>,
 }
 
 /// Fork: a pane's agent state time (`PaneSnapshot.agent_state_since`).
@@ -482,9 +488,16 @@ fn capture_tab(
     for id in tab.panes.keys() {
         let terminal_id = tab.terminal_id(*id);
         let terminal = terminal_id.and_then(|id| terminals.get(id));
-        let cwd = terminal_id
-            .and_then(|id| terminal_runtimes.get(id))
-            .and_then(|runtime| runtime.cwd_for_persistence())
+        // Fork (agent change dir): a Claude session moved with `/cd` wins
+        // over the directory of the shell it runs in.
+        let cwd = terminal
+            .and_then(crate::terminal::TerminalState::agent_dir)
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| {
+                terminal_id
+                    .and_then(|id| terminal_runtimes.get(id))
+                    .and_then(|runtime| runtime.cwd_for_persistence())
+            })
             .or_else(|| terminal.map(|terminal| terminal.cwd.clone()))
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| "/".into()));
         let label = terminal.and_then(|terminal| terminal.manual_label.clone());
@@ -545,6 +558,9 @@ fn capture_tab(
                     .cloned(),
                 agent_state_since: terminal
                     .and_then(crate::app::agent_times::agent_state_since_snapshot),
+                agent_dir: terminal
+                    .and_then(crate::terminal::TerminalState::agent_dir)
+                    .map(std::path::Path::to_path_buf),
             },
         );
     }
@@ -929,6 +945,7 @@ mod tests {
         let pane = PaneSnapshot {
             agent_meta: Default::default(),
             agent_state_since: None,
+            agent_dir: None,
             cwd: PathBuf::from("/tmp"),
             label: None,
             agent_name: Some("reviewer".into()),
@@ -1024,6 +1041,7 @@ mod tests {
             PaneSnapshot {
                 agent_meta: Default::default(),
                 agent_state_since: None,
+                agent_dir: None,
                 cwd: PathBuf::from("/home/can/Projects/herdr"),
                 label: None,
                 agent_name: None,
@@ -1039,6 +1057,7 @@ mod tests {
             PaneSnapshot {
                 agent_meta: Default::default(),
                 agent_state_since: None,
+                agent_dir: None,
                 cwd: PathBuf::from("/home/can/Projects/website"),
                 label: Some("website".into()),
                 agent_name: None,
@@ -1740,6 +1759,7 @@ mod tests {
             PaneSnapshot {
                 agent_meta: Default::default(),
                 agent_state_since: None,
+                agent_dir: None,
                 cwd: PathBuf::from("/tmp/this-directory-does-not-exist-for-herdr-test"),
                 label: None,
                 agent_name: None,
@@ -1755,6 +1775,7 @@ mod tests {
             PaneSnapshot {
                 agent_meta: Default::default(),
                 agent_state_since: None,
+                agent_dir: None,
                 cwd: std::env::var("HOME")
                     .map(PathBuf::from)
                     .unwrap_or_else(|_| PathBuf::from("/tmp")),

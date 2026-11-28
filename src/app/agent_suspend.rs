@@ -444,6 +444,10 @@ impl App {
             session,
             exit_input,
         } = self.suspend_checks(target, resolved, force)?;
+        // Fork (agent change dir): the agent's own directory, when it moved
+        // away from its shell's (a `/cd`, also one typed by hand), is where
+        // the relaunch runs.
+        self.note_agent_dir_at_suspend(&terminal_id);
         let not_found = || {
             AgentSuspendError::Target(TerminalTargetError::NotFound {
                 target: target.to_string(),
@@ -945,6 +949,21 @@ impl App {
         kind: crate::terminal::AgentResumeKind,
         name: &str,
     ) {
+        let title = match kind {
+            crate::terminal::AgentResumeKind::Restart => {
+                format!("{name}: restart didn't start — the shell is back")
+            }
+            crate::terminal::AgentResumeKind::Wake => {
+                format!("{name}: couldn't wake — the shell is back")
+            }
+        };
+        self.queue_relaunch_notice(terminal_id, title);
+    }
+
+    /// Fork (agent change dir): queue a toast titled `title` for the pane of
+    /// `terminal_id` (public ids, so a click focuses it); a muted tab gets
+    /// none.
+    pub(super) fn queue_relaunch_notice(&mut self, terminal_id: &TerminalId, title: String) {
         let Some(target) = self
             .terminal_targets()
             .into_iter()
@@ -961,14 +980,6 @@ impl App {
         let label = workspace.display_name_from(&self.state.terminals, &self.terminal_runtimes);
         let body =
             super::actions::notification_context(workspace, &label, target.ws_idx, target.pane_id);
-        let title = match kind {
-            crate::terminal::AgentResumeKind::Restart => {
-                format!("{name}: restart didn't start — the shell is back")
-            }
-            crate::terminal::AgentResumeKind::Wake => {
-                format!("{name}: couldn't wake — the shell is back")
-            }
-        };
         let notice = RelaunchFailureNotice {
             title,
             body: (!body.is_empty()).then_some(body),
@@ -1022,6 +1033,9 @@ impl App {
             .cloned()
             .ok_or_else(not_found)?;
         self.advance_suspended_agent_session(&terminal_id);
+        // Fork (agent change dir): a kept shell elsewhere than the session's
+        // directory is replaced by one started there.
+        self.relocate_kept_shell_for_agent_dir(&terminal_id, resolved);
         let terminal = self
             .state
             .terminals
@@ -1489,7 +1503,7 @@ impl App {
 
     /// Resolve an activation target: a pane id, a live agent name, or the
     /// name stored in a suspended record.
-    fn resolve_suspended_agent_target(
+    pub(super) fn resolve_suspended_agent_target(
         &self,
         target: &str,
     ) -> Result<TerminalTarget, AgentActivateError> {

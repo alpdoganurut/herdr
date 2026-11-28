@@ -4,6 +4,8 @@
 //! - `actions.rs` — state mutations (testable without PTYs/async)
 
 pub(crate) mod actions;
+/// Fork (agent change dir): `agent.change_dir`.
+mod agent_change_dir;
 pub(crate) mod agent_notices;
 mod agent_resume;
 mod agent_suspend;
@@ -230,6 +232,9 @@ pub struct App {
     /// Fork (restart screen): toasts for relaunches that never started,
     /// queued by the scheduler for the server to send (runtime only).
     pub(crate) relaunch_failure_notices: Vec<RelaunchFailureNotice>,
+    /// Fork (agent change dir): `/cd`s waiting for Claude's answer (runtime
+    /// only).
+    pub(crate) agent_dir_changes: agent_change_dir::AgentDirChanges,
     /// The AI news desk: schedule, tab and run in flight (`news.*`).
     pub(crate) news: news::NewsState,
     /// The coordinator (fork): lifecycle, tab, worker and read model.
@@ -871,6 +876,7 @@ impl App {
             agent_autosuspend: agent_autosuspend::AutosuspendState::default(),
             request_from_client_shell: false,
             relaunch_failure_notices: Vec::new(),
+            agent_dir_changes: agent_change_dir::AgentDirChanges::default(),
             #[cfg(not(test))]
             server_hangup_probe: crate::platform::server_hangup_is_recent,
             // Real SIGHUP evidence is process-global; tests opt in per App.

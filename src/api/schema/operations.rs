@@ -211,6 +211,7 @@ mod tests {
             "agent.restart",
             "agent.suspend_force",
             "agent.restart_force",
+            "agent.change_dir",
             "agent.notice_dismiss",
             "agent.message_send",
             "agent.message_claim",

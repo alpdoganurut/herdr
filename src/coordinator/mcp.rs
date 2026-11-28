@@ -168,7 +168,7 @@ your notes are your user's page: change them only when they ask (or via /plus:no
 const TOOL_LINE: &str = "tools: agents_whoami agents_notify agents_list agents_get agents_read agents_messages \
 agents_wait_for_message agents_wait agents_send_message agents_notes_read agents_notes_write \
 agents_set_meta agents_actions agents_rename_tab (team) agents_move_to_group (team) \
-agents_open_tab (team) agents_reopen_tab (team) agents_suspend (team, never yourself) agents_activate (team) agents_restart (team, never yourself) agents_mute (team) agents_dnd (team) agents_reorder_tab (team) agents_reorder_group (coordinator, your user's request) agents_team (your user's request) agents_create_group (your user's request) \
+agents_open_tab (team) agents_reopen_tab (team) agents_suspend (team, never yourself) agents_activate (team) agents_restart (team, never yourself) agents_change_dir (team, never yourself) agents_mute (team) agents_dnd (team) agents_reorder_tab (team) agents_reorder_group (coordinator, your user's request) agents_team (your user's request) agents_create_group (your user's request) \
 agents_show (your user's request) agents_close_tab (your user's request); (team) = your team, or your own tab when you are in none";
 
 /// The etiquette line for a team member.
@@ -185,7 +185,7 @@ your notes are your user's page: change them only when they ask (or via /plus:no
 const TEAM_TOOL_LINE: &str = TOOL_LINE;
 
 /// Every herdr_agents tool, in `tools/list` order.
-pub const TOOL_NAMES: [&str; 30] = [
+pub const TOOL_NAMES: [&str; 31] = [
     "agents_whoami",
     "agents_notify",
     "agents_list",
@@ -209,6 +209,7 @@ pub const TOOL_NAMES: [&str; 30] = [
     "agents_suspend",
     "agents_activate",
     "agents_restart",
+    "agents_change_dir",
     "agents_reorder_tab",
     "agents_reorder_group",
     "agents_mute",
@@ -771,6 +772,7 @@ impl<A: Api> Session<A> {
             "agents_suspend" => self.lifecycle(caller, args, Lifecycle::Suspend),
             "agents_activate" => self.lifecycle(caller, args, Lifecycle::Activate),
             "agents_restart" => self.lifecycle(caller, args, Lifecycle::Restart),
+            "agents_change_dir" => self.change_dir(caller, args),
             "agents_reorder_tab" => self.reorder_tab(caller, args),
             "agents_reorder_group" => self.reorder_group(caller, args),
             "agents_mute" => self.set_quiet(caller, args, Quiet::Mute),
@@ -2561,6 +2563,29 @@ impl<A: Api> Session<A> {
         ))
     }
 
+    /// `agents_change_dir {target, cwd}` (fork, agent change dir): `agent.change_dir` as the caller; the server checks it like
+    /// `agents_restart`.
+    fn change_dir(&self, caller: &Caller, args: &Value) -> ToolResult {
+        let target = req_str(args, "target")?;
+        let cwd = req_str(args, "cwd")?;
+        let pane = self.pane_of(caller, &target)?;
+        let result = self.api.call(Method::AgentChangeDir(
+            crate::api::schema::agent_change_dir::AgentChangeDirParams {
+                target: pane.clone(),
+                cwd: cwd.clone(),
+                caller_pane: Some(caller.pane_id.clone()),
+            },
+        ))?;
+        let pane_id = result["pane_id"].as_str().unwrap_or(&pane).to_string();
+        let cwd = result["cwd"].as_str().unwrap_or(&cwd).to_string();
+        Ok(Reply::new(
+            format!(
+                "changing {target} ({pane_id}) to {cwd}: /cd was typed; herdr records the new directory once Claude confirms (a notice if it does not). Check what did not follow (the plus:cd skill)"
+            ),
+            json!({ "pane_id": pane_id, "action": "change_dir", "cwd": cwd }),
+        ))
+    }
+
     /// `agents_show {target}`: `agents.show` moves the user's view (their
     /// foreground herdr window) to the target's tab; the server allows it
     /// only in the user's turn. A name, label or `coordinator` resolves
@@ -3828,6 +3853,8 @@ pub fn tools() -> Vec<Value> {
             "inputSchema": schema(json!({ "target": target }), &["target"]) }),
         json!({ "name": "agents_restart", "description": "Restart an idle agent: it exits and resumes the same session once its pane is ready (fresh process, same conversation). Only an idle agent (so not yourself, mid-turn). Free in your team; outside it refused; never the coordinator.",
             "inputSchema": schema(json!({ "target": target }), &["target"]) }),
+        json!({ "name": "agents_change_dir", "description": "Move an idle Claude Code agent's session to another directory of this machine with Claude's own /cd: same process and conversation, the new directory from now on (suspend, restart and restore resume it there). The directory must exist. Only a local, idle Claude agent (so not yourself, mid-turn); a suspended one must be activated first. herdr changes no Claude configuration: local MCP servers and untracked project files stay behind (see the plus:cd skill). Free in your team; outside it refused; never the coordinator.",
+            "inputSchema": schema(json!({ "target": target, "cwd": string("Absolute path of an existing directory") }), &["target", "cwd"]) }),
         json!({ "name": "agents_reorder_tab", "description": "Move a tab to another place among its group's tabs (1 = first). Free in your team (your own tab too); outside it refused; never the coordinator's tab. The coordinator: in your user's turn.",
             "inputSchema": schema(json!({
                 "target": target,
@@ -4524,6 +4551,12 @@ mod tests {
                     let pane = self.canonical(&params.target).ok_or_else(not_found)?;
                     Ok(json!({ "type": "agent_restarted", "pane_id": pane }))
                 }
+                Method::AgentChangeDir(params) => {
+                    let pane = self.canonical(&params.target).ok_or_else(not_found)?;
+                    Ok(
+                        json!({ "type": "agent_change_dir_accepted", "pane_id": pane, "cwd": params.cwd }),
+                    )
+                }
                 Method::AgentMessageClaim(params) => {
                     let mut queue = self.message_queue.borrow_mut();
                     let before = queue.len();
@@ -4731,7 +4764,7 @@ mod tests {
             .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 30);
+        assert_eq!(tools.len(), 31);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, TOOL_NAMES, "listed in TOOL_NAMES order");
         for tool in &tools {
@@ -4779,6 +4812,10 @@ mod tests {
             ("agents_suspend", json!({ "target": "rev" })),
             ("agents_activate", json!({ "target": "rev" })),
             ("agents_restart", json!({ "target": "rev" })),
+            (
+                "agents_change_dir",
+                json!({ "target": "rev", "cwd": "/tmp" }),
+            ),
             (
                 "agents_reorder_tab",
                 json!({ "target": "rev", "position": 1 }),
@@ -4834,7 +4871,7 @@ mod tests {
     #[test]
     fn close_and_reopen_are_the_only_tools_not_preapproved() {
         let approved: Vec<&str> = preapproved_tools().collect();
-        assert_eq!(approved.len(), 28);
+        assert_eq!(approved.len(), 29);
         for tool in TOOL_NAMES {
             assert_eq!(
                 approved.contains(&tool),
@@ -5099,7 +5136,7 @@ mod tests {
         let list = s
             .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 30);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 31);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5896,6 +5933,40 @@ mod tests {
             out.text
         );
         assert_eq!(world.calls_of("agents.restart").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn change_dir_goes_to_the_server_by_pane_as_the_caller() {
+        let (dir, world) = world("mcp-change-dir");
+        let mut s = session(&world, "w3:p1", Verdict::Verified);
+        let out = call(
+            &mut s,
+            "agents_change_dir",
+            json!({ "target": "reviewer", "cwd": "/srv/new" }),
+        );
+        assert!(!out.is_error, "{}", out.text);
+        assert!(
+            body(&out).starts_with("changing reviewer (w3:p2) to /srv/new"),
+            "{}",
+            out.text
+        );
+        assert!(body(&out).contains("plus:cd"), "{}", out.text);
+        assert_eq!(out.data["action"], "change_dir");
+        let Method::AgentChangeDir(params) = &world.calls_of("agent.change_dir")[0] else {
+            panic!("a change");
+        };
+        assert_eq!(params.caller_pane.as_deref(), Some("w3:p1"));
+        assert_eq!(params.target, "w3:p2", "resolved to its pane");
+        assert_eq!(params.cwd, "/srv/new");
+        // Both arguments are required; nothing reaches the server without.
+        let out = call(&mut s, "agents_change_dir", json!({ "target": "reviewer" }));
+        assert!(
+            body(&out).starts_with("error invalid_request"),
+            "{}",
+            out.text
+        );
+        assert_eq!(world.calls_of("agent.change_dir").len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

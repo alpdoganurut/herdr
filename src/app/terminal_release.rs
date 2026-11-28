@@ -539,11 +539,25 @@ impl App {
 
     /// Shut the pane's runtime down, keeping its directory; the exit it
     /// owes closes nothing.
-    fn release_terminal(&mut self, ws_idx: usize, pane_id: PaneId, terminal_id: &TerminalId) {
+    pub(super) fn release_terminal(
+        &mut self,
+        ws_idx: usize,
+        pane_id: PaneId,
+        terminal_id: &TerminalId,
+    ) {
+        // Fork (agent change dir): a session moved with `/cd` gets its new
+        // shell there, not where the old shell was.
         let cwd = self
-            .terminal_runtimes
+            .state
+            .terminals
             .get(terminal_id)
-            .and_then(crate::terminal::TerminalRuntime::cwd_for_persistence);
+            .and_then(TerminalState::agent_dir)
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| {
+                self.terminal_runtimes
+                    .get(terminal_id)
+                    .and_then(crate::terminal::TerminalRuntime::cwd_for_persistence)
+            });
         if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
             if let Some(cwd) = cwd {
                 terminal.cwd = cwd;

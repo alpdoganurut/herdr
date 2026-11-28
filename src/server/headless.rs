@@ -3611,6 +3611,8 @@ impl HeadlessServer {
         changed |= self.app.maybe_run_agents_migration(now);
         changed |= self.app.escalate_suspended_agent_exits(now);
         changed |= self.app.start_pending_agent_restarts(now);
+        // Fork (agent change dir): Claude's answers to typed `/cd`s.
+        changed |= self.app.poll_agent_dir_changes(now);
         // Fork (suspended release): settled suspended panes give back their
         // idle shell (O(1) unless due).
         changed |= self.app.release_suspended_terminals(now);

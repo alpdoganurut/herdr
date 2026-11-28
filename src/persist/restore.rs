@@ -780,6 +780,34 @@ fn reinstate_agent_state_since(
     }
 }
 
+/// Fork (agent change dir): an agent moved with `/cd` keeps its directory on
+/// the restored terminal (when the pane comes back with its session).
+fn reinstate_agent_dir(
+    snap: &TabSnapshot,
+    panes: &HashMap<PaneId, PaneState>,
+    reverse_id_map: &HashMap<PaneId, u32>,
+    terminals: &mut [TerminalState],
+) {
+    for (new_id, pane) in panes {
+        let Some(dir) = reverse_id_map
+            .get(new_id)
+            .and_then(|old_id| snap.panes.get(old_id))
+            .and_then(|saved| saved.agent_dir.as_ref())
+        else {
+            continue;
+        };
+        if let Some(terminal) = terminals
+            .iter_mut()
+            .find(|terminal| terminal.id == pane.attached_terminal_id)
+        {
+            // Only for a pane that comes back with its agent's session.
+            if terminal.persistable_agent_session().is_some() {
+                terminal.set_agent_dir(Some(dir.clone()), false);
+            }
+        }
+    }
+}
+
 pub(crate) fn restored_worktree_space_membership(
     space: Option<crate::workspace::WorktreeSpaceMembership>,
 ) -> Option<crate::workspace::WorktreeSpaceMembership> {
@@ -1200,6 +1228,7 @@ fn restore_tab(
     let layout = TileLayout::from_saved(node, focus);
     reinstate_agent_meta(snap, &panes, &reverse_id_map, &mut terminals);
     reinstate_agent_state_since(snap, &panes, &reverse_id_map, &mut terminals);
+    reinstate_agent_dir(snap, &panes, &reverse_id_map, &mut terminals);
 
     (
         Some((
@@ -2444,6 +2473,7 @@ mod tests {
                         super::super::snapshot::PaneSnapshot {
                             agent_meta: Default::default(),
                             agent_state_since: None,
+                            agent_dir: None,
                             cwd,
                             label: None,
                             agent_name: Some("reviewer".into()),
@@ -2645,6 +2675,7 @@ mod tests {
                         super::super::snapshot::PaneSnapshot {
                             agent_meta: Default::default(),
                             agent_state_since: None,
+                            agent_dir: None,
                             cwd,
                             label: Some("reviewer".into()),
                             agent_name: Some("reviewer".into()),
@@ -2727,6 +2758,7 @@ mod tests {
         let pane = super::super::snapshot::PaneSnapshot {
             agent_meta: Some(meta.clone()),
             agent_state_since: None,
+            agent_dir: None,
             cwd: cwd.clone(),
             label: None,
             agent_name: None,
@@ -2887,6 +2919,7 @@ mod tests {
                             super::super::snapshot::PaneSnapshot {
                                 agent_meta: Default::default(),
                                 agent_state_since: None,
+                                agent_dir: None,
                                 cwd: cwd.clone(),
                                 label: None,
                                 agent_name: None,
@@ -2902,6 +2935,7 @@ mod tests {
                             super::super::snapshot::PaneSnapshot {
                                 agent_meta: Default::default(),
                                 agent_state_since: None,
+                                agent_dir: None,
                                 cwd: cwd.clone(),
                                 label: None,
                                 agent_name: None,
@@ -2959,6 +2993,7 @@ mod tests {
                 super::super::snapshot::PaneSnapshot {
                     agent_meta: Default::default(),
                     agent_state_since: None,
+                    agent_dir: None,
                     cwd: cwd.clone(),
                     label: None,
                     agent_name: None,
@@ -2973,6 +3008,7 @@ mod tests {
         let final_pane = super::super::snapshot::PaneSnapshot {
             agent_meta: Default::default(),
             agent_state_since: None,
+            agent_dir: None,
             cwd: cwd.clone(),
             label: Some("planner".into()),
             agent_name: Some("planner".into()),
@@ -3186,6 +3222,7 @@ mod tests {
                         super::super::snapshot::PaneSnapshot {
                             agent_meta: Default::default(),
                             agent_state_since: None,
+                            agent_dir: None,
                             cwd,
                             label: None,
                             agent_name: None,
@@ -3635,6 +3672,63 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn fork_smoke_a_session_moved_with_cd_keeps_its_directory_through_a_restore() {
+        let (mut snapshot, _) = snapshot_with_saved_pane_history();
+        let moved = std::env::temp_dir().join("herdr-agent-dir-restore");
+        let pane = snapshot.workspaces[0].tabs[0]
+            .panes
+            .get_mut(&0)
+            .expect("saved pane");
+        pane.agent_session = Some(super::super::snapshot::PaneAgentSessionSnapshot {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            kind: crate::agent_resume::AgentSessionRefKind::Id,
+            value: "moved-session".into(),
+            transcript_path: None,
+        });
+        pane.agent_dir = Some(moved.clone());
+        // JSON both ways; an older snapshot has none.
+        let json = serde_json::to_value(&*pane).unwrap();
+        assert_eq!(json["agent_dir"], moved.display().to_string());
+        let mut old = json.clone();
+        old.as_object_mut().unwrap().remove("agent_dir");
+        let old: super::super::snapshot::PaneSnapshot = serde_json::from_value(old).unwrap();
+        assert_eq!(old.agent_dir, None);
+        let snapshot: SessionSnapshot =
+            serde_json::from_value(serde_json::to_value(&snapshot).unwrap()).unwrap();
+
+        let (events, _events_rx) = mpsc::channel(8);
+        let (workspaces, terminals, runtimes) = restore(
+            &snapshot,
+            None,
+            24,
+            80,
+            0,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            false,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+        let terminal = terminals.values().next().expect("restored terminal");
+        assert_eq!(
+            terminal.agent_dir(),
+            Some(moved.as_path()),
+            "kept for the session"
+        );
+        // A capture keeps it over the restored shell's own directory.
+        let mut runtimes = crate::terminal::TerminalRuntimeRegistry::from(runtimes);
+        let again = crate::persist::capture(&workspaces, &terminals, &runtimes, Some(0), 0);
+        let pane = &again.workspaces[0].tabs[0].panes.values().next().unwrap();
+        assert_eq!(pane.agent_dir.as_ref(), Some(&moved));
+        assert_eq!(pane.cwd, moved);
+        for (_, runtime) in runtimes.drain() {
+            runtime.shutdown();
+        }
+    }
+
     /// Fork: the saved agent state time is parked on the restored terminal
     /// until its agent's state is known; a capture before then keeps it.
     #[tokio::test]
@@ -3916,6 +4010,7 @@ mod tests {
             super::super::snapshot::PaneSnapshot {
                 agent_meta: Default::default(),
                 agent_state_since: None,
+                agent_dir: None,
                 cwd: cwd.clone(),
                 label: None,
                 agent_name: None,
@@ -4011,6 +4106,7 @@ mod tests {
                 super::super::snapshot::PaneSnapshot {
                     agent_meta: Default::default(),
                     agent_state_since: None,
+                    agent_dir: None,
                     cwd: cwd.clone(),
                     label: None,
                     agent_name: None,

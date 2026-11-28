@@ -110,10 +110,18 @@ impl App {
         terminal_id: &crate::terminal::TerminalId,
         session: PersistedAgentSession,
     ) -> TranscriptBackupRequest {
+        // Fork (agent change dir): a session moved with `/cd` first.
         let cwd = self
-            .terminal_runtimes
+            .state
+            .terminals
             .get(terminal_id)
-            .and_then(|runtime| runtime.cwd_for_persistence())
+            .and_then(crate::terminal::TerminalState::agent_dir)
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| {
+                self.terminal_runtimes
+                    .get(terminal_id)
+                    .and_then(|runtime| runtime.cwd_for_persistence())
+            })
             .or_else(|| {
                 self.state
                     .terminals

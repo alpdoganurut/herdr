@@ -1318,6 +1318,29 @@
           ],
           "type": "object"
         },
+        "AgentChangeDirParams": {
+          "description": "Move the idle Claude Code agent hosted by `target` (a pane id or an agent\nname) to the existing directory `cwd`: herdr types `/cd <cwd>` into its\nprompt and, once Claude confirms, records the new directory for the\npane. Without `caller_pane` the caller is the user; an agent names its\nown pane and is checked like `agents.restart`.",
+          "properties": {
+            "caller_pane": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cwd": {
+              "description": "An absolute path to an existing directory on the server's machine.",
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "cwd"
+          ],
+          "type": "object"
+        },
         "AgentHistoryParams": {
           "description": "Read an agent's last conversation from its native transcript; `target`\nis a pane id or an agent name (a suspended agent's saved name works).",
           "properties": {
@@ -10298,6 +10321,23 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/AgentHistoryParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Fork (agent change dir): move a live Claude Code session to another\ndirectory with its own `/cd`.",
+          "properties": {
+            "method": {
+              "const": "agent.change_dir",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentChangeDirParams"
             }
           },
           "required": [
@@ -21317,6 +21357,27 @@
               "required": [
                 "type",
                 "history"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Fork (agent change dir): `agent.change_dir` was accepted: `/cd` was\ntyped into the agent; herdr records `cwd` once Claude confirms.",
+              "properties": {
+                "cwd": {
+                  "type": "string"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "agent_change_dir_accepted",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "cwd"
               ],
               "type": "object"
             },

@@ -120,6 +120,12 @@ pub enum ResponseResult {
     AgentHistory {
         history: super::agent_history::AgentHistoryInfo,
     },
+    /// Fork (agent change dir): `agent.change_dir` was accepted: `/cd` was
+    /// typed into the agent; herdr records `cwd` once Claude confirms.
+    AgentChangeDirAccepted {
+        pane_id: String,
+        cwd: String,
+    },
     AgentTranscripts {
         store_dir: String,
         /// Whether backup passes run (the config flag and session

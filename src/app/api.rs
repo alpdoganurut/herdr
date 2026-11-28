@@ -1338,6 +1338,9 @@ impl App {
             Method::AgentRestartForce(params) => {
                 return self.handle_agent_restart_force(request.id, params);
             }
+            Method::AgentChangeDir(params) => {
+                return self.handle_agent_change_dir(request.id, params)
+            }
             Method::AgentHistory(_) => {
                 return responses::encode_error(
                     request.id,

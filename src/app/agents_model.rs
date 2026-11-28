@@ -4028,7 +4028,7 @@ pub(crate) mod tests {
 
     /// A live Claude with a native session and a runtime in `pane` (what
     /// agent.suspend needs).
-    fn host_suspendable(
+    pub(crate) fn host_suspendable(
         app: &mut App,
         pane: PaneId,
         name: &str,

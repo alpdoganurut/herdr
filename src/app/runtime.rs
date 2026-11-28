@@ -160,6 +160,8 @@ impl App {
             self.state.next_managed_agent_deadline(),
             self.state.next_suspended_agent_exit_deadline(),
             self.state.next_suspended_agent_resume_deadline(),
+            // Fork (agent change dir): a `/cd` waiting for Claude's answer.
+            self.agent_dir_changes.next_deadline(),
             include_git_refresh
                 .then(|| self.git_refresh_deadline())
                 .flatten(),

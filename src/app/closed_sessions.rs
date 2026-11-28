@@ -86,10 +86,15 @@ impl App {
             agent_meta: Some(terminal.agent_meta().clone()).filter(|meta| !meta.is_empty()),
             closed_by: self.agents_model.close_actor.clone(),
         };
-        let cwd = self
-            .terminal_runtimes
-            .get(terminal_id)
-            .and_then(|runtime| runtime.cwd_for_persistence())
+        // Fork (agent change dir): a session moved with `/cd` first.
+        let cwd = terminal
+            .agent_dir()
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| {
+                self.terminal_runtimes
+                    .get(terminal_id)
+                    .and_then(|runtime| runtime.cwd_for_persistence())
+            })
             .unwrap_or_else(|| terminal.cwd.clone());
         Some(ClosedSessionInfo {
             id: closed_sessions::entry_id(

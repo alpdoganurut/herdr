@@ -359,6 +359,16 @@ pub(super) fn agent_command() -> Command {
                 ),
         )
         .subcommand(
+            Command::new("cd")
+                .about("Move an idle Claude Code agent's session to another directory (its /cd)")
+                .override_usage("herdr agent cd <TARGET> <DIR>")
+                .arg(required("target", "TARGET"))
+                .arg(required("dir", "DIR"))
+                .after_help(
+                    "Types `/cd <DIR>` (DIR made absolute against this shell's directory, canonicalized) into the idle Claude Code agent's prompt and returns once typed (`agent_change_dir_accepted`). When Claude answers `Moved to <DIR>` the pane's directory becomes DIR, and later suspends, restarts and restores resume the session there; if Claude refuses (or you decline its trust question), a notice says why and the pane's directory stays. Without an answer within 10 s a notice says it is not confirmed yet, and herdr still applies a confirmation that comes within 5 minutes. Herdr changes no Claude configuration: local MCP servers and untracked project files stay with the old directory (the plus:cd skill reports them). Refused: a missing directory (`change_dir_cwd_invalid`), an agent that is not a local Claude Code (`agent_not_movable`), a suspended one (`agent_suspended`: activate it first), a working or blocked one, while you type in it, while another change waits (`agent_change_dir_pending`).\n\nnext: herdr agent read <TARGET>",
+                ),
+        )
+        .subcommand(
             Command::new("handoff")
                 .about("Have a Claude agent write a handoff, then compact it")
                 .override_usage("herdr agent handoff <TARGET>")
@@ -1287,7 +1297,7 @@ mod tests {
     #[test]
     fn spec_models_agent_suspend_and_activate_targets() {
         let cmd = super::command();
-        for name in ["suspend", "activate", "restart", "handoff"] {
+        for name in ["suspend", "activate", "restart", "handoff", "cd"] {
             let command = command_path(&cmd, &["agent", name]);
             let target = command
                 .get_arguments()

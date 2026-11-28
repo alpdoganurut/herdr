@@ -496,6 +496,18 @@ pub struct TerminalState {
     /// process identification; read through [`Self::agent_remote`]. Runtime
     /// only, never persisted.
     agent_remote: Option<(Agent, crate::detect::remote::RemoteOrigin)>,
+    /// Fork (agent change dir): the directory the pane's agent runs in when
+    /// it differs from its shell's: set by a confirmed `/cd`
+    /// (src/app/agent_change_dir.rs) and at suspend from the agent's own
+    /// process. It belongs to the agent, not to a session id (`/clear` and a
+    /// session chain keep it), and goes when the agent exits unparked or the
+    /// pane respawns its shell. It wins over the shell's directory for
+    /// persistence and relaunches; saved as `PaneSnapshot.agent_dir`.
+    agent_dir: Option<std::path::PathBuf>,
+    /// Fork (agent change dir): the agent's process was seen in `agent_dir`
+    /// (it follows `/cd`), so its directory at suspend is trusted, also when
+    /// it is back in its shell's.
+    agent_dir_follows_process: bool,
 }
 
 /// Most subagents a pane tracks; further starts are ignored until some stop.
@@ -566,7 +578,28 @@ impl TerminalState {
             agent_resuming: None,
             agent_resume_failed: None,
             agent_remote: None,
+            agent_dir: None,
+            agent_dir_follows_process: false,
         }
+    }
+
+    /// Fork (agent change dir): the directory the pane's agent (live or
+    /// parked) runs in, when it differs from its shell's.
+    pub fn agent_dir(&self) -> Option<&std::path::Path> {
+        self.agent_dir.as_deref()
+    }
+
+    /// Fork (agent change dir): the pane's agent runs in `dir` (`None`: where
+    /// its shell is); `follows`: its process was seen there.
+    pub fn set_agent_dir(&mut self, dir: Option<std::path::PathBuf>, follows: bool) {
+        self.agent_dir_follows_process = follows && dir.is_some();
+        self.agent_dir = dir;
+    }
+
+    /// Fork (agent change dir): whether the agent's process is known to
+    /// follow `/cd`.
+    pub fn agent_dir_follows_process(&self) -> bool {
+        self.agent_dir_follows_process
     }
 
     /// Fork (agents v2): when this terminal state was created.
@@ -1098,6 +1131,12 @@ impl TerminalState {
                     })
             {
                 self.persisted_agent_session = None;
+            }
+            // Fork (agent change dir): an agent that exits unparked takes its
+            // directory with it; a parked one keeps it for the relaunch.
+            if agent.is_some() && self.suspended_agent.is_none() {
+                self.agent_dir = None;
+                self.agent_dir_follows_process = false;
             }
             if !newer_custom_authority
                 && agent.is_some()
@@ -2921,6 +2960,9 @@ impl TerminalState {
         self.agent_process_acquisition_pending = false;
         self.pending_agent_resume_plan = None;
         self.agent_resuming = None;
+        // Fork (agent change dir): a new shell, no agent directory.
+        self.agent_dir = None;
+        self.agent_dir_follows_process = false;
         self.clear_agent_name();
         // The parked session outlives the shell that hosted the agent; only
         // the exit wait is over.
