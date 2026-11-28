@@ -148,7 +148,7 @@ pub(crate) fn render_global_menu(
         let highlighted = index == menu.highlighted;
         let style = if highlighted {
             Style::default()
-                .fg(panel_contrast_fg(palette))
+                .fg(palette.accent_foreground())
                 .bg(palette.accent)
                 .add_modifier(Modifier::BOLD)
         } else {

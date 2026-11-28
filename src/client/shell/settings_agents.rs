@@ -688,7 +688,7 @@ fn draw_row(
 ) {
     let base = if selected {
         Style::default()
-            .fg(panel_contrast_fg(palette))
+            .fg(palette.accent_foreground())
             .bg(palette.accent)
             .add_modifier(Modifier::BOLD)
     } else if dimmed {
@@ -857,7 +857,7 @@ pub(super) fn render_agents_section(
                 confirm,
                 confirm_label,
                 Style::default()
-                    .fg(panel_contrast_fg(palette))
+                    .fg(palette.accent_foreground())
                     .bg(palette.accent)
                     .add_modifier(Modifier::BOLD),
             );

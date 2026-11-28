@@ -91,7 +91,7 @@ pub(super) fn render_swatches(
         let is_highlighted = highlighted == Some(index);
         let base = if is_highlighted {
             Style::default()
-                .fg(panel_contrast_fg(palette))
+                .fg(palette.accent_foreground())
                 .bg(palette.accent)
                 .add_modifier(Modifier::BOLD)
         } else {

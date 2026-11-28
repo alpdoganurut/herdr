@@ -408,7 +408,7 @@ fn draw_row(
 ) {
     let style = if selected {
         Style::default()
-            .fg(super::panel_contrast_fg(palette))
+            .fg(palette.accent_foreground())
             .bg(palette.accent)
             .add_modifier(Modifier::BOLD)
     } else {

@@ -77,7 +77,7 @@ fn tabs_state(statuses: [AgentStatus; 3]) -> ClientShellState {
     config.ui.sidebar_layout = SidebarLayoutConfig::Tabs;
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
     // The host reported its background, so the default one interpolates.
-    state.host_background = Some(crate::terminal_theme::RgbColor {
+    state.host_theme.background = Some(crate::terminal_theme::RgbColor {
         r: 0x1e,
         g: 0x1e,
         b: 0x2e,

@@ -148,7 +148,8 @@ impl ClientShellState {
 
     /// The terminal default background's RGB, when the host reported it.
     pub(super) fn breathe_reset_rgb(&self) -> Option<Rgb> {
-        self.host_background
+        self.host_theme
+            .background
             .map(|color| (color.r, color.g, color.b))
     }
 

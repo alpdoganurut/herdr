@@ -539,7 +539,7 @@ fn draw_item(
     let disabled = item.look.kind == MenuKind::Disabled;
     let row_style = if highlighted {
         Style::default()
-            .fg(panel_contrast_fg(palette))
+            .fg(palette.accent_foreground())
             .bg(if danger {
                 palette.red
             } else if disabled {

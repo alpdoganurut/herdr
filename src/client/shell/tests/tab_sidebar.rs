@@ -2436,7 +2436,7 @@ fn spaces_layout_tints_unfocused_tab_bar_labels_only() {
     assert!(text_fgs(&frame, rect("tab_2"), "planner")
         .iter()
         .all(|fg| *fg == red));
-    let contrast = color_to_u32(panel_contrast_fg(palette));
+    let contrast = color_to_u32(palette.accent_foreground());
     assert!(text_fgs(&frame, rect("tab_1"), "reviewer")
         .iter()
         .all(|fg| *fg == contrast));
@@ -3698,7 +3698,11 @@ fn chrome_rows_use_sidebar_chrome_and_list_keeps_sidebar_bg() {
             ratatui::style::Color::Rgb(0x10, 0x10, 0x10),
         ),
     ] {
-        let palette = crate::app::client_palette_for_appearance(&runtime, appearance);
+        let palette = crate::app::client_palette_for_appearance(
+            &runtime,
+            Some(appearance),
+            &crate::terminal_theme::TerminalTheme::default(),
+        );
         assert_eq!(palette.sidebar_chrome(), expected, "{appearance:?}");
         let mut shell_config = ClientShellConfig::from_config(&config);
         shell_config.palette = palette;

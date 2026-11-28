@@ -119,7 +119,7 @@ pub(super) fn render_remind_row(
         let current = remind.current == Some(every);
         let style = if highlighted == Some(index) {
             Style::default()
-                .fg(panel_contrast_fg(palette))
+                .fg(palette.accent_foreground())
                 .bg(palette.accent)
                 .add_modifier(Modifier::BOLD)
         } else if current {

@@ -741,7 +741,7 @@ fn draw_row(
 ) {
     let base = if selected {
         Style::default()
-            .fg(panel_contrast_fg(palette))
+            .fg(palette.accent_foreground())
             .bg(palette.accent)
             .add_modifier(Modifier::BOLD)
     } else {

@@ -308,7 +308,7 @@ fn destructive_items_are_red_with_a_red_cursor_bar() {
     assert_eq!(cell(&frame, row.x + 3, row.y).bg, color(palette.red));
     assert_eq!(
         cell(&frame, row.x + 3, row.y).fg,
-        color(super::super::panel_contrast_fg(&palette))
+        color(palette.accent_foreground())
     );
 }
 
