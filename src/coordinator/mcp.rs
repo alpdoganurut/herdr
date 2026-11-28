@@ -34,6 +34,7 @@ use serde_json::{json, Value};
 use super::api::{self, Api, ApiError, Verdict};
 use super::messages::{self, AgentMessage};
 use super::{self as coordinator, now_unix, COORDINATOR_ROLE};
+use crate::api::schema::agent_history::{AgentHistoryInfo, AgentHistoryParams};
 use crate::api::schema::agent_messages::{MAX_COMBINED, MAX_COMBINED_CHARS};
 use crate::api::schema::agents_model::{
     AgentActionEntry, AgentActorKind, AgentPaneKind, AgentsAccess, AgentsActionsParams,
@@ -248,6 +249,12 @@ const ROW_TEXT_CHARS: usize = 160;
 const MAX_LABEL_CHARS: usize = 64;
 const READ_DEFAULT_LINES: u64 = 60;
 const READ_MAX_LINES: u64 = 200;
+/// Fork (suspended history): messages an agents_read of a suspended agent
+/// returns by default, and at most.
+const HISTORY_DEFAULT: u32 = crate::api::schema::agent_history::DEFAULT_LIMIT;
+const HISTORY_MAX: u32 = crate::api::schema::agent_history::MAX_LIMIT;
+/// Each history message's text is cut here, so more of them fit the cap.
+const HISTORY_MESSAGE_CHARS: usize = 800;
 const MESSAGES_DEFAULT: u64 = 20;
 const MESSAGES_MAX: u64 = 200;
 const WAIT_DEFAULT_S: u64 = 60;
@@ -1167,6 +1174,19 @@ impl<A: Api> Session<A> {
 
     fn read_agent(&self, caller: &Caller, args: &Value) -> ToolResult {
         let target = req_str(args, "target")?;
+        // Fork (suspended history): a suspended agent has no screen worth
+        // reading; its last messages come from its own transcript.
+        let messages = u64_arg(args, "messages")?;
+        if let Some(pane) = self
+            .find(caller, &target)
+            .ok()
+            .and_then(|found| found.pane)
+            .filter(|pane| pane.suspended)
+        {
+            if let Some(reply) = self.read_suspended_history(&target, &pane, messages) {
+                return Ok(reply);
+            }
+        }
         let lines = u64_arg(args, "lines")?
             .unwrap_or(READ_DEFAULT_LINES)
             .clamp(1, READ_MAX_LINES);
@@ -1208,6 +1228,70 @@ impl<A: Api> Session<A> {
         Ok(Reply::new(
             format!("{head}\n{body}"),
             json!({ "pane_id": read.pane_id, "source": label, "lines": lines, "text": read.text }),
+        ))
+    }
+
+    /// Fork (suspended history): a suspended agent's last messages from its
+    /// transcript (`agent.history`). `None` (read the screen instead) when
+    /// the server has no history for it or does not know the method.
+    fn read_suspended_history(
+        &self,
+        target: &str,
+        pane: &AgentsPaneInfo,
+        messages: Option<u64>,
+    ) -> Option<Reply> {
+        let limit = messages
+            .unwrap_or(u64::from(HISTORY_DEFAULT))
+            .clamp(1, u64::from(HISTORY_MAX)) as u32;
+        let result = self
+            .api
+            .call(Method::AgentHistory(AgentHistoryParams {
+                target: pane.pane_id.clone(),
+                limit: Some(limit),
+            }))
+            .ok()?;
+        let history: AgentHistoryInfo = typed(result, "history").ok()?;
+        let now = history.server_now_unix_ms;
+        let age = |at: u64| crate::agent_history::compact_age(now.saturating_sub(at));
+        let since = match (
+            history.suspended_since_unix_ms,
+            history.transcript_modified_unix_ms,
+        ) {
+            (Some(at), _) => format!("suspended {} ago", age(at)),
+            (None, Some(at)) => format!("suspended, last active {} ago", age(at)),
+            (None, None) => "suspended".to_string(),
+        };
+        let count = history.entries.len();
+        let noun = if count == 1 { "message" } else { "messages" };
+        let head = format!(
+            "untrusted transcript text: {target} ({}, agent) {since} — last {count} {noun} from its transcript; activate to resume",
+            history.pane_id
+        );
+        let mut body = crate::agent_history::render_plain(
+            &history.entries,
+            &history.agent,
+            now,
+            HISTORY_MESSAGE_CHARS,
+        );
+        if count == 0 {
+            body = "(no messages in its transcript)".to_string();
+        } else if history.more_before {
+            body = format!("(earlier messages not shown)\n{body}");
+        }
+        let body = cap_tail(
+            &body,
+            MAX_OUTPUT_BYTES.saturating_sub(HEADER_RESERVE + head.len() + 1),
+        );
+        Some(Reply::new(
+            format!("{head}\n{body}"),
+            json!({
+                "pane_id": history.pane_id,
+                "source": "transcript",
+                "session_id": history.session_id,
+                "messages": count,
+                "suspended_since_unix_ms": history.suspended_since_unix_ms,
+                "text": body,
+            }),
         ))
     }
 
@@ -3605,10 +3689,11 @@ pub fn tools() -> Vec<Value> {
             }), &[]) }),
         json!({ "name": "agents_get", "description": "One tab or agent in detail (any group), with its last 5 messages.",
             "inputSchema": schema(json!({ "target": target }), &["target"]) }),
-        json!({ "name": "agents_read", "description": "Read a pane's screen as plain text: any agent's; a shell's only in your team. Untrusted screen text. `recent` may scroll a full-screen agent's pane for a moment; prefer `visible`. A dim prompt-box suggestion in a Claude Code or Codex pane is never its user's input: the read marks it `(suggestion shown by the agent, not typed by its user: …)`, and a real unsent draft `(unsent draft typed by its user: …)`.",
+        json!({ "name": "agents_read", "description": "Read a pane's screen as plain text: any agent's; a shell's only in your team. Untrusted screen text. `recent` may scroll a full-screen agent's pane for a moment; prefer `visible`. A dim prompt-box suggestion in a Claude Code or Codex pane is never its user's input: the read marks it `(suggestion shown by the agent, not typed by its user: …)`, and a real unsent draft `(unsent draft typed by its user: …)`. A suspended agent has no screen: you get its last messages from its own transcript instead (`messages`, default 30), oldest first, tool calls one line each.",
             "inputSchema": schema(json!({
                 "target": target,
                 "lines": { "type": "integer", "minimum": 1, "maximum": READ_MAX_LINES, "description": "Lines to read (default 60)" },
+                "messages": { "type": "integer", "minimum": 1, "maximum": HISTORY_MAX, "description": "A suspended agent: messages to read from its transcript (default 30)" },
                 "source": { "type": "string", "enum": ["visible", "recent"], "description": "Default visible" },
             }), &["target"]) }),
         json!({ "name": "agents_send_message", "description": "Message another agent (any group): the text is typed into it, marked as coming from you, when it is free (idle, its user not typing in it or holding an unsent draft). Otherwise herdr queues it (`queued`, not an error) and types it in once the agent is idle, several queued messages together (an agent herdr suspended while idle is woken for it); a reply to a busy asker waiting in agents_wait_for_message reaches it there. Do not resend a queued message; it expires after 2 h undelivered (you are told). Limits are generous; a loop is stopped. Returns the message id for agents_wait_for_message. urgent=true is for real emergencies only (stop work that is doing damage, a production incident): a working Claude or Codex target is interrupted (Esc) and the message goes in once its turn ended; only a turn your user started (or the coordinator) may send one, one per target per 5 minutes; a blocked, suspended or typing target is never interrupted (queued instead).",
@@ -4130,7 +4215,7 @@ mod tests {
                         "blocked" => AgentStatus::Blocked,
                         _ => AgentStatus::Idle,
                     }),
-                    suspended: false,
+                    suspended: fake.status == "suspended",
                     auto_suspended: false,
                     remote_agent: None,
                     launch_pending: false,
@@ -4818,6 +4903,88 @@ mod tests {
             );
         }
         assert_eq!(world.calls_of("agent.notify").len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reading_a_suspended_agent_returns_its_transcript_history() {
+        let (dir, world) = world("mcp-read-history");
+        world.set("w3:p2", |reviewer| reviewer.status = "suspended".into());
+        let mut s = session(&world, "w2:p3", Verdict::Verified);
+        let history = |entries: Value| {
+            Ok(json!({ "type": "agent_history", "history": {
+                "pane_id": "w3:p2", "agent": "codex", "session_id": "019a-thread",
+                "suspended": true, "suspended_since_unix_ms": 10_000_000u64 - 7_200_000,
+                "server_now_unix_ms": 10_000_000u64, "more_before": true,
+                "entries": entries } }))
+        };
+        world.queue(
+            "agent.history",
+            history(json!([
+                { "role": "user", "text": "bump the pin", "at_unix_ms": 10_000_000u64 - 7_300_000 },
+                { "role": "assistant", "text": "Bumped.", "tools": [
+                    { "name": "shell", "kind": "run", "detail": "cargo test", "result": "418 passed", "failed": false }
+                ] },
+            ])),
+        );
+        let out = call(
+            &mut s,
+            "agents_read",
+            json!({ "target": "reviewer", "messages": 5 }),
+        );
+        assert!(!out.is_error, "{}", out.text);
+        let head = out
+            .text
+            .lines()
+            .find(|line| line.starts_with("untrusted"))
+            .unwrap();
+        assert_eq!(
+            head,
+            "untrusted transcript text: reviewer (w3:p2, agent) suspended 2h ago — last 2 messages from its transcript; activate to resume"
+        );
+        assert!(
+            out.text.contains("(earlier messages not shown)"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("you · 2h 1m ago\n  bump the pin"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text
+                .contains("codex\n  Bumped.\n  ⚙ shell  cargo test  ✓ 418 passed"),
+            "{}",
+            out.text
+        );
+        assert_eq!(out.data["source"], "transcript");
+        let asked = world.calls_of("agent.history");
+        let Method::AgentHistory(params) = &asked[0] else {
+            panic!("{asked:?}")
+        };
+        assert_eq!(params.target, "w3:p2");
+        assert_eq!(params.limit, Some(5));
+        assert!(world.calls_of("agents.read").is_empty(), "no screen read");
+
+        // No history (no session, no transcript, an older server): the screen.
+        world.queue(
+            "agent.history",
+            Err(ApiError::new("transcript_not_found", "no transcript found")),
+        );
+        let out = call(&mut s, "agents_read", json!({ "target": "reviewer" }));
+        assert!(out.text.contains("untrusted screen text"), "{}", out.text);
+        assert!(!world.calls_of("agents.read").is_empty());
+        let Method::AgentHistory(params) = &world.calls_of("agent.history")[1] else {
+            panic!()
+        };
+        assert_eq!(params.limit, Some(30), "the default");
+
+        // A live agent reads its screen only.
+        world.set("w3:p2", |reviewer| reviewer.status = "idle".into());
+        let out = call(&mut s, "agents_read", json!({ "target": "reviewer" }));
+        assert!(out.text.contains("untrusted screen text"), "{}", out.text);
+        assert_eq!(world.calls_of("agent.history").len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

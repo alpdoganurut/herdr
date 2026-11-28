@@ -1318,6 +1318,27 @@
           ],
           "type": "object"
         },
+        "AgentHistoryParams": {
+          "description": "Read an agent's last conversation from its native transcript; `target`\nis a pane id or an agent name (a suspended agent's saved name works).",
+          "properties": {
+            "limit": {
+              "description": "How many messages, newest last: default 30, at most 200.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target"
+          ],
+          "type": "object"
+        },
         "AgentMessageClaimParams": {
           "description": "`agent.message_claim`: the target took a queued message some other way\n(agents_wait_for_message returned it), so it is not typed in.",
           "properties": {
@@ -10269,6 +10290,23 @@
           "type": "object"
         },
         {
+          "description": "Fork (suspended history): an agent's last conversation from its\nnative transcript; works while it is suspended.",
+          "properties": {
+            "method": {
+              "const": "agent.history",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentHistoryParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "method": {
               "const": "agent.transcripts",
@@ -13403,6 +13441,183 @@
             "percent"
           ],
           "type": "object"
+        },
+        "AgentHistoryEntry": {
+          "description": "One message: a user turn, or an assistant reply with the tool calls it\nmade after its text.",
+          "properties": {
+            "at_unix_ms": {
+              "description": "When the message was written (Unix milliseconds), when the transcript\nsays.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "role": {
+              "$ref": "#/schemas/success_response/$defs/AgentHistoryRole"
+            },
+            "text": {
+              "description": "The message text (paragraphs joined by a blank line); empty for a\nreply that only called tools.",
+              "type": "string"
+            },
+            "text_truncated": {
+              "description": "The text was cut at the per-message cap.",
+              "type": "boolean"
+            },
+            "tools": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/AgentHistoryTool"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "role"
+          ],
+          "type": "object"
+        },
+        "AgentHistoryInfo": {
+          "description": "An agent's last messages, as `agent.history` reports them.",
+          "properties": {
+            "agent": {
+              "description": "The agent kind (`claude`, `codex`).",
+              "type": "string"
+            },
+            "entries": {
+              "description": "The messages, oldest first, newest last.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/AgentHistoryEntry"
+              },
+              "type": "array"
+            },
+            "from_backup": {
+              "description": "The history came from herdr's backup copy of the transcript (the\nagent's own file is gone).",
+              "type": "boolean"
+            },
+            "more_before": {
+              "description": "Older messages exist before the first entry.",
+              "type": "boolean"
+            },
+            "pane_id": {
+              "description": "The pane's public id.",
+              "type": "string"
+            },
+            "server_now_unix_ms": {
+              "description": "The server's clock when it answered, so a client can turn the times\nabove into ages without trusting its own clock.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "session_id": {
+              "description": "The native session the transcript belongs to (the Claude session id,\nthe Codex thread id).",
+              "type": "string"
+            },
+            "suspended": {
+              "description": "The agent is suspended in its pane.",
+              "type": "boolean"
+            },
+            "suspended_since_unix_ms": {
+              "description": "When this server suspended it (Unix milliseconds, server clock);\nabsent when unknown (for example after a server restart).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "transcript_modified_unix_ms": {
+              "description": "When the transcript was last written (Unix milliseconds).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "pane_id",
+            "agent",
+            "session_id",
+            "server_now_unix_ms",
+            "entries"
+          ],
+          "type": "object"
+        },
+        "AgentHistoryRole": {
+          "description": "Who wrote a history message.",
+          "enum": [
+            "user",
+            "assistant",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "AgentHistoryTool": {
+          "description": "One tool call, collapsed to a line: its name, its main argument, and a\nresult only when that is cheap to tell.",
+          "properties": {
+            "added": {
+              "description": "Lines added by a write, when known.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "detail": {
+              "description": "The main argument on one line (a command, a path, a pattern), capped.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "failed": {
+              "description": "Whether the call failed (an error result, failing tests, a non-zero\nexit); absent when unknown.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/schemas/success_response/$defs/AgentHistoryToolKind"
+            },
+            "name": {
+              "description": "The agent's own tool name (`Bash`, `Edit`, `exec_command`, …).",
+              "type": "string"
+            },
+            "removed": {
+              "description": "Lines removed by a write, when known.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "result": {
+              "description": "A short result (`12 passed`, `exit 1`), when cheap to tell.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "kind"
+          ],
+          "type": "object"
+        },
+        "AgentHistoryToolKind": {
+          "description": "What a tool call did: `run` (read, search, run a command) or `write`\n(edit, write or patch files).",
+          "enum": [
+            "run",
+            "write",
+            "unknown"
+          ],
+          "type": "string"
         },
         "AgentInfo": {
           "properties": {
@@ -21085,6 +21300,23 @@
               "required": [
                 "type",
                 "pane_id"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Fork (suspended history): `agent.history`.",
+              "properties": {
+                "history": {
+                  "$ref": "#/schemas/success_response/$defs/AgentHistoryInfo"
+                },
+                "type": {
+                  "const": "agent_history",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "history"
               ],
               "type": "object"
             },

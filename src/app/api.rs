@@ -1338,6 +1338,13 @@ impl App {
             Method::AgentRestartForce(params) => {
                 return self.handle_agent_restart_force(request.id, params);
             }
+            Method::AgentHistory(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "invalid_request",
+                    "agent.history is handled asynchronously by the app runtime",
+                );
+            }
             Method::AgentTranscripts(_) => return self.handle_agent_transcripts(request.id),
             Method::AgentNotify(params) => return self.handle_agent_notify(request.id, params),
             Method::AgentMessageSend(params) => {

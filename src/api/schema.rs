@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+pub mod agent_history;
 pub mod agent_messages;
 pub mod agent_notices;
 pub mod agent_wrap;
@@ -142,6 +143,9 @@ operations::define_operations! {
     /// Fork (force suspend): `agent.restart` as a forced suspend; the user's
     /// own, from the client shell only.
     AgentRestartForce(AgentRestartParams) => "agent.restart_force", true, true;
+    /// Fork (suspended history): an agent's last conversation from its
+    /// native transcript; works while it is suspended.
+    AgentHistory(agent_history::AgentHistoryParams) => "agent.history", false, true;
     AgentTranscripts(EmptyParams) => "agent.transcripts", false, true;
     AgentNotify(agent_notices::AgentNotifyParams) => "agent.notify", false, false;
     AgentNotices(EmptyParams) => "agent.notices", false, false;

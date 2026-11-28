@@ -52,6 +52,9 @@ pub(crate) mod agent_autosuspend;
 pub(crate) mod agent_context;
 /// Fork: handoff, then compact, for Claude agents (`agents.handoff`).
 pub(crate) mod agent_handoff;
+/// Fork (suspended history): an agent's last conversation from its native
+/// transcript (`agent.history`).
+pub(crate) mod agent_history;
 /// Fork (sidebar v2): when each agent entered its state (`endpoint.agent-times.v1`).
 pub(crate) mod agent_times;
 mod creation;

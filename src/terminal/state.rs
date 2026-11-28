@@ -132,6 +132,11 @@ pub struct SuspendedAgent {
     /// Fork (autosuspend): herdr suspended it for idling
     /// (`[agents.autosuspend]`); a message to it wakes it.
     pub auto: bool,
+    /// Fork (suspended history): when this server parked it (Unix ms,
+    /// server clock), for `agent.history`. Runtime only: a restored or
+    /// handed-off record has `None` (the history falls back to its
+    /// transcript's times).
+    pub suspended_at_unix_ms: Option<u64>,
     /// Set while the process is still expected to exit; escalation clears it.
     exit_deadline: Option<Instant>,
     escalation: SuspendExitEscalation,
@@ -2974,6 +2979,7 @@ impl TerminalState {
             session,
             suspended_by: None,
             auto: false,
+            suspended_at_unix_ms: Some(crate::codex_sessions::now_unix_ms()),
             exit_deadline: Some(exit_deadline),
             escalation: SuspendExitEscalation::Pending,
             exit_observed: false,
@@ -3044,6 +3050,7 @@ impl TerminalState {
             session,
             suspended_by: None,
             auto: false,
+            suspended_at_unix_ms: None,
             exit_deadline: None,
             escalation: SuspendExitEscalation::Pending,
             exit_observed: true,

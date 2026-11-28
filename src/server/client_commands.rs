@@ -284,6 +284,11 @@ mod tests {
             actual.remove("agent.restart_force").as_deref(),
             Some("7a23fc5840425d1860599884dd00af8f6b8a87a04e6109c5fe66ec8039ba0b17")
         );
+        // Fork (suspended history): AgentHistoryParams { target, limit? }.
+        assert_eq!(
+            actual.remove("agent.history").as_deref(),
+            Some("4ad614f6567a55b83b24ef1e3e8574c9bcfe126d7c64c937f4c40218047749cf")
+        );
         assert_eq!(
             actual.remove("tab.set_color").as_deref(),
             Some("47beb991c2a5f54fffc12c8bfc0a27c725487f94e3088474e80bc8526ced74c2")
@@ -555,8 +560,8 @@ mod tests {
         ));
         // Fork (companion launcher): browser.companion is the 101st,
         // browser.placement.set the 102nd; perf watch: server.perf_summary
-        // the 103rd.
-        assert_eq!(supported_client_shell_method_names().len(), 103);
+        // the 103rd; suspended history: agent.history the 104th.
+        assert_eq!(supported_client_shell_method_names().len(), 104);
     }
 
     #[test]

@@ -116,6 +116,10 @@ pub enum ResponseResult {
     AgentRestarted {
         pane_id: String,
     },
+    /// Fork (suspended history): `agent.history`.
+    AgentHistory {
+        history: super::agent_history::AgentHistoryInfo,
+    },
     AgentTranscripts {
         store_dir: String,
         /// Whether backup passes run (the config flag and session
