@@ -605,6 +605,11 @@ impl TerminalRuntime {
         self.0.child_pid()
     }
 
+    /// Fork (suspended release): the child is known to have exited.
+    pub(crate) fn child_exited(&self) -> bool {
+        self.0.child_exited()
+    }
+
     /// Fork: whether a line editor reads the pane's input (`PaneRuntime::input_is_raw`).
     pub fn input_is_raw(&self) -> Option<bool> {
         self.0.input_is_raw()

@@ -675,6 +675,13 @@ impl HeadlessServer {
             }
             AppEvent::PaneDied { pane_id, .. }
             | AppEvent::WorktreeRuntimeRestoreFailed { pane_id, .. } => {
+                // Fork (suspended release): the exit of a shell the release
+                // pass shut down closes nothing and notifies no one.
+                if matches!(&ev, AppEvent::PaneDied { .. })
+                    && self.app.take_released_runtime_exit(*pane_id)
+                {
+                    return true;
+                }
                 let focus_before = self.shell_focus_targets();
                 let focused_tabs_before = self.focused_shell_tabs();
                 let pane_id_val = *pane_id;

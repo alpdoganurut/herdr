@@ -12,6 +12,6 @@ pub(crate) use runtime_registry::TerminalRuntimeRegistry;
 pub use state::{
     AgentMetadataReport, AgentResumeKind, EffectivePresentation, EffectiveStateChange,
     ForcedExitInput, SuspendEscalationOutcome, SuspendExitEscalation, SuspendProbe, TerminalState,
-    TerminalStateMutation,
+    TerminalStateMutation, SUSPENDED_RELEASE_SETTLE,
 };
 pub(crate) use title::stripped_terminal_title;

@@ -260,6 +260,9 @@ pub struct App {
     /// (src/app/terminal_release.rs).
     #[cfg(unix)]
     pub(crate) released_handoff_shells: Vec<terminal_release::ReleasedHandoffShell>,
+    /// Fork (suspended release): the live release pass (its schedule and
+    /// the exits owed by the shells it shut down).
+    pub(crate) terminal_release: terminal_release::TerminalReleaseRuntime,
     /// The most recent finished backup pass, for `agent.transcripts`.
     agent_transcript_backup_last: Option<agent_transcripts::AgentTranscriptBackupPass>,
     /// Sessions queued for the next backup pass ahead of the periodic
@@ -856,6 +859,7 @@ impl App {
             agent_transcript_backup_thread: None,
             #[cfg(unix)]
             released_handoff_shells: Vec::new(),
+            terminal_release: terminal_release::TerminalReleaseRuntime::default(),
             agent_transcript_backup_last: None,
             agent_transcript_backup_pending: std::collections::BTreeMap::new(),
             codex_sessions: codex_sessions::CodexSessionProbe::default(),
@@ -904,6 +908,9 @@ impl App {
         }
         // Fork: restored panes whose missing directory was recreated.
         app.note_recreated_cwds();
+        // Fork (suspended release): restored suspended panes that kept a
+        // shell are looked at once settled.
+        app.schedule_next_release_scan();
         // Fork: queued messages follow sessions restore advanced.
         app.follow_restored_sessions();
         // Fork: quiet messages and do-not-disturb tabs reach clients (a
@@ -985,6 +992,9 @@ impl App {
         app.state.restore_public_aliases_from_meta();
         app.state.adopt_member_roles_into_meta();
         app.terminal_runtimes = runtimes.into();
+        // Fork (suspended release): handed-off suspended panes that kept
+        // their shell are looked at once settled.
+        app.schedule_next_release_scan();
         // Fork: saved recreated-directory notices wait again (src/app/missing_cwd.rs).
         app.rearm_missing_cwd_notices(Instant::now(), crate::coordinator::now_unix());
         // Fork: handed-off quiet messages and do-not-disturb tabs reach clients.

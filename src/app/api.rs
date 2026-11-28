@@ -212,7 +212,23 @@ impl App {
             return self.handle_api_worktree_remove_finished(*result);
         }
 
+        // Fork (suspended release): an observed agent exit may make a
+        // suspended pane's shell due for release.
+        if let AppEvent::StateChanged {
+            process_exited: true,
+            ..
+        } = &ev
+        {
+            self.note_agent_exit_for_release(std::time::Instant::now());
+        }
         let mut worktree_restore_updates = Vec::new();
+        // Fork (suspended release): the exit of a shell the release pass
+        // shut down closes nothing.
+        if let AppEvent::PaneDied { pane_id, .. } = &ev {
+            if !worktree_restore_failed && self.take_released_runtime_exit(*pane_id) {
+                return Vec::new();
+            }
+        }
         if let AppEvent::PaneDied { pane_id, .. } = &ev {
             if self
                 .state

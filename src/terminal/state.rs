@@ -155,7 +155,17 @@ pub struct SuspendedAgent {
     /// Fork (restart screen): a wake of this record gave up; it stays so
     /// (no more waking) until the record goes. Never persisted.
     wake_failed: bool,
+    /// Fork (suspended release): when the live release pass next looks at
+    /// whether the pane's idle shell may be given back: set
+    /// [`SUSPENDED_RELEASE_SETTLE`] after the exit was observed (or the
+    /// record reinstated), pushed by a pass that found the shell busy,
+    /// cleared once released. Never persisted.
+    release_check_at: Option<Instant>,
 }
+
+/// Fork (suspended release): how long a suspended pane's idle shell stays
+/// before the live release pass may give it back (src/app/terminal_release.rs).
+pub const SUSPENDED_RELEASE_SETTLE: Duration = Duration::from_secs(10);
 
 /// Fork (restart screen): a relaunched agent (restart or activation) that
 /// detection has not reported again yet. Runtime only.
@@ -234,6 +244,28 @@ impl SuspendedAgent {
     /// Fork (force suspend): the exit input still owed, if any.
     pub fn forced_exit(&self) -> Option<ForcedExitInput> {
         self.forced_exit
+    }
+
+    /// Fork (suspended release): when the release pass next looks at it.
+    pub fn release_check_at(&self) -> Option<Instant> {
+        self.release_check_at
+    }
+
+    /// Fork (suspended release): the next look is at `at` (`None`: never,
+    /// the terminal was released).
+    pub fn set_release_check_at(&mut self, at: Option<Instant>) {
+        self.release_check_at = at;
+    }
+
+    /// Fork (suspended release): the parked agent is settled at `now`: its
+    /// exit was observed, no escalation, forced exit, restart or wake is in
+    /// flight. Its pane's shell may be given back.
+    pub fn settled_for_release(&self, now: Instant) -> bool {
+        self.exit_observed
+            && self.exit_deadline.is_none()
+            && self.forced_exit.is_none()
+            && self.resume_pending.is_none()
+            && self.resuming(now).is_none()
     }
 
     /// Fork (restart screen): the relaunch this parked agent is waiting for
@@ -918,7 +950,7 @@ impl TerminalState {
             };
         }
         self.detected_agent = agent;
-        self.reconcile_suspended_agent_with_detection(agent, process_exited);
+        self.reconcile_suspended_agent_with_detection(agent, process_exited, now);
         if process_exited || agent != Some(Agent::Codex) || fallback_state == AgentState::Blocked {
             self.codex_prompt_ready = false;
         }
@@ -2939,6 +2971,7 @@ impl TerminalState {
             forced_exit: None,
             waking_until: None,
             wake_failed: false,
+            release_check_at: None,
         });
         self.revision = self.revision.saturating_add(1);
     }
@@ -3007,6 +3040,9 @@ impl TerminalState {
             forced_exit: None,
             waking_until: None,
             wake_failed: false,
+            // Fork (suspended release): a reinstated record's shell (one
+            // kept by a handoff, or a restore with release off) may go too.
+            release_check_at: Some(Instant::now() + SUSPENDED_RELEASE_SETTLE),
         });
     }
 
@@ -3340,12 +3376,17 @@ impl TerminalState {
         &mut self,
         agent: Option<Agent>,
         process_exited: bool,
+        now: Instant,
     ) {
         let Some(record) = self.suspended_agent.as_mut() else {
             return;
         };
         if process_exited {
             record.exit_deadline = None;
+            // Fork (suspended release): the idle shell may go once settled.
+            if !record.exit_observed {
+                record.release_check_at = Some(now + SUSPENDED_RELEASE_SETTLE);
+            }
             record.exit_observed = true;
             return;
         }

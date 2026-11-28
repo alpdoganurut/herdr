@@ -324,6 +324,100 @@ async fn session_restore_keeps_a_suspended_pane_parked() {
     shutdown_test_runtimes(&mut restored);
 }
 
+/// Fork (suspended release): the live release through the server's own
+/// paths. The observed exit schedules the pass on the loop deadline; the
+/// scheduled tasks end the pane's real, idle shell once it settled; the
+/// shell's `PaneDied` (taken off the app's event channel and handled like
+/// the server loop does) closes nothing and publishes no exit.
+#[cfg(unix)]
+#[tokio::test]
+async fn fork_smoke_a_settled_suspended_pane_gives_back_its_real_shell_and_its_exit_closes_nothing()
+{
+    let (mut server, _rx) = server_with_claude(Some(SESSION_ID));
+    suspend_and_exit(&mut server);
+    let now = std::time::Instant::now();
+    let due = server
+        .app
+        .next_terminal_release_deadline()
+        .expect("the observed exit scheduled the release");
+    assert!(due > now && due <= now + crate::terminal::SUSPENDED_RELEASE_SETTLE);
+    assert!(server
+        .app
+        .next_headless_loop_deadline_with_git_refresh(now, false, false)
+        .is_some_and(|deadline| deadline <= due));
+
+    // The pane's shell, back at its prompt after the agent left.
+    let pane_id = root_pane(&server);
+    let terminal_id = root_terminal_id(&server);
+    let shell = crate::terminal::TerminalRuntime::spawn(
+        pane_id,
+        24,
+        80,
+        std::env::current_dir().unwrap(),
+        0,
+        crate::terminal_theme::TerminalTheme::default(),
+        None,
+        crate::pane::PaneShellConfig::new("/bin/sh", crate::config::ShellModeConfig::NonLogin),
+        &crate::pane::PaneLaunchEnv::default(),
+        server.app.event_tx.clone(),
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+        std::sync::Arc::new(crate::render_signal::RenderSignal::new()),
+    )
+    .expect("spawn a shell");
+    let pid = shell.child_pid().expect("a real shell");
+    if let Some(old) = server
+        .app
+        .terminal_runtimes
+        .insert(terminal_id.clone(), shell)
+    {
+        old.shutdown();
+    }
+    let ready_by = std::time::Instant::now() + Duration::from_secs(10);
+    while crate::platform::available_pane_shell(pid).is_none() {
+        assert!(
+            std::time::Instant::now() < ready_by,
+            "the shell reached its prompt"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let settled = std::time::Instant::now() + crate::terminal::SUSPENDED_RELEASE_SETTLE;
+    assert!(server.handle_scheduled_tasks_headless(settled + Duration::from_secs(1), false));
+    assert!(
+        server.app.terminal_runtimes.get(&terminal_id).is_none(),
+        "the idle shell was given back"
+    );
+    let hub_before = server.app.event_hub.events_after(0).len();
+    let mut died = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while died == 0 && std::time::Instant::now() < deadline {
+        match server.app.event_rx.try_recv() {
+            Ok(event) => {
+                if matches!(event, AppEvent::PaneDied { pane_id: id, .. } if id == pane_id) {
+                    died += 1;
+                }
+                server.handle_internal_event_with_forwarding(event);
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    assert_eq!(died, 1, "the released shell's exit arrived");
+    assert!(server.app.find_pane(pane_id).is_some(), "the pane stays");
+    let terminal = &server.app.state.terminals[&terminal_id];
+    assert!(terminal.suspended_agent.is_some(), "still suspended");
+    assert!(server.app.pane_terminal_released(0, pane_id));
+    assert!(
+        server.app.event_hub.events_after(0)[hub_before..]
+            .iter()
+            .all(|(_, event)| !matches!(
+                event.event,
+                crate::api::schema::EventKind::PaneExited
+                    | crate::api::schema::EventKind::PaneClosed
+            )),
+        "no exit or close is published"
+    );
+}
+
 /// The transcript backup store relies on the upstream-owned Claude hook
 /// asset forwarding Claude's `transcript_path` as `agent_session_path`. Runs
 /// the shipped asset against a stand-in socket, then feeds its request to the

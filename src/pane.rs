@@ -4173,6 +4173,12 @@ impl PaneRuntime {
         (pid > 0).then_some(pid)
     }
 
+    /// Fork (suspended release): the pane's child is known to have exited
+    /// (its wait completed, or an imported runtime's reader ended).
+    pub(crate) fn child_exited(&self) -> bool {
+        self.cwd_process_exited.load(Ordering::Acquire)
+    }
+
     pub fn follow_cwd(&self) -> Option<std::path::PathBuf> {
         #[cfg(unix)]
         {
