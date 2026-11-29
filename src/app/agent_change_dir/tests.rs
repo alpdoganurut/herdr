@@ -258,7 +258,6 @@ fn moved_already_in_and_a_second_line_confirm() {
     for answer in [
         "Moved to /Users/me/work/new",
         "Moved to ~/work/new",
-        "Already in ~/work/new.",
         "Moved to ~/work/new. One or more MCP server choices couldn't be saved (check permissions on .claude/settings.local.json), so you'll be asked again next time.",
     ] {
         assert_eq!(
@@ -267,6 +266,14 @@ fn moved_already_in_and_a_second_line_confirm() {
             "{answer}"
         );
     }
+    assert_eq!(
+        fresh_answer(
+            &echo_and_answer(dir, "Already in ~/work/new."),
+            dir,
+            Some(home)
+        ),
+        Some(DirChangeAnswer::AlreadyThere)
+    );
     let two_lines = format!(
         "{}     MCP servers here that aren't approved yet stayed off · run claude here without bypass permissions to approve them\n",
         echo_and_answer(dir, "Moved to ~/work/new")
@@ -322,6 +329,52 @@ fn claudes_refusals_are_read_from_its_answer() {
             "{answer}"
         );
     }
+}
+
+/// Claude's `/cd` answers as a live smoke test showed them (Claude Code
+/// 2.1.x): the echo, then `  ⎿  ` and the answer on the next line.
+fn real_answer(dir: &Path, answer: &str) -> String {
+    format!("❯ /cd {}\n  ⎿  {answer}\n", dir.display())
+}
+
+/// Claude's trust question for `/cd`, in place of the input box under the
+/// echo: the strings a live smoke test showed ("Moving to a new directory:",
+/// "❯ No, stay put", "Yes, move here", "Enter to confirm · Esc to cancel");
+/// the divider and the explanatory line between them are approximate.
+fn trust_question(dir: &Path) -> String {
+    format!(
+        "❯ /cd {dir}\n\n────────────────────────────────────────\n Moving to a new directory: {dir}\n\n Claude Code will read and run files in this folder from now on.\n\n ❯ No, stay put\n   Yes, move here\n\n Enter to confirm · Esc to cancel\n",
+        dir = dir.display()
+    )
+}
+
+#[test]
+fn the_real_moved_already_in_and_staying_in_answers_are_read() {
+    let dir = Path::new("/private/tmp/x");
+    let old = Path::new("/private/tmp/old");
+    let home = Some(Path::new("/Users/me"));
+    assert_eq!(
+        fresh_answer(&real_answer(dir, "Moved to /private/tmp/x"), dir, home),
+        Some(DirChangeAnswer::Moved)
+    );
+    assert_eq!(
+        fresh_answer(&real_answer(dir, "Already in /private/tmp/x."), dir, home),
+        Some(DirChangeAnswer::AlreadyThere)
+    );
+    let staying = format!("Staying in {}", old.display());
+    assert_eq!(
+        fresh_answer(&real_answer(dir, &staying), dir, home),
+        Some(DirChangeAnswer::Refused(staying.clone()))
+    );
+    // The trust question is no answer (its `❯ No, stay put` choice is not
+    // a refusal either), and it is seen as a question.
+    let asking = trust_question(dir);
+    assert_eq!(fresh_answer(&asking, dir, home), None);
+    assert!(asks_trust_question(&asking));
+    assert!(!asks_trust_question(&real_answer(
+        dir,
+        "Moved to /private/tmp/x"
+    )));
 }
 
 // ----- refusals -----------------------------------------------------------
@@ -540,6 +593,242 @@ async fn a_late_confirmation_after_the_trust_question_still_applies() {
         .pop()
         .expect("told it happened");
     assert!(notice.title.contains("after all"), "{}", notice.title);
+}
+
+/// Pushes the screen's earlier lines out of the read: Claude's dialog went
+/// and its input box is back.
+fn dialog_gone(app: &App) {
+    let filler = "·\n".repeat(ANSWER_LINES + 10);
+    screen(app, &filler);
+    let runtime = app.terminal_runtimes.get(&root_terminal_id(app)).unwrap();
+    runtime.test_process_pty_bytes(crate::app::typing_guard::TEST_FREE_INPUT_BOX);
+}
+
+#[tokio::test]
+async fn no_overdue_toast_while_claude_asks_its_trust_question() {
+    let sandbox = Sandbox::new("asking");
+    let mut app = test_app();
+    let _rx = live_agent(&mut app, Agent::Claude, &sandbox.old());
+    let terminal_id = root_terminal_id(&app);
+    let started = Instant::now();
+    change_dir(&mut app, &sandbox.new_dir());
+    screen(&app, &trust_question(&sandbox.new_dir()));
+    let mut at = started;
+    while at < started + CONFIRM_TIMEOUT * 3 {
+        at += POLL_INTERVAL;
+        app.poll_agent_dir_changes(at);
+    }
+    assert!(
+        app.relaunch_failure_notices.is_empty(),
+        "no overdue toast while Claude asks"
+    );
+    assert!(app.agent_dir_changes.pending.contains_key(&terminal_id));
+    assert!(app.agent_dir_changes.pending[&terminal_id].noted_question);
+    // Answered: the move applies without an "after all".
+    screen(&app, &moved(&sandbox.new_dir()));
+    assert!(app.poll_agent_dir_changes(at + POLL_INTERVAL));
+    assert_eq!(app.state.terminals[&terminal_id].cwd, sandbox.new_dir());
+    assert!(app.relaunch_failure_notices.is_empty(), "no toast");
+}
+
+#[tokio::test]
+async fn the_overdue_wait_starts_again_once_claudes_question_goes() {
+    let sandbox = Sandbox::new("asked");
+    let mut app = test_app();
+    let _rx = live_agent(&mut app, Agent::Claude, &sandbox.old());
+    let terminal_id = root_terminal_id(&app);
+    let started = Instant::now();
+    change_dir(&mut app, &sandbox.new_dir());
+    screen(&app, &trust_question(&sandbox.new_dir()));
+    let asked_until = started + CONFIRM_TIMEOUT * 2;
+    let mut at = started;
+    while at < asked_until {
+        at += POLL_INTERVAL;
+        app.poll_agent_dir_changes(at);
+    }
+    // The question went without an answer on screen: a fresh wait, then
+    // the toast.
+    dialog_gone(&app);
+    while at < asked_until + CONFIRM_TIMEOUT - POLL_INTERVAL * 2 {
+        at += POLL_INTERVAL;
+        app.poll_agent_dir_changes(at);
+    }
+    assert!(app.relaunch_failure_notices.is_empty(), "not yet");
+    assert!(app.poll_agent_dir_changes(asked_until + CONFIRM_TIMEOUT + POLL_INTERVAL));
+    let notice = app.relaunch_failure_notices.pop().expect("a toast");
+    assert!(
+        notice.title.contains("not confirmed yet, still watching"),
+        "{}",
+        notice.title
+    );
+    assert!(app.agent_dir_changes.pending.contains_key(&terminal_id));
+}
+
+#[tokio::test]
+async fn no_overdue_toast_while_the_agent_reads_blocked() {
+    let sandbox = Sandbox::new("blocked");
+    let mut app = test_app();
+    let _rx = live_agent(&mut app, Agent::Claude, &sandbox.old());
+    let terminal_id = root_terminal_id(&app);
+    let started = Instant::now();
+    change_dir(&mut app, &sandbox.new_dir());
+    // Its state reads blocked; the screen still shows its input box.
+    app.state
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .set_detected_state(Some(Agent::Claude), AgentState::Blocked);
+    assert!(!app.poll_agent_dir_changes(started + CONFIRM_TIMEOUT + POLL_INTERVAL));
+    assert!(app.relaunch_failure_notices.is_empty());
+    // Past the watch it still expires.
+    assert!(app.poll_agent_dir_changes(started + WATCH_TIMEOUT + POLL_INTERVAL));
+    assert!(app.agent_dir_changes.pending.is_empty());
+}
+
+#[tokio::test]
+async fn already_in_is_told_as_already_there_not_as_a_move() {
+    let sandbox = Sandbox::new("already");
+    // Claude answers `Already in`, late: the toast says so.
+    let mut app = test_app();
+    let log_dir = sandbox.root.join("coordinator");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    app.agents_model.dir = Some(log_dir.clone());
+    let _rx = live_agent(&mut app, Agent::Claude, &sandbox.old());
+    let terminal_id = root_terminal_id(&app);
+    let started = Instant::now();
+    change_dir(&mut app, &sandbox.new_dir());
+    assert!(app.poll_agent_dir_changes(started + CONFIRM_TIMEOUT + POLL_INTERVAL));
+    assert!(
+        app.relaunch_failure_notices.pop().is_some(),
+        "told it is late"
+    );
+    let answer = format!("Already in {}.", sandbox.new_dir().display());
+    screen(&app, &real_answer(&sandbox.new_dir(), &answer));
+    assert!(app.poll_agent_dir_changes(started + CONFIRM_TIMEOUT + POLL_INTERVAL * 2));
+    assert_eq!(app.state.terminals[&terminal_id].cwd, sandbox.new_dir());
+    let notice = app.relaunch_failure_notices.pop().expect("a toast");
+    assert!(
+        notice.title.contains("already in") && !notice.title.contains("moved"),
+        "{}",
+        notice.title
+    );
+    let already = format!("already in {}", sandbox.new_dir().display());
+    let detail = |log_dir: &Path| {
+        crate::agents_model::actions_log::read_tail(log_dir, 10)
+            .into_iter()
+            .find(|entry| entry.action == "change_dir_result")
+            .and_then(|entry| entry.detail)
+    };
+    assert_eq!(detail(&log_dir).as_deref(), Some(already.as_str()));
+
+    // Asked for the directory its process is already in: done at once,
+    // told as already there.
+    let mut app = test_app();
+    let log_dir = sandbox.root.join("coordinator-2");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    app.agents_model.dir = Some(log_dir.clone());
+    let _rx = live_agent(&mut app, Agent::Claude, &sandbox.new_dir());
+    let terminal_id = root_terminal_id(&app);
+    app.agent_dir_changes
+        .test_cwds
+        .insert(terminal_id.clone(), (Some(sandbox.new_dir()), None));
+    change_dir(&mut app, &sandbox.new_dir());
+    assert!(app.poll_agent_dir_changes(Instant::now() + POLL_INTERVAL));
+    assert!(app.agent_dir_changes.pending.is_empty());
+    assert_eq!(detail(&log_dir).as_deref(), Some(already.as_str()));
+
+    // Its recorded directory is the destination but its process does not
+    // follow `/cd` (a move by hand elsewhere herdr did not see): Claude's
+    // own `Moved to` is a move.
+    let mut app = test_app();
+    let log_dir = sandbox.root.join("coordinator-4");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    app.agents_model.dir = Some(log_dir.clone());
+    let _rx = live_agent(&mut app, Agent::Claude, &sandbox.old());
+    let terminal_id = root_terminal_id(&app);
+    app.state
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .set_agent_dir(Some(sandbox.new_dir()), false);
+    change_dir(&mut app, &sandbox.new_dir());
+    screen(&app, &moved(&sandbox.new_dir()));
+    assert!(app.poll_agent_dir_changes(Instant::now() + POLL_INTERVAL));
+    assert_eq!(
+        detail(&log_dir),
+        Some(sandbox.new_dir().display().to_string())
+    );
+
+    // A real move still reads as one.
+    let mut app = test_app();
+    let log_dir = sandbox.root.join("coordinator-3");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    app.agents_model.dir = Some(log_dir.clone());
+    let _rx = live_agent(&mut app, Agent::Claude, &sandbox.old());
+    change_dir(&mut app, &sandbox.new_dir());
+    screen(&app, &moved(&sandbox.new_dir()));
+    assert!(app.poll_agent_dir_changes(Instant::now() + POLL_INTERVAL));
+    assert_eq!(
+        detail(&log_dir),
+        Some(sandbox.new_dir().display().to_string())
+    );
+}
+
+#[tokio::test]
+async fn the_api_reports_a_moved_agents_directory_while_its_shell_stays() {
+    let sandbox = Sandbox::new("reported");
+    let mut app = test_app();
+    let _rx = live_agent(&mut app, Agent::Claude, &sandbox.old());
+    let terminal_id = root_terminal_id(&app);
+    // The shell the agent runs in reported the old directory (OSC 7).
+    app.terminal_runtimes
+        .get(&terminal_id)
+        .unwrap()
+        .test_set_reported_cwd(sandbox.old());
+    let pane_id = public(&app, 0, 0);
+    let reported = |app: &mut App| {
+        let pane = call(
+            app,
+            Method::PaneGet(crate::api::schema::PaneTarget {
+                pane_id: pane_id.clone(),
+            }),
+        );
+        let agent = call(
+            app,
+            Method::AgentGet(crate::api::schema::AgentTarget {
+                target: "reviewer".into(),
+            }),
+        );
+        let list = call(
+            app,
+            Method::PaneList(crate::api::schema::PaneListParams { workspace_id: None }),
+        );
+        (
+            pane["result"]["pane"]["cwd"].as_str().map(str::to_string),
+            agent["result"]["agent"]["cwd"].as_str().map(str::to_string),
+            list["result"]["panes"][0]["cwd"]
+                .as_str()
+                .map(str::to_string),
+        )
+    };
+    let old = Some(sandbox.old().display().to_string());
+    assert_eq!(reported(&mut app), (old.clone(), old.clone(), old.clone()));
+
+    change_dir(&mut app, &sandbox.new_dir());
+    screen(&app, &moved(&sandbox.new_dir()));
+    assert!(app.poll_agent_dir_changes(Instant::now() + POLL_INTERVAL));
+    let new = Some(sandbox.new_dir().display().to_string());
+    assert_eq!(reported(&mut app), (new.clone(), new.clone(), new));
+    // Shells started from the pane still follow the shell, which stayed.
+    let root = app.state.workspaces[0].tabs[0].root_pane;
+    assert_eq!(
+        app.state.workspaces[0].tabs[0].cwd_for_pane(
+            root,
+            &app.state.terminals,
+            &app.terminal_runtimes
+        ),
+        Some(sandbox.old())
+    );
 }
 
 #[tokio::test]

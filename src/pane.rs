@@ -4415,6 +4415,13 @@ impl PaneRuntime {
         self.child_pid.store(pid, Ordering::Release);
     }
 
+    /// Tests: the directory the pane's shell reported (OSC 7).
+    pub(crate) fn test_set_reported_cwd(&self, cwd: std::path::PathBuf) {
+        if let Ok(mut reported) = self.reported_cwd.lock() {
+            *reported = Some(cwd);
+        }
+    }
+
     pub(crate) fn test_with_scrollback_bytes(
         cols: u16,
         rows: u16,

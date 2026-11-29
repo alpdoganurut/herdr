@@ -723,6 +723,11 @@ impl TerminalRuntime {
         self.0.test_set_child_pid(pid);
     }
 
+    /// Tests: the directory the pane's shell reported (OSC 7).
+    pub(crate) fn test_set_reported_cwd(&self, cwd: std::path::PathBuf) {
+        self.0.test_set_reported_cwd(cwd);
+    }
+
     pub(crate) fn test_with_channel_and_scrollback_bytes(
         cols: u16,
         rows: u16,

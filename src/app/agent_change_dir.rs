@@ -14,8 +14,10 @@
 //!   directory becomes `<dir>` and the agent is recorded there
 //!   ([`crate::terminal::TerminalState::agent_dir`], saved in the snapshot):
 //!   the shell the agent runs in stays in the old directory, so
-//!   persistence, the suspended release and a relaunch into a kept shell use
-//!   the agent's directory instead.
+//!   persistence, the suspended release, a relaunch into a kept shell and
+//!   the API's pane and agent `cwd` ([`App::reported_pane_cwd`]) use the
+//!   agent's directory instead. `Already in`, or a request for the
+//!   directory the agent was in, is told as "already in", not as a move.
 //! - Claude's refusals (`Couldn't find…`, `isn't a directory`, `Can't move
 //!   to…`, `Couldn't move to…`, `Staying in…` when its trust question was
 //!   declined) or the agent gone: a toast and an `agent.change_dir.failed`
@@ -23,7 +25,10 @@
 //! - No answer within [`CONFIRM_TIMEOUT`]: an `agent.change_dir.overdue` log
 //!   line and a toast saying it is not confirmed yet; herdr keeps watching up
 //!   to [`WATCH_TIMEOUT`] (Claude may first ask its user to trust the folder)
-//!   and applies a late confirmation.
+//!   and applies a late confirmation. While Claude asks its user (its trust
+//!   question, or any dialog: [`App::agent_asks_its_user`]) the
+//!   [`CONFIRM_TIMEOUT`] starts again: no toast then, only a debug line
+//!   once.
 //!
 //! Every final outcome (done, refused, expired) is also an `actions.jsonl`
 //! line (`change_dir_result`). herdr never edits Claude's configuration:
@@ -89,13 +94,24 @@ pub(crate) struct PendingDirChange {
     pub(crate) to: PathBuf,
     /// Where the agent was (its own process's directory when known).
     pub(crate) from: PathBuf,
-    /// Past this the user is told Claude has not confirmed yet (once).
+    /// Past this the user is told Claude has not confirmed yet (once), and
+    /// not before `asked_until`.
     confirm_by: Instant,
     /// Past this herdr stops watching.
     watch_until: Instant,
     next_check: Instant,
     /// The not-confirmed-yet toast went out.
     told_late: bool,
+    /// The overdue debug line for Claude asking its user went out.
+    noted_question: bool,
+    /// [`CONFIRM_TIMEOUT`] after the last poll that saw Claude asking its
+    /// user: no overdue toast before it.
+    asked_until: Option<Instant>,
+    /// The agent was already in `to` when it was typed (its directory, or
+    /// its process's when it has none of its own, canonical): a
+    /// confirmation by its process's directory is told as "already in", not
+    /// as a move (Claude's own `Moved to` always is a move).
+    already_there: bool,
     /// How many echoes of this `/cd <dir>` the screen showed before it was
     /// typed: only an echo past them (and its answer) belongs to this
     /// request.
@@ -131,6 +147,8 @@ impl AgentDirChanges {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DirChangeAnswer {
     Moved,
+    /// `Already in <dir>`: Claude was there.
+    AlreadyThere,
     /// Claude refused; the line it printed.
     Refused(String),
 }
@@ -256,9 +274,12 @@ pub(crate) fn read_answer(
     }
     let region: Vec<char> = region.chars().collect();
     let paths = shown_forms(dir, home);
-    for phrase in ["Moved to ", "Already in "] {
+    for (phrase, answer) in [
+        ("Moved to ", DirChangeAnswer::Moved),
+        ("Already in ", DirChangeAnswer::AlreadyThere),
+    ] {
         if find_path_phrase(&region, 0, phrase, &paths).is_some() {
-            return Some(DirChangeAnswer::Moved);
+            return Some(answer);
         }
     }
     let region: String = region.into_iter().collect();
@@ -273,6 +294,15 @@ pub(crate) fn read_answer(
                 || line.contains("isn't a directory. Did you mean")
         })
         .map(|line| DirChangeAnswer::Refused(line.to_string()))
+}
+
+/// Whether `screen` shows Claude's `/cd` trust question ("Moving to a new
+/// directory: …" with its "No, stay put" / "Yes, move here" choices). It is
+/// shown where the input box was, possibly before the command's echo, so the
+/// whole read is searched: the question goes once answered.
+pub(crate) fn asks_trust_question(screen: &str) -> bool {
+    screen.contains("Moving to a new directory")
+        && (screen.contains("Yes, move here") || screen.contains("No, stay put"))
 }
 
 /// Where each echo of `/cd <dir>` on the screen ends, in order.
@@ -338,7 +368,10 @@ fn error_body(code: &str, message: impl Into<String>) -> ErrorBody {
 
 /// How a watched change ended, for the actions log.
 enum DirChangeEnd {
-    Done,
+    /// Confirmed; `already`: the agent was there before.
+    Done {
+        already: bool,
+    },
     Refused(String),
     Expired,
 }
@@ -557,6 +590,12 @@ impl App {
             .agent_process_cwd(&terminal_id)
             .or_else(|| terminal.agent_dir().map(Path::to_path_buf))
             .unwrap_or_else(|| terminal.cwd.clone());
+        // Its own directory decides when it has one (its process may not
+        // follow `/cd`); `dir` is canonical, `from` may not be.
+        let already_there = terminal.agent_dir().map_or_else(
+            || std::fs::canonicalize(&from).unwrap_or_else(|_| from.clone()) == dir,
+            |agent_dir| agent_dir == dir,
+        );
         let echoes_before = count_echoes(
             &runtime.recent_unwrapped_text_snapshot(ANSWER_LINES).text,
             &dir,
@@ -593,6 +632,9 @@ impl App {
                 watch_until: now + WATCH_TIMEOUT,
                 next_check: now + POLL_INTERVAL,
                 told_late: false,
+                noted_question: false,
+                asked_until: None,
+                already_there,
                 echoes_before,
                 agent_group,
                 caller,
@@ -633,31 +675,56 @@ impl App {
                 );
                 continue;
             }
-            let answer = if self.agent_process_cwd(&terminal_id).as_deref()
-                == Some(pending.to.as_path())
-            {
-                // Claude's own process now runs in the new directory: as good
-                // as its answer.
+            // Claude's own process now runs in the new directory: as good
+            // as its answer.
+            let process_moved =
+                self.agent_process_cwd(&terminal_id).as_deref() == Some(pending.to.as_path());
+            let screen = (!process_moved)
+                .then(|| self.terminal_runtimes.get(&terminal_id))
+                .flatten()
+                .map(|runtime| runtime.recent_unwrapped_text_snapshot(ANSWER_LINES).text);
+            let answer = if process_moved {
                 Some(DirChangeAnswer::Moved)
             } else {
-                self.terminal_runtimes
-                    .get(&terminal_id)
-                    .and_then(|runtime| {
-                        let screen = runtime.recent_unwrapped_text_snapshot(ANSWER_LINES).text;
-                        read_answer(&screen, &pending.to, home.as_deref(), pending.echoes_before)
-                    })
+                screen.as_deref().and_then(|screen| {
+                    read_answer(screen, &pending.to, home.as_deref(), pending.echoes_before)
+                })
             };
             let end = match answer {
-                Some(DirChangeAnswer::Moved) => DirChangeEnd::Done,
+                // Claude's own `Moved to` is a move; its process found in
+                // `to` is one unless the agent was there already.
+                Some(DirChangeAnswer::Moved) => DirChangeEnd::Done {
+                    already: process_moved && pending.already_there,
+                },
+                Some(DirChangeAnswer::AlreadyThere) => DirChangeEnd::Done { already: true },
                 Some(DirChangeAnswer::Refused(line)) => {
                     DirChangeEnd::Refused(format!("Claude answered: {line}"))
                 }
                 None if now >= pending.watch_until => DirChangeEnd::Expired,
                 None => {
-                    let late = !pending.told_late && now >= pending.confirm_by;
+                    // Claude asking its user (its trust question) is no
+                    // delay: the wait for its answer starts again after it.
+                    let asking = !pending.told_late
+                        && self.agent_asks_its_user(&terminal_id, screen.as_deref(), now);
+                    let overdue = !pending.told_late && now >= pending.confirm_by;
+                    let note_question = asking && overdue && !pending.noted_question;
+                    let late =
+                        overdue && !asking && pending.asked_until.is_none_or(|until| now >= until);
                     if let Some(pending) = self.agent_dir_changes.pending.get_mut(&terminal_id) {
                         pending.next_check = now + POLL_INTERVAL;
                         pending.told_late |= late;
+                        pending.noted_question |= note_question;
+                        if asking {
+                            pending.asked_until = Some(now + CONFIRM_TIMEOUT);
+                        }
+                    }
+                    if note_question {
+                        tracing::debug!(
+                            event = "agent.change_dir.overdue",
+                            terminal_id = %terminal_id,
+                            to = %pending.to.display(),
+                            "waiting on Claude's question to its user; still watching"
+                        );
                     }
                     if late {
                         self.note_agent_dir_change_late(&terminal_id, &pending);
@@ -679,6 +746,35 @@ impl App {
             .get(terminal_id)
             .and_then(|terminal| terminal.agent_name.clone())
             .unwrap_or_else(|| "claude".to_string())
+    }
+
+    /// Whether the agent of a pending change waits on its user: its state
+    /// reads blocked, its own status report says so, its input box is gone
+    /// (a dialog or a menu, as `pane_waits_on_user` sees it), or `screen`
+    /// shows Claude's trust question for `/cd`.
+    fn agent_asks_its_user(
+        &self,
+        terminal_id: &TerminalId,
+        screen: Option<&str>,
+        now: Instant,
+    ) -> bool {
+        let Some(terminal) = self.state.terminals.get(terminal_id) else {
+            return false;
+        };
+        if terminal.state == crate::detect::AgentState::Blocked
+            || screen.is_some_and(asks_trust_question)
+        {
+            return true;
+        }
+        let Some(runtime) = self.terminal_runtimes.get(terminal_id) else {
+            return false;
+        };
+        runtime.program_status_blocked()
+            || crate::app::typing_guard::runtime_typing_block(
+                terminal.effective_known_agent(),
+                runtime,
+                now,
+            ) == Some(crate::app::typing_guard::TypingBlock::InputBoxAbsent)
     }
 
     /// No answer within [`CONFIRM_TIMEOUT`]: not a failure yet.
@@ -709,7 +805,8 @@ impl App {
     ) {
         let name = self.agent_label_for(terminal_id);
         let (outcome, code, detail) = match &end {
-            DirChangeEnd::Done => {
+            DirChangeEnd::Done { already } => {
+                let already = *already;
                 // Whether Claude's own process followed the `/cd` (then its
                 // directory is trusted at the next suspend, also back home).
                 let follows =
@@ -721,23 +818,39 @@ impl App {
                 }
                 self.state.mark_session_dirty();
                 self.schedule_session_save();
-                tracing::info!(
-                    event = "agent.change_dir.done",
-                    terminal_id = %terminal_id,
-                    from = %pending.from.display(),
-                    to = %pending.to.display(),
-                    "Claude moved the session; the pane's directory follows"
-                );
-                if pending.told_late {
-                    self.queue_relaunch_notice(
-                        terminal_id,
-                        format!("{name}: moved to {} after all", pending.to.display()),
+                if already {
+                    tracing::info!(
+                        event = "agent.change_dir.done",
+                        terminal_id = %terminal_id,
+                        to = %pending.to.display(),
+                        already = true,
+                        "Claude is already in the directory; nothing moved"
                     );
+                } else {
+                    tracing::info!(
+                        event = "agent.change_dir.done",
+                        terminal_id = %terminal_id,
+                        from = %pending.from.display(),
+                        to = %pending.to.display(),
+                        "Claude moved the session; the pane's directory follows"
+                    );
+                }
+                if pending.told_late {
+                    let title = if already {
+                        format!("{name}: already in {}", pending.to.display())
+                    } else {
+                        format!("{name}: moved to {} after all", pending.to.display())
+                    };
+                    self.queue_relaunch_notice(terminal_id, title);
                 }
                 (
                     AgentsActionOutcome::Ok,
                     None,
-                    pending.to.display().to_string(),
+                    if already {
+                        format!("already in {}", pending.to.display())
+                    } else {
+                        pending.to.display().to_string()
+                    },
                 )
             }
             DirChangeEnd::Refused(reason) => {
@@ -836,6 +949,28 @@ impl App {
             terminal.set_agent_dir(Some(agent_cwd), true);
             terminal.revision = terminal.revision.saturating_add(1);
         }
+    }
+
+    /// Fork (agent change dir): the directory the API reports for a pane
+    /// (`PaneInfo.cwd`, and through it `AgentInfo.cwd` and the client
+    /// shell's pane rows; target candidates): the agent's own directory
+    /// ([`crate::terminal::TerminalState::agent_dir`], set by a confirmed
+    /// `/cd` or noted at suspend, only while the agent runs or is parked),
+    /// else the tab's `cwd_for_pane` (the shell's). Split and new-tab
+    /// inheritance, the workspace's identity directory, layouts and custom
+    /// commands keep reading `cwd_for_pane`: they start shells, and the
+    /// shell is still in the old directory.
+    pub(super) fn reported_pane_cwd(
+        &self,
+        ws_idx: usize,
+        tab_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) -> Option<PathBuf> {
+        let tab = self.state.workspaces.get(ws_idx)?.tabs.get(tab_idx)?;
+        tab.terminal_id(pane_id)
+            .and_then(|terminal_id| self.state.terminals.get(terminal_id))
+            .and_then(|terminal| terminal.agent_dir().map(Path::to_path_buf))
+            .or_else(|| tab.cwd_for_pane(pane_id, &self.state.terminals, &self.terminal_runtimes))
     }
 
     /// The directory of the agent's own process (the pane's foreground

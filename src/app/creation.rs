@@ -349,8 +349,9 @@ impl App {
             workspace_id: self.public_workspace_id(ws_idx),
             tab_id: self.public_tab_id(ws_idx, tab_idx)?,
             focused,
-            cwd: ws.tabs[tab_idx]
-                .cwd_for_pane(pane_id, &self.state.terminals, &self.terminal_runtimes)
+            // Fork (agent change dir): a moved agent's directory first.
+            cwd: self
+                .reported_pane_cwd(ws_idx, tab_idx, pane_id)
                 .map(|cwd| cwd.display().to_string()),
             foreground_cwd: ws.tabs[tab_idx]
                 .foreground_cwd_for_pane(pane_id, &self.terminal_runtimes)

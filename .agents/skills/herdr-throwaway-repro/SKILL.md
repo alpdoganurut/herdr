@@ -93,6 +93,12 @@ env \
 
 Add reproduction-specific environment variables to this launch command when needed. Environment variables that configure the server must be present before the named server starts.
 
+A fresh client of a throwaway server may open the welcome screen, then
+Settings and its integrations installer. Do not press Enter there: it installs
+hooks into the real `HOME`, not the test environment. Press Esc to close it,
+or launch with `HOME` (and the `XDG_*` directories) pointed at a temporary
+directory under the reproduction directory.
+
 Validate the test config with `herdr config check` using the same config override
 before launch. After launch, read the outer pane to catch startup errors such as
 `nested herdr is disabled by default`; do not assume the launch succeeded merely
