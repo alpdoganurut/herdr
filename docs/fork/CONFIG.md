@@ -134,6 +134,7 @@ The browser herdr runs for agents: the herdr+ companion browser (`herdr browser 
 | Pinned dashboard tab | on | `[browser] pin_dashboard = false` | Yes, browser |
 | `eval`, act family, typing into password fields | on, on, off | `[browser] allow_eval`, `allow_act`, `type_into_password_fields` | No, config only |
 | Restore tabs on relaunch | on | `[browser] restore_tabs = false` | No, config only |
+| Downloads: a companion page's download is saved in `downloads_dir` (empty: `~/Downloads/herdr`), a folder per herdr tab, never overwriting, with no dialog and without raising the window; the agent on that tab is told the path on its next browser result, `herdr browser downloads` lists them. `"ask"`: the save dialog; `"block"`: none. A download larger than `downloads_max_mb` is cancelled. On a remote machine the Mac's own setting applies and nothing is reported | `"save"`, `""`, `2048` | `[browser] downloads = "ask"` or `"block"`, `downloads_dir = "…"`, `downloads_max_mb = N` | No, config only |
 
 The companion browser is the Electron app in `apps/companion`; `apps/companion/scripts/try.sh` tries it against a throwaway herdr in one command (run it in a plain terminal).
 
