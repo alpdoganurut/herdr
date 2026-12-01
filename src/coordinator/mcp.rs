@@ -318,6 +318,8 @@ pub struct Caller {
     /// The team change the caller has not been told yet: the first line of
     /// this call's result (acked by the same `agents.actor` read).
     pub team_update: Option<String>,
+    /// An agent's spawn caps and usage (absent from an older server).
+    pub spawn_usage: Option<crate::api::schema::agents_model::AgentsSpawnUsage>,
 }
 
 /// The caller's team, from `agents.actor`.
@@ -380,6 +382,7 @@ impl Caller {
             turn: actor.turn,
             rights: actor.rights,
             team_update,
+            spawn_usage: actor.spawn_usage,
         }
     }
 
@@ -900,6 +903,9 @@ impl<A: Api> Session<A> {
         if !caller.rights.is_empty() {
             lines.push(format!("rights: {}", caller.rights));
         }
+        if let Some(usage) = &caller.spawn_usage {
+            lines.push(spawn_line(usage));
+        }
         if let Some(team) = &caller.team {
             lines.push(team_line(caller, team));
         }
@@ -965,6 +971,7 @@ impl<A: Api> Session<A> {
                 "verdict": verdict_text(&caller.verdict),
                 "dashboard": self.dashboard_url(),
                 "non_user_turn": !caller.turn.user_turn,
+                "spawn_usage": caller.spawn_usage,
                 "notes": notes.map(|n| json!({ "key": n.key, "path": n.path, "revision": n.revision })),
             }),
         )
@@ -3141,6 +3148,19 @@ fn turn_text(turn: &AgentsTurnInfo) -> String {
     text
 }
 
+/// `spawn caps: your team 3/40 opens in 24 h, you 1/20 this hour (…)`: the
+/// caps on an agent's opens and reopens and the user-turn rule.
+fn spawn_line(usage: &crate::api::schema::agents_model::AgentsSpawnUsage) -> String {
+    let team = usage
+        .team_opens_day
+        .map(|used| format!("your team {used}/{} in 24 h, ", usage.team_max_day))
+        .unwrap_or_default();
+    format!(
+        "spawn caps: {team}you {}/{} this hour (agents_open_tab and agents_reopen_tab outside a turn your user started; in a turn your user started they are not capped and do not count)",
+        usage.caller_opens_hour, usage.caller_max_hour
+    )
+}
+
 /// `team: fix calendar sync · you=fixer (w3:p1) · reviewer (w3:p2, idle), …`.
 fn team_line(caller: &Caller, team: &CallerTeam) -> String {
     let line = |value: &str| coordinator::one_line(value, MAX_LABEL_CHARS);
@@ -3806,7 +3826,7 @@ pub fn tools() -> Vec<Value> {
                 "target": string("Only actions on this tab or pane"),
                 "actor": string("Only actions by this agent (name or pane id) or `user`"),
             }), &[]) }),
-        json!({ "name": "agents_open_tab", "description": "Open a tab and optionally start a Claude or Codex agent in it. In your team's group, on your own judgment (a new teammate, named by its role, starting with the roster); anywhere else it needs your user's request. Placement: group = an existing group (label, id or number; a label no group has creates one), new_group, or priority=true (the top space, ungrouped). Without them the tab opens in your own group; the coordinator must choose.",
+        json!({ "name": "agents_open_tab", "description": format!("Open a tab and optionally start a Claude or Codex agent in it. In your team's group, on your own judgment (a new teammate, named by its role, starting with the roster); anywhere else it needs your user's request. Placement: group = an existing group (label, id or number; a label no group has creates one), new_group, or priority=true (the top space, ungrouped). Without them the tab opens in your own group; the coordinator must choose. Outside a turn your user started, opens and reopens are capped ({} per agent per hour, {} per team per 24 h; agents_whoami shows the usage); in a turn your user started they are not capped.", crate::agents_model::limits::SPAWNS_PER_HOUR, crate::agents_model::limits::TEAM_OPENS_PER_DAY),
             "inputSchema": schema(json!({
                 "group": string("Group label, id or number; a label no group has creates one"),
                 "new_group": string("Label of a new group"),
@@ -3845,7 +3865,7 @@ pub fn tools() -> Vec<Value> {
                 "allow_unresumable": { "type": "boolean", "description": "Close even when an agent in it cannot be resumed (e.g. Codex without a session id)" },
                 "force": { "type": "boolean", "description": "Close a shell that runs a command, or an agent without a graceful exit" },
             }), &["target"]) }),
-        json!({ "name": "agents_reopen_tab", "description": "Reopen a closed tab by its closed_id (agents_list's recently closed, or agents_actions): its agents resume their sessions. Free for a tab an agent closed in your team; one your user closed needs their request.",
+        json!({ "name": "agents_reopen_tab", "description": "Reopen a closed tab by its closed_id (agents_list's recently closed, or agents_actions): its agents resume their sessions. Free for a tab an agent closed in your team; one your user closed needs their request. Outside a turn your user started it counts as an open against the same caps as agents_open_tab (agents_whoami shows them); in a turn your user started it is not capped.",
             "inputSchema": schema(json!({ "closed_id": string("The id agents_close_tab, agents_list or agents_actions named") }), &["closed_id"]) }),
         json!({ "name": "agents_suspend", "description": "Suspend an agent: herdr asks it to exit and keeps its session (the tab stays, marked suspended; agents_activate resumes it). Only an idle agent: a working or blocked one is refused (so not yourself, mid-turn). Free in your team; outside it needs its team, your user or the coordinator. Never the coordinator.",
             "inputSchema": schema(json!({ "target": target }), &["target"]) }),
@@ -4223,6 +4243,14 @@ mod tests {
                 team_revision: None,
                 ack_key: None,
                 by_session,
+                spawn_usage: (kind == AgentActorKind::Agent).then(|| {
+                    crate::api::schema::agents_model::AgentsSpawnUsage {
+                        caller_opens_hour: 2,
+                        caller_max_hour: 20,
+                        team_opens_day: fake.member.then_some(7),
+                        team_max_day: 40,
+                    }
+                }),
             };
             Ok(json!({ "type": "agents_actor", "actor": actor }))
         }
@@ -5106,6 +5134,14 @@ mod tests {
             .text
             .contains("team: fix calendar sync (set by the user) in group search-it"));
         assert!(out.text.contains("reviewer (w3:p2, idle)"), "{}", out.text);
+        assert!(
+            out.text.contains(
+                "spawn caps: your team 7/40 in 24 h, you 2/20 this hour (agents_open_tab and agents_reopen_tab outside a turn your user started; in a turn your user started they are not capped and do not count)"
+            ),
+            "{}",
+            out.text
+        );
+        assert_eq!(out.data["spawn_usage"]["team_opens_day"], 7, "{}", out.data);
         assert!(out.text.contains(TEAM_ETIQUETTE));
         let mut lead = session(&world, "w2:p3", Verdict::Unverified);
         let out = call(&mut lead, "agents_list", json!({}));

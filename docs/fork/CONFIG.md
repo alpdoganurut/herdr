@@ -352,8 +352,8 @@ These agent limits are built in (`src/agents_model/limits.rs`) and have no confi
 
 - 200 delivered messages per sender per hour
 - Loop guard: more than 30 messages between one pair (both directions) in 10 minutes
-- 20 agent-opened tabs or reopens per caller per hour, outside a user turn
+- 20 agent-opened tabs or reopens per caller per hour, outside a user turn (opens in a turn the user started are not capped and do not count)
 - 300 soft edits (rename, meta, notes, cosmetic) per caller per hour
 - 2 s gap between messages from one sender to one target (a reply is exempt)
 - 5 min gap between urgent messages from one sender to one target
-- 40 live agent-opened panes per team
+- 40 agent-opened tabs or reopens per team per rolling 24 h, outside a user turn (only opens in the window count, not standing or suspended tabs)

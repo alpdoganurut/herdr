@@ -14326,6 +14326,17 @@
                 "null"
               ]
             },
+            "spawn_usage": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentsSpawnUsage"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fork: an agent caller's spawn caps and usage (opens and reopens\noutside a turn its user started); absent for the user and the\ncoordinator, and from an older server."
+            },
             "tab_id": {
               "type": [
                 "string",
@@ -15411,6 +15422,40 @@
             "tools",
             "instructions"
           ],
+          "type": "object"
+        },
+        "AgentsSpawnUsage": {
+          "description": "An agent's spawn caps and what it used of them. Opens and reopens in a\nturn its user started are neither capped nor counted.",
+          "properties": {
+            "caller_max_hour": {
+              "default": 0,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "caller_opens_hour": {
+              "default": 0,
+              "description": "The caller's opens in the last hour.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "team_max_day": {
+              "default": 0,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "team_opens_day": {
+              "description": "Its team's opens in the last 24 h (absent outside a team).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
           "type": "object"
         },
         "AgentsTabInfo": {

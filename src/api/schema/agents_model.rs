@@ -778,6 +778,29 @@ pub struct AgentsActorInfo {
     /// Fork: the caller was found by its `claude_session` (no pane id).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_session: bool,
+    /// Fork: an agent caller's spawn caps and usage (opens and reopens
+    /// outside a turn its user started); absent for the user and the
+    /// coordinator, and from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_usage: Option<AgentsSpawnUsage>,
+}
+
+/// An agent's spawn caps and what it used of them. Opens and reopens in a
+/// turn its user started are neither capped nor counted.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+pub struct AgentsSpawnUsage {
+    /// The caller's opens in the last hour.
+    #[serde(default)]
+    pub caller_opens_hour: u32,
+    #[serde(default)]
+    pub caller_max_hour: u32,
+    /// Its team's opens in the last 24 h (absent outside a team).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_opens_day: Option<u32>,
+    #[serde(default)]
+    pub team_max_day: u32,
 }
 
 /// A group's team, in the directory.

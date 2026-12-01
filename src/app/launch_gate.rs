@@ -65,7 +65,8 @@ pub(crate) struct PendingOpenTab {
     pub(crate) respond_to: Option<std::sync::mpsc::Sender<String>>,
     pub(crate) caller: ModelCaller,
     pub(crate) line: LogLine,
-    pub(crate) capped: bool,
+    /// The spawn caps' count, given back when the open fails.
+    pub(crate) charge: Option<crate::agents_model::limits::OpenCharge>,
     pub(crate) opened: AgentsOpenResult,
     pub(crate) start: AgentStartParams,
     pub(crate) deadline: Instant,
@@ -377,10 +378,10 @@ impl App {
             respond_to,
             caller,
             line,
-            capped,
+            charge,
             ..
         } = pending;
-        let result = self.settle_open_tab(&caller, line, capped, result);
+        let result = self.settle_open_tab(&caller, line, charge, result);
         if let Some(respond_to) = respond_to {
             let _ = respond_to.send(Self::model_reply(
                 request_id,

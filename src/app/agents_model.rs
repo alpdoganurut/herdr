@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::agents_model::actions_log::{self, AgentActionEntry};
-use crate::agents_model::limits::Limiter;
+use crate::agents_model::limits::{Limiter, OpenCharge};
 use crate::agents_model::policy::{self, Action, Actor, Decision, Dest, Facts, Relation};
 use crate::agents_model::reply_index::ReplyIndex;
 use crate::agents_model::turn::{EdgeStatus, EffectiveTurn};
@@ -22,7 +22,7 @@ use crate::api::schema::agents_model::{
     AgentsMoveTabParams, AgentsOpenResult, AgentsOpenTabParams, AgentsOriginDetail, AgentsPaneInfo,
     AgentsReadFormat, AgentsReadParams, AgentsReadResult, AgentsReadSource, AgentsRenameResult,
     AgentsRenameTabParams, AgentsScreenAccess, AgentsSendMessageParams, AgentsSetMetaParams,
-    AgentsSetMetaResult, AgentsTabInfo, AgentsTeamRef, AgentsWho,
+    AgentsSetMetaResult, AgentsSpawnUsage, AgentsTabInfo, AgentsTeamRef, AgentsWho,
 };
 use crate::api::schema::{ErrorBody, Method, Request, ResponseResult};
 use crate::layout::PaneId;
@@ -1192,6 +1192,7 @@ impl App {
         let turn = caller
             .turn
             .info(|terminal_id| self.public_pane_of_terminal(terminal_id));
+        let spawn_usage = self.spawn_usage(&caller);
         Ok(AgentsActorInfo {
             pane_id: caller.public.clone(),
             kind: caller.kind,
@@ -1210,6 +1211,7 @@ impl App {
             team_revision,
             ack_key,
             by_session,
+            spawn_usage,
         })
     }
 
@@ -2809,7 +2811,7 @@ impl App {
                         self.settle_open_tab(
                             &pending.caller,
                             pending.line,
-                            pending.capped,
+                            pending.charge,
                             Err(err),
                         )
                     }
@@ -2904,31 +2906,7 @@ impl App {
             &line,
         )?;
         // Spawn caps: agents outside a user turn.
-        let capped = matches!(caller.actor, Actor::Agent { .. }) && !caller.turn.user_turn();
-        let now = now_unix();
-        if capped {
-            if !self
-                .agents_model
-                .limiter
-                .check_spawn(&caller.terminal_id, now)
-            {
-                return Err(self.spawn_refusal(&caller, &line, "tabs per hour"));
-            }
-            if let Some(ws_idx) = dest_group.filter(|_| dest == Dest::OwnTeam) {
-                if self.team_agent_opened_count(ws_idx)
-                    >= crate::agents_model::limits::TEAM_AGENT_SPAWNED_MAX
-                {
-                    return Err(self.spawn_refusal(
-                        &caller,
-                        &line,
-                        "agent-opened agents in this team",
-                    ));
-                }
-            }
-            self.agents_model
-                .limiter
-                .record_spawn(&caller.terminal_id, now);
-        }
+        let charge = self.charge_agent_open(&caller, &line)?;
         let opened = self.open_model_tab(&caller, params, kind.as_deref(), dest_group);
         match opened {
             Ok(OpenStep::Starting { opened, start }) => {
@@ -2938,7 +2916,7 @@ impl App {
                     respond_to: None,
                     caller,
                     line,
-                    capped,
+                    charge,
                     opened,
                     start,
                     deadline: now + super::launch_gate::SHELL_READY_TIMEOUT,
@@ -2947,10 +2925,10 @@ impl App {
                 Ok(None)
             }
             Ok(OpenStep::Opened(result)) => self
-                .settle_open_tab(&caller, line, capped, Ok(result))
+                .settle_open_tab(&caller, line, charge, Ok(result))
                 .map(Some),
             Err(err) => self
-                .settle_open_tab(&caller, line, capped, Err(err))
+                .settle_open_tab(&caller, line, charge, Err(err))
                 .map(Some),
         }
     }
@@ -2960,7 +2938,7 @@ impl App {
         &mut self,
         caller: &ModelCaller,
         mut line: LogLine,
-        capped: bool,
+        charge: Option<OpenCharge>,
         result: ModelResult<AgentsOpenResult>,
     ) -> ModelResult<AgentsOpenResult> {
         match result {
@@ -2971,8 +2949,8 @@ impl App {
                 Ok(result)
             }
             Err(err) => {
-                if capped {
-                    self.agents_model.limiter.release_spawn(&caller.terminal_id);
+                if let Some(charge) = &charge {
+                    self.agents_model.limiter.refund_open(charge);
                 }
                 line.code = Some(err.code.clone());
                 line.detail = Some(err.message.clone());
@@ -2982,34 +2960,61 @@ impl App {
         }
     }
 
-    fn spawn_refusal(&mut self, caller: &ModelCaller, line: &LogLine, what: &str) -> ModelError {
-        let mut denied = line.clone();
-        denied.code = Some(error_code::SPAWN_LIMIT.into());
-        self.log_model_action(Some(caller), AgentsActionOutcome::Denied, denied);
-        ModelError::new(
-            error_code::SPAWN_LIMIT,
-            format!("spawn limit ({what}); ask your user"),
-        )
+    /// Count an agent's open or reopen outside a user turn against the
+    /// spawn caps (its hourly cap, its team's 24 h window); `None` when the
+    /// caller is not capped (the user, the coordinator, an agent in a turn
+    /// its user started: not capped and not counted). A refusal is logged.
+    pub(super) fn charge_agent_open(
+        &mut self,
+        caller: &ModelCaller,
+        line: &LogLine,
+    ) -> ModelResult<Option<OpenCharge>> {
+        if !matches!(caller.actor, Actor::Agent { .. }) || caller.turn.user_turn() {
+            return Ok(None);
+        }
+        let team = self.spawn_team_key(caller);
+        match self.agents_model.limiter.charge_open(
+            &caller.terminal_id,
+            team.as_deref(),
+            now_unix(),
+        ) {
+            Ok(charge) => Ok(Some(charge)),
+            Err(refusal) => {
+                let mut denied = line.clone();
+                denied.code = Some(error_code::SPAWN_LIMIT.into());
+                self.log_model_action(Some(caller), AgentsActionOutcome::Denied, denied);
+                Err(ModelError::new(error_code::SPAWN_LIMIT, refusal.hint()))
+            }
+        }
     }
 
-    /// Live agent-opened panes in a team's group.
-    fn team_agent_opened_count(&self, ws_idx: usize) -> usize {
-        let Some(ws) = self.state.workspaces.get(ws_idx) else {
-            return 0;
-        };
-        ws.tabs
-            .iter()
-            .flat_map(|tab| tab.panes.values())
-            .filter_map(|pane| self.state.terminals.get(&pane.attached_terminal_id))
-            .filter(|terminal| {
-                terminal.is_agent_terminal()
-                    && terminal
-                        .agent_meta()
-                        .opened_by
-                        .as_ref()
-                        .is_some_and(AgentsWho::is_agent)
-            })
-            .count()
+    /// The caller's team, as the spawn window keys it (its group's
+    /// workspace id, stable across group reorders).
+    fn spawn_team_key(&self, caller: &ModelCaller) -> Option<String> {
+        caller
+            .team_ws
+            .and_then(|ws_idx| self.state.workspaces.get(ws_idx))
+            .filter(|ws| ws.team.is_some())
+            .map(|ws| ws.id.clone())
+    }
+
+    /// An agent caller's spawn caps and usage (`agents.actor`).
+    fn spawn_usage(&self, caller: &ModelCaller) -> Option<AgentsSpawnUsage> {
+        if !matches!(caller.actor, Actor::Agent { .. }) {
+            return None;
+        }
+        let team = self.spawn_team_key(caller);
+        let usage =
+            self.agents_model
+                .limiter
+                .spawn_usage(&caller.terminal_id, team.as_deref(), now_unix());
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        Some(AgentsSpawnUsage {
+            caller_opens_hour: count(usage.caller_hour),
+            caller_max_hour: count(crate::agents_model::limits::SPAWNS_PER_HOUR),
+            team_opens_day: usage.team_day.map(count),
+            team_max_day: count(crate::agents_model::limits::TEAM_OPENS_PER_DAY),
+        })
     }
 
     /// Create the tab, set the meta, pre-join the team, start the agent.
@@ -4727,6 +4732,187 @@ pub(crate) mod tests {
                 .map(|team| team.members.len()),
             members_before,
             "no half-joined member"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A shell tab the lead opens in its own team (outside a user turn
+    /// unless the test gave it one).
+    fn open_shell_tab(app: &mut App) -> serde_json::Value {
+        let lead = public(app, 1, 0);
+        call(
+            app,
+            Method::AgentsOpenTab(AgentsOpenTabParams {
+                caller_pane: lead,
+                ..Default::default()
+            }),
+        )
+    }
+
+    /// Fill the team's 24 h window with `n` opens by other agents at `at`.
+    fn seed_team_opens(app: &mut App, n: usize, at: u64) {
+        let team = app.state.workspaces[1].id.clone();
+        for _ in 0..n {
+            app.agents_model
+                .limiter
+                .charge_open(&TerminalId::alloc(), Some(&team), at)
+                .expect("seeded");
+        }
+    }
+
+    fn lead_spawn_usage(app: &mut App) -> serde_json::Value {
+        let lead = public(app, 1, 0);
+        let result = call(
+            app,
+            Method::AgentsActor(AgentsActorParams {
+                caller_pane: lead,
+                ..Default::default()
+            }),
+        );
+        result["result"]["actor"]["spawn_usage"].clone()
+    }
+
+    #[tokio::test]
+    async fn the_41st_agent_open_in_a_day_is_refused_and_names_the_user_turn_rule() {
+        use crate::agents_model::limits::{TEAM_OPENS_PER_DAY, TEAM_OPENS_WINDOW_S};
+        let mut app = model_app();
+        seed_team_opens(&mut app, TEAM_OPENS_PER_DAY, now_unix() - 2 * 3_600);
+        let tabs_before = app.state.workspaces[1].tabs.len();
+        let result = open_shell_tab(&mut app);
+        assert_eq!(code(&result), "spawn_limit", "{result}");
+        let message = result["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("this team opened 40/40"), "{message}");
+        assert!(message.contains("in the last 24 h"), "{message}");
+        assert!(
+            message.contains("opens in a turn your user started are not capped"),
+            "{message}"
+        );
+        assert!(message.contains("ask your user for a go"), "{message}");
+        assert!(message.contains("next slot frees in ~22 h"), "{message}");
+        assert_eq!(app.state.workspaces[1].tabs.len(), tabs_before);
+        // The refusal counted nothing.
+        assert_eq!(lead_spawn_usage(&mut app)["caller_opens_hour"], 0);
+        assert_eq!(
+            lead_spawn_usage(&mut app)["team_opens_day"],
+            TEAM_OPENS_PER_DAY
+        );
+        // In a turn its user started the lead opens anyway, uncounted.
+        let lead_pane = pane(&app, 1, 0);
+        user_turn(&mut app, lead_pane);
+        let result = open_shell_tab(&mut app);
+        assert_eq!(code(&result), "ok", "{result}");
+        let usage = lead_spawn_usage(&mut app);
+        assert_eq!(usage["team_opens_day"], TEAM_OPENS_PER_DAY, "{usage}");
+        assert_eq!(usage["caller_opens_hour"], 0, "{usage}");
+        // Opens older than 24 h free their slots.
+        let mut app = model_app();
+        seed_team_opens(
+            &mut app,
+            TEAM_OPENS_PER_DAY,
+            now_unix() - TEAM_OPENS_WINDOW_S - 1,
+        );
+        let result = open_shell_tab(&mut app);
+        assert_eq!(code(&result), "ok", "{result}");
+        assert_eq!(lead_spawn_usage(&mut app)["team_opens_day"], 1);
+    }
+
+    #[tokio::test]
+    async fn standing_agent_opened_tabs_live_or_suspended_do_not_count() {
+        let mut app = model_app();
+        let lead = AgentsWho::Agent {
+            name: "lead".into(),
+        };
+        for n in 0..45 {
+            app.state.workspaces[1].test_add_tab(Some(&format!("member-{n}")));
+        }
+        app.state.ensure_test_terminals();
+        for tab_idx in 2..app.state.workspaces[1].tabs.len() {
+            let member = pane(&app, 1, tab_idx);
+            let terminal = terminal_mut(&mut app, member);
+            if tab_idx % 9 == 0 {
+                terminal.restore_suspended_agent(
+                    "claude".into(),
+                    Some(format!("parked-{tab_idx}")),
+                    crate::agent_resume::PersistedAgentSession {
+                        source: "herdr:claude".into(),
+                        agent: "claude".into(),
+                        session_ref: crate::agent_resume::AgentSessionRef::id(format!(
+                            "{tab_idx:08}-1111-4111-8111-111111111111"
+                        ))
+                        .expect("session id"),
+                        transcript_path: None,
+                    },
+                );
+            } else {
+                terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+            }
+            terminal.agent_meta_mut().opened_by = Some(lead.clone());
+        }
+        let result = open_shell_tab(&mut app);
+        assert_eq!(code(&result), "ok", "{result}");
+        assert_eq!(lead_spawn_usage(&mut app)["team_opens_day"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_agent_open_gives_its_slots_back_and_whoami_shows_usage() {
+        let mut app = model_app();
+        let dir = temp_dir("open-refund");
+        app.agents_model.dir = Some(dir.clone());
+        let usage = lead_spawn_usage(&mut app);
+        assert_eq!(
+            usage,
+            serde_json::json!({
+                "caller_opens_hour": 0,
+                "caller_max_hour": crate::agents_model::limits::SPAWNS_PER_HOUR,
+                "team_opens_day": 0,
+                "team_max_day": crate::agents_model::limits::TEAM_OPENS_PER_DAY,
+            })
+        );
+        // One open outside a user turn counts for the lead and its team.
+        assert_eq!(code(&open_shell_tab(&mut app)), "ok");
+        let usage = lead_spawn_usage(&mut app);
+        assert_eq!(usage["caller_opens_hour"], 1, "{usage}");
+        assert_eq!(usage["team_opens_day"], 1, "{usage}");
+        // A start that fails after the charge gives both back.
+        let fixer = pane(&app, 1, 1);
+        terminal_mut(&mut app, fixer).set_agent_name("tester".into());
+        let lead = public(&app, 1, 0);
+        let result = call(
+            &mut app,
+            Method::AgentsOpenTab(AgentsOpenTabParams {
+                caller_pane: lead,
+                agent: Some("claude".into()),
+                role: Some("tester".into()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(code(&result), "agent_name_taken", "{result}");
+        let usage = lead_spawn_usage(&mut app);
+        assert_eq!(usage["caller_opens_hour"], 1, "{usage}");
+        assert_eq!(usage["team_opens_day"], 1, "{usage}");
+        // A plain-group agent has no team window; a shell has no usage.
+        let notes = public(&app, 2, 0);
+        let result = call(
+            &mut app,
+            Method::AgentsActor(AgentsActorParams {
+                caller_pane: notes,
+                ..Default::default()
+            }),
+        );
+        let usage = &result["result"]["actor"]["spawn_usage"];
+        assert_eq!(usage["caller_opens_hour"], 0, "{result}");
+        assert!(usage.get("team_opens_day").is_none(), "{result}");
+        let shell = public(&app, 2, 1);
+        let result = call(
+            &mut app,
+            Method::AgentsActor(AgentsActorParams {
+                caller_pane: shell,
+                ..Default::default()
+            }),
+        );
+        assert!(
+            result["result"]["actor"].get("spawn_usage").is_none(),
+            "{result}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

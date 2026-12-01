@@ -682,23 +682,8 @@ impl App {
             &facts,
             &line,
         )?;
-        let capped =
-            matches!(caller.actor, policy::Actor::Agent { .. }) && !caller.turn.user_turn();
-        if capped {
-            if !self
-                .agents_model
-                .limiter
-                .check_spawn(&caller.terminal_id, now_unix())
-            {
-                return Err(ModelError::new(
-                    error_code::SPAWN_LIMIT,
-                    "spawn limit (tabs per hour); ask your user",
-                ));
-            }
-            self.agents_model
-                .limiter
-                .record_spawn(&caller.terminal_id, now_unix());
-        }
+        // Spawn caps: an agent's reopen outside a user turn counts as an open.
+        let charge = self.charge_agent_open(&caller, &line)?;
         let result = self.call_method(Method::SessionClosedReopen(
             crate::api::schema::ClosedSessionTarget {
                 id: params.closed_id.clone(),
@@ -707,8 +692,8 @@ impl App {
         let result = match result {
             Ok(result) => result,
             Err(err) => {
-                if capped {
-                    self.agents_model.limiter.release_spawn(&caller.terminal_id);
+                if let Some(charge) = &charge {
+                    self.agents_model.limiter.refund_open(charge);
                 }
                 let mut failed = line;
                 failed.code = Some(err.code.clone());

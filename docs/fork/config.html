@@ -1008,11 +1008,11 @@ footer{max-width:1180px;margin:0 auto;padding:2rem 1.25rem 3rem;border-top:1px s
   <div class="stats">
     <div><b>200<small> /h</small></b>delivered messages per sender per hour</div>
     <div><b>&gt;30<small> /10 min</small></b>Loop guard: more than 30 messages between one pair (both directions) in 10 minutes</div>
-    <div><b>20<small> /h</small></b>agent-opened tabs or reopens per caller per hour, outside a user turn</div>
+    <div><b>20<small> /h</small></b>agent-opened tabs or reopens per caller per hour, outside a user turn (opens in a turn the user started are not capped and do not count)</div>
     <div><b>300<small> /h</small></b>soft edits (rename, meta, notes, cosmetic) per caller per hour</div>
     <div><b>2 s</b>gap between messages from one sender to one target (a reply is exempt)</div>
     <div><b>5 min</b>gap between urgent messages from one sender to one target</div>
-    <div><b>40</b>live agent-opened panes per team</div>
+    <div><b>40<small> /24 h</small></b>agent-opened tabs or reopens per team per rolling 24 h, outside a user turn (only opens in the window count, not standing or suspended tabs)</div>
   </div>
 </section>
 

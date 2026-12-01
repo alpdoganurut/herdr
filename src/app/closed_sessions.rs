@@ -846,6 +846,112 @@ mod tests {
         super::super::api::test_support::shutdown_test_runtimes(&mut app);
     }
 
+    /// Fork (spawn caps): an agent's reopen outside a user turn counts as an
+    /// open against its team's 24 h window and is refused at the cap; in a
+    /// turn its user started it is neither capped nor counted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agent_reopen_outside_a_user_turn_counts_as_an_open() {
+        use crate::agents_model::limits::TEAM_OPENS_PER_DAY;
+        use crate::api::schema::agents_model::{AgentsReopenTabParams, AgentsWho};
+        use crate::detect::{Agent, AgentState};
+        let sandbox = Sandbox::new("agent-reopen-cap");
+        let mut app = app(&sandbox.project());
+        long_running_shell(&mut app);
+        // A team in `group`; its lead is the idle Claude in tab 0.
+        terminal_mut(&mut app, 1, 0).set_detected_state(Some(Agent::Claude), AgentState::Idle);
+        let team = app.state.workspaces[1].id.clone();
+        request(
+            &mut app,
+            Method::TeamMake(crate::api::schema::TeamMakeParams {
+                workspace_id: team.clone(),
+                purpose: None,
+                caller_pane: None,
+            }),
+        );
+        assert!(app.state.workspaces[1].team.is_some());
+        let lead_pane = app.state.workspaces[1].tabs[0].root_pane;
+        let lead = app.public_pane_id(1, lead_pane).unwrap();
+        // Two tabs the lead closed.
+        let store = closed_sessions::store_path();
+        let mut closed = Vec::new();
+        for id in ["first-closed", "second-closed"] {
+            let tab_idx = app.state.workspaces[1].test_add_tab(Some(id));
+            app.state.ensure_test_terminals();
+            host_session(&mut app, 1, tab_idx, id);
+            let entries = app.closed_session_entries_for_tab(1, tab_idx);
+            assert_eq!(entries.len(), 1);
+            app.record_closed_sessions(entries.clone());
+            closed_sessions::record_agents(
+                &store,
+                vec![(
+                    closed_sessions::session_key(&entries[0]),
+                    closed_sessions::ClosedAgentRecord {
+                        agent_meta: None,
+                        closed_by: Some(AgentsWho::Agent {
+                            name: "lead".into(),
+                        }),
+                    },
+                )],
+            )
+            .unwrap();
+            let id = closed_sessions::load(&store)
+                .into_iter()
+                .find(|entry| entry.session_id == id)
+                .expect("recorded")
+                .id;
+            closed.push(id);
+        }
+        let reopen_as_lead = |app: &mut App, closed_id: &str| {
+            request(
+                app,
+                Method::AgentsReopenTab(AgentsReopenTabParams {
+                    caller_pane: lead.clone(),
+                    closed_id: closed_id.into(),
+                }),
+            )
+        };
+        let team_opens = |app: &App| {
+            app.agents_model
+                .limiter
+                .spawn_usage(
+                    &crate::terminal::TerminalId::alloc(),
+                    Some(&team),
+                    crate::app::agents_model::now_unix(),
+                )
+                .team_day
+        };
+        // One slot left: the reopen takes it.
+        let now = crate::app::agents_model::now_unix();
+        for _ in 0..TEAM_OPENS_PER_DAY - 1 {
+            app.agents_model
+                .limiter
+                .charge_open(&crate::terminal::TerminalId::alloc(), Some(&team), now - 60)
+                .unwrap();
+        }
+        let response = reopen_as_lead(&mut app, &closed[0]);
+        assert_eq!(
+            response["result"]["type"], "agents_reopen_tab",
+            "{response}"
+        );
+        assert_eq!(team_opens(&app), Some(TEAM_OPENS_PER_DAY));
+        // At the cap: refused, with the rule.
+        let response = reopen_as_lead(&mut app, &closed[1]);
+        assert_eq!(response["error"]["code"], "spawn_limit", "{response}");
+        let message = response["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("this team opened 40/40"), "{message}");
+        assert!(message.contains("not capped"), "{message}");
+        // In a turn its user started: not capped, not counted.
+        crate::app::agents_model::tests::user_turn(&mut app, lead_pane);
+        let response = reopen_as_lead(&mut app, &closed[1]);
+        assert_eq!(
+            response["result"]["type"], "agents_reopen_tab",
+            "{response}"
+        );
+        assert_eq!(team_opens(&app), Some(TEAM_OPENS_PER_DAY));
+        super::super::api::test_support::shutdown_test_runtimes(&mut app);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn reopen_falls_back_to_the_bucket_when_the_space_is_gone() {
