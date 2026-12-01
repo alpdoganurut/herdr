@@ -26,12 +26,6 @@ use crate::browser::state::{HostTab, ProfileStatus};
 use crate::browser::{unix_now, BrowserError};
 use crate::config::{BrowserConfig, BrowserHostMode};
 
-/// Fork (quiet downloads): the home folder paths are shortened against
-/// (`~/…`; the companion runs on this machine).
-fn download_home() -> Option<String> {
-    std::env::var("HOME").ok().filter(|home| !home.is_empty())
-}
-
 /// The reserved profile a registered host serves.
 pub const COMPANION_PROFILE: &str = "companion";
 /// The host protocol this server speaks (`browser.host_register.protocol`).
@@ -670,6 +664,12 @@ impl BrowserHub {
         if detach {
             self.detach_companion();
         }
+        // Fork (quiet downloads): what was still downloading stopped with it.
+        self.inner
+            .downloads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .interrupt_running(unix_now());
         self.inner
             .companion
             .lock()
@@ -853,19 +853,7 @@ fn lease_info(
         server_features,
         update,
         view_cycle_keys,
-        downloads: Some(download_policy(config)),
-    }
-}
-
-/// Fork (quiet downloads): the lease's download policy (a heartbeat
-/// carries a reloaded config).
-pub(crate) fn download_policy(
-    config: &crate::config::BrowserConfig,
-) -> crate::api::schema::BrowserHostDownloadPolicy {
-    crate::api::schema::BrowserHostDownloadPolicy {
-        mode: config.downloads_mode().into(),
-        dir: config.downloads_dir(),
-        max_bytes: config.downloads_max_bytes(),
+        downloads: Some(crate::browser::downloads::policy(config)),
     }
 }
 
@@ -1236,7 +1224,6 @@ impl BrowserHub {
         );
     }
 
-    /// A page error the companion reported for one of its views.
     /// Fork (quiet downloads): a companion `download` report into the
     /// ledger; what it changed (an end, the first time, makes the toast).
     pub fn note_host_download(
@@ -1253,13 +1240,14 @@ impl BrowserHub {
     }
 
     /// Fork (quiet downloads): the downloads of page `target` its agent
-    /// was not told of yet, as lines after the result's text.
+    /// was not told of yet, as lines after the result's text (at most
+    /// five, then a count).
     pub(super) fn append_download_notes(
         &self,
         result: &mut crate::api::schema::BrowserRunResult,
         target: &str,
     ) {
-        let home = download_home();
+        let home = crate::browser::downloads::home();
         let notes = self
             .inner
             .downloads
@@ -1301,6 +1289,8 @@ impl BrowserHub {
             }
             None => None,
         };
+        // (a listing tells nobody: the agent's next result on the tab
+        // still carries its notes)
         let records = self
             .inner
             .downloads
@@ -1320,7 +1310,7 @@ impl BrowserHub {
                 })
                 .collect()
         };
-        let home = download_home();
+        let home = crate::browser::downloads::home();
         let now = unix_now();
         let header = match &filter {
             Some((id, _)) => format!("[downloads · {id} · {}]", records.len()),
@@ -1366,6 +1356,7 @@ impl BrowserHub {
         })
     }
 
+    /// A page error the companion reported for one of its views.
     pub fn note_host_page_error(&self, target: &str, kind: &str, text: &str) {
         let kind = match kind {
             "load_failed" | "crashed" => kind,

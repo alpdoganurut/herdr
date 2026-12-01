@@ -386,7 +386,7 @@ impl App {
     /// Fork (quiet downloads): `<tab> downloaded <file>` with its short
     /// path, as an in-app toast (never a focus, no click action: the toast
     /// has no file target). Only a completed download, only with herdr's own
-    /// toasts on, never over a needs-attention toast.
+    /// toasts on, never over a toast already on screen.
     pub(crate) fn show_download_toast(
         &mut self,
         record: &crate::browser::downloads::DownloadRecord,
@@ -396,12 +396,8 @@ impl App {
         {
             return;
         }
-        if self
-            .state
-            .toast
-            .as_ref()
-            .is_some_and(|toast| toast.kind == crate::app::state::ToastKind::NeedsAttention)
-        {
+        // like an API notification: a toast on screen is left alone
+        if self.state.toast.is_some() {
             return;
         }
         let label = record
@@ -411,13 +407,15 @@ impl App {
             .and_then(|(ws_idx, tab_idx)| self.state.workspaces[ws_idx].tab_display_name(tab_idx))
             .filter(|label| !label.trim().is_empty())
             .unwrap_or_else(|| "browser".into());
-        let home = std::env::var("HOME").ok();
+        let home = crate::browser::downloads::home();
+        // the page chose the name: nothing of it reaches the terminal as a control
+        let shown = |text: &str| -> String { text.chars().filter(|c| !c.is_control()).collect() };
         let path = crate::browser::downloads::short_path(&record.path, home.as_deref());
         let previous = self.state.toast.clone();
         self.state.toast = Some(crate::app::state::ToastNotification {
             kind: crate::app::state::ToastKind::Finished,
-            title: format!("{label} downloaded {}", record.filename),
-            context: format!("→ {path}"),
+            title: format!("{label} downloaded {}", shown(&record.filename)),
+            context: format!("→ {}", shown(&path)),
             position: None,
             target: None,
         });

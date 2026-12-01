@@ -2,10 +2,13 @@
 // Electron here: views.js hands over each `will-download` DownloadItem (fakeable in tests).
 //
 // Policy: the lease's `downloads` {mode, dir, max_bytes} (herdr's `[browser] downloads`,
-// `downloads_dir`, `downloads_max_mb`); without one (an older herdr, a remote machine's
-// browser) the defaults: save, the system Downloads folder's `herdr` folder, 2 GiB.
+// `downloads_dir`, `downloads_max_mb`; a remote machine's browser gets its Mac's), the last one
+// kept while the link is down; without one ever (an older herdr) the defaults: save, the system
+// Downloads folder's `herdr` folder, 2 GiB.
 //   save   no dialog, ever: <dir>/<the page's herdr tab label>/<file name>, a free name
-//          (`name (1).ext`) when that one is taken; the window is never raised or focused
+//          (`name (1).ext`) when that one is taken (or about to be written; compared without
+//          case on macOS and Windows), names at most MAX_NAME_BYTES; the window is never raised
+//          or focused
 //   ask    the save dialog, starting in the system Downloads folder (the old behaviour)
 //   block  every download is cancelled
 // Always: only web downloads (http, https, data, blob; a local file is never copied out), a
@@ -15,6 +18,8 @@
 // Each download is reported (report(d)) when it starts and once when it ends:
 //   {id, filename, path, origin, bytes, total, state, reason?, mime?}
 // state: progressing | completed | cancelled | interrupted | blocked (never started).
+// Blocked attempts are reported once per page per rate window; the next one after it says how
+// many were not.
 
 'use strict';
 
@@ -27,7 +32,9 @@ const FEATURE = 'downloads';
 const MODES = new Set(['save', 'ask', 'block']);
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_LABEL = 60;
-const MAX_NAME = 120;
+// a saved file name's longest, in UTF-8 bytes (file systems count bytes; 255 is the usual
+// limit), with its ` (n)` suffix and its extension
+const MAX_NAME_BYTES = 200;
 const RATE_MAX = 10;
 const RATE_WINDOW_MS = 60_000;
 // characters no file or folder name gets: separators, the ones Windows and Finder trip on,
@@ -43,30 +50,50 @@ function policyFrom(raw) {
   return { mode, dir, maxBytes: Number.isFinite(max) && max > 0 ? Math.floor(max) : DEFAULT_MAX_BYTES };
 }
 
-// One path segment from untrusted text: no separators or control characters, no leading dots
-// (no hidden file, never `.` or `..`), no trailing dots or spaces, at most `max` characters
-// (the extension kept when a file name is cut).
-function cleanSegment(text, fallback, max = MAX_LABEL, keepExt = false) {
-  let s = String(text == null ? '' : text)
+// Untrusted text as a name: no separators or control characters, no leading dots (no hidden
+// file, never `.` or `..`), no trailing dots or spaces.
+function cleanText(text) {
+  return String(text == null ? '' : text)
     .normalize('NFC')
     .replace(UNSAFE, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .replace(/^[.\s]+/, '')
     .replace(/[.\s]+$/, '');
-  if ([...s].length > max) {
-    const chars = [...s];
-    const ext = keepExt ? path.extname(s) : '';
-    const keep = ext && [...ext].length < max / 2 ? [...ext].length : 0;
-    s = (chars.slice(0, max - keep).join('').replace(/[.\s]+$/, '') + (keep ? ext : '')).trim();
-  }
+}
+
+// One folder name from untrusted text, at most `max` characters.
+function cleanSegment(text, fallback, max = MAX_LABEL) {
+  const s = [...cleanText(text)].slice(0, max).join('').replace(/[.\s]+$/, '');
   return s || fallback;
 }
 
-// The file name a download is saved as: the last part of what the page suggested, cleaned.
+const byteLength = (s) => Buffer.byteLength(s, 'utf8');
+
+// `stem + suffix + ext` within MAX_NAME_BYTES: the stem is cut (whole characters), the
+// extension kept unless it is half the limit or more.
+function fitName(stem, ext, suffix = '', maxBytes = MAX_NAME_BYTES) {
+  let e = ext;
+  if (byteLength(e) * 2 >= maxBytes) e = '';
+  let chars = [...stem];
+  while (chars.length && byteLength(chars.join('') + suffix + e) > maxBytes) chars.pop();
+  const cut = chars.join('').replace(/[.\s]+$/, '');
+  return (cut || 'download') + suffix + e;
+}
+
+// A name's stem and extension (`.tar.gz` counts as `.gz`; a dot file has none).
+function splitName(name) {
+  const ext = path.extname(name);
+  return { stem: ext ? name.slice(0, -ext.length) : name, ext };
+}
+
+// The file name a download is saved as: the last part of what the page suggested, cleaned and
+// within MAX_NAME_BYTES.
 function cleanFilename(name) {
-  const last = String(name || '').split(/[/\\]/).pop();
-  return cleanSegment(last, 'download', MAX_NAME, true);
+  const last = cleanText(String(name || '').split(/[/\\]/).pop());
+  if (!last) return 'download';
+  const { stem, ext } = splitName(last);
+  return fitName(stem, ext);
 }
 
 // `~` / `~/x` from the home folder; anything else must be absolute (null: not usable).
@@ -88,17 +115,18 @@ function within(root, p) {
   return p.startsWith(r);
 }
 
-// `name` in `dir`, or the first free `stem (n).ext`: never a taken path (`taken(p)`).
-function uniquePath(dir, name, taken) {
-  const ext = path.extname(name);
-  const stem = ext ? name.slice(0, -ext.length) : name;
+// `name` in `dir`, or the first free `stem (n).ext` (within MAX_NAME_BYTES too): never a taken
+// path (`taken(p)`); null when none is free.
+function uniquePath(dir, name, taken, now = Date.now) {
+  const { stem, ext } = splitName(name);
   const first = path.join(dir, name);
   if (!taken(first)) return first;
   for (let n = 1; n < 1000; n++) {
-    const p = path.join(dir, `${stem} (${n})${ext}`);
+    const p = path.join(dir, fitName(stem, ext, ` (${n})`));
     if (!taken(p)) return p;
   }
-  return path.join(dir, `${stem} (${Date.now()})${ext}`);
+  const last = path.join(dir, fitName(stem, ext, ` (${now()})`));
+  return taken(last) ? null : last;
 }
 
 // Where a download comes from, without its path or query (they may carry tokens).
@@ -126,21 +154,32 @@ function formatBytes(n) {
   return `${x < 10 ? x.toFixed(1) : Math.round(x)} ${units[i]}`;
 }
 
-// What to do with a new download: {action: 'cancel', state, reason} | {action: 'ask',
-// defaultPath} | {action: 'save', dir, path}. `taken(p)`: the path exists or another download
-// is about to write it.
-function planDownload({ url, filename, totalBytes, policy, label, home, downloads, taken = () => false }) {
+// Whether a new download may go at all (nothing on disk is looked at): null, or the
+// {action: 'cancel', state, reason} that stops it.
+function gateDownload({ url, totalBytes, policy }) {
   if (!downloadAllowed(url)) return { action: 'cancel', state: 'blocked', reason: 'not a web download (a local file is never copied out)' };
   if (policy.mode === 'block') return { action: 'cancel', state: 'blocked', reason: 'downloads are off ([browser] downloads = "block")' };
   const total = Number(totalBytes) || 0;
   if (total > policy.maxBytes) return { action: 'cancel', state: 'cancelled', reason: tooLarge(total, policy.maxBytes) };
+  return null;
+}
+
+// Where an allowed download goes: {action: 'ask', defaultPath} | {action: 'save', dir, path} |
+// a cancel. `taken(p)`: the path exists or another download is about to write it.
+function placeDownload({ filename, policy, label, home, downloads, taken = () => false, now = Date.now }) {
   const name = cleanFilename(filename);
   if (policy.mode === 'ask') return { action: 'ask', defaultPath: path.join(downloads, name) };
   const root = rootDir(policy, { home, downloads });
   const dir = path.join(root, cleanSegment(label, 'browser'));
-  const p = uniquePath(dir, name, taken);
+  const p = uniquePath(dir, name, taken, now);
+  if (!p) return { action: 'cancel', state: 'blocked', reason: `no free file name for ${name} in ${dir}` };
   if (!within(root, p)) return { action: 'cancel', state: 'blocked', reason: 'the file name leaves the downloads folder' };
   return { action: 'save', dir, path: p };
+}
+
+// What to do with a new download: the gate, then the place.
+function planDownload(args) {
+  return gateDownload(args) || placeDownload(args);
 }
 
 function tooLarge(bytes, cap) {
@@ -150,20 +189,27 @@ function tooLarge(bytes, cap) {
 // The downloads of this companion: each DownloadItem handled and followed to its end.
 class DownloadBook {
   // deps: {home, downloads: the system Downloads folder, fs: {existsSync, mkdirSync},
-  //        now: () => ms, log}
+  //        now: () => ms, log, foldCase: names differ only in case are one file (default: on
+  //        macOS and Windows, whose usual file systems ignore case)}
   constructor(deps = {}) {
     this.home = deps.home || '';
     this.downloads = deps.downloads || '';
     this.fs = deps.fs || fs;
     this.now = deps.now || Date.now;
     this.log = deps.log || (() => {});
-    this.reserved = new Set(); // paths of downloads still writing
+    this.foldCase = deps.foldCase !== undefined ? !!deps.foldCase : process.platform === 'darwin' || process.platform === 'win32';
+    this.reserved = new Set(); // keys (pathKey) of downloads still writing
     this.recent = new Map(); // rate key -> start times
+    this.blocked = new Map(); // rate key -> {at, suppressed}: the blocked report of the window
     this.seq = 0;
   }
 
+  pathKey(p) {
+    return this.foldCase ? p.toLowerCase() : p;
+  }
+
   taken(p) {
-    if (this.reserved.has(p)) return true;
+    if (this.reserved.has(this.pathKey(p))) return true;
     try {
       return this.fs.existsSync(p);
     } catch {
@@ -184,8 +230,24 @@ class DownloadBook {
     return false;
   }
 
+  // A blocked attempt is reported once per page per rate window: the others are counted and
+  // the count rides on the page's next blocked report. True: report this one.
+  reportBlocked(key, d) {
+    const now = this.now();
+    const was = this.blocked.get(key);
+    if (was && now - was.at < RATE_WINDOW_MS) {
+      was.suppressed += 1;
+      return false;
+    }
+    if (was && was.suppressed) d.reason = `${d.reason || 'blocked'}; ${was.suppressed} more blocked from this page were not reported`;
+    this.blocked.set(key, { at: now, suppressed: 0 });
+    if (this.blocked.size > 200) this.blocked.delete(this.blocked.keys().next().value);
+    return true;
+  }
+
   // Must run synchronously inside `will-download`: the save path is set (or the download
-  // cancelled) before Electron would ask. ctx: {label, policy, rateKey, report(d)}.
+  // cancelled) before Electron would ask. ctx: {label, policy, rateKey, report(d)}. The policy
+  // and the rate are checked before anything on disk is looked at or made.
   handle(item, { label = 'browser', policy = policyFrom(null), rateKey = '', report = () => {} } = {}) {
     const url = item.getURL();
     const filename = cleanFilename(item.getFilename());
@@ -213,13 +275,17 @@ class DownloadBook {
     const end = (state, reason) => {
       d.state = state;
       if (reason) d.reason = reason;
-      if (d.path) this.reserved.delete(d.path);
+      if (d.path) this.reserved.delete(this.pathKey(d.path));
       this.log('download', state, d.filename, d.path || '-', reason || '');
+      if (state === 'blocked' && !this.reportBlocked(rateKey, d)) return;
       send({ ...d });
     };
-    let plan = planDownload({ url, filename, totalBytes: total, policy, label, home: this.home, downloads: this.downloads, taken: (p) => this.taken(p) });
-    if (plan.action !== 'cancel' && this.overRate(rateKey)) {
+    let plan = gateDownload({ url, totalBytes: total, policy });
+    if (!plan && this.overRate(rateKey)) {
       plan = { action: 'cancel', state: 'blocked', reason: `more than ${RATE_MAX} downloads from this page within a minute` };
+    }
+    if (!plan) {
+      plan = placeDownload({ filename, policy, label, home: this.home, downloads: this.downloads, taken: (p) => this.taken(p), now: this.now });
     }
     if (plan.action === 'save') {
       try {
@@ -238,7 +304,7 @@ class DownloadBook {
     if (plan.action === 'save') {
       item.setSavePath(plan.path);
       d.path = plan.path;
-      this.reserved.add(plan.path);
+      this.reserved.add(this.pathKey(plan.path));
     } else {
       try {
         item.setSaveDialogOptions({ defaultPath: plan.defaultPath });
@@ -279,13 +345,17 @@ module.exports = {
   DEFAULT_MAX_BYTES,
   RATE_MAX,
   policyFrom,
+  MAX_NAME_BYTES,
   cleanSegment,
   cleanFilename,
+  fitName,
   expandDir,
   rootDir,
   uniquePath,
   originOf,
   formatBytes,
+  gateDownload,
+  placeDownload,
   planDownload,
   DownloadBook,
 };

@@ -205,6 +205,10 @@ pub(crate) struct Deps {
     pub(crate) transport: Arc<dyn LinkTransport>,
     /// A's own config, read per op.
     pub(crate) policy: Arc<dyn Fn() -> Policy + Send + Sync>,
+    /// Fork (quiet downloads): this Mac's `[browser] downloads*` policy for
+    /// the companion's lease (the files land on this Mac).
+    pub(crate) downloads:
+        Arc<dyn Fn() -> crate::api::schema::BrowserHostDownloadPolicy + Send + Sync>,
     /// The clock that counts sleep.
     pub(crate) clock: Clock,
     /// Called with whether the link is open (the forwards dial only then).
@@ -1291,9 +1295,9 @@ impl Helper {
             // only the helper's own launch registers: it is always managed
             update,
             view_cycle_keys: state.cycle_keys.clone(),
-            // Fork (quiet downloads): the companion's defaults (no
-            // `downloads` feature either: its downloads are not reported)
-            downloads: None,
+            // Fork (quiet downloads): this Mac's own policy (the files land
+            // here); no `downloads` feature: its downloads are not reported
+            downloads: Some((self.deps.downloads)()),
         };
         let mut lease = match serde_json::to_value(info) {
             Ok(lease) => lease,
@@ -2277,6 +2281,20 @@ pub(crate) fn main(machine: &str, parts: PartsFactory) -> io::Result<()> {
         }
         cached.1
     };
+    let download_config = Arc::new(Mutex::new((
+        Instant::now(),
+        crate::browser::downloads::policy(&browser),
+    )));
+    let downloads = move || {
+        let mut cached = lock(&download_config);
+        if cached.0.elapsed() >= Duration::from_secs(5) {
+            *cached = (
+                Instant::now(),
+                crate::browser::downloads::policy(&crate::config::Config::load().config.browser),
+            );
+        }
+        cached.1.clone()
+    };
     let on_link = {
         let forwards = Arc::clone(&forwards);
         move |up: bool| forwards.set_link(up)
@@ -2290,6 +2308,7 @@ pub(crate) fn main(machine: &str, parts: PartsFactory) -> io::Result<()> {
         sidecar,
         transport: Arc::new(SshTransport(link)),
         policy: Arc::new(policy),
+        downloads: Arc::new(downloads),
         clock: Arc::new(|| Duration::from_nanos(super::ssh::clock_ns().unwrap_or(0))),
         on_link: Arc::new(on_link),
         timing: Timing::default(),

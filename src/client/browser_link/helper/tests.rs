@@ -358,6 +358,11 @@ impl Rig {
                 allow_eval: true,
                 allow_password: false,
             }),
+            downloads: Arc::new(|| crate::api::schema::BrowserHostDownloadPolicy {
+                mode: "ask".into(),
+                dir: None,
+                max_bytes: 5,
+            }),
             clock: Arc::new(move || start.elapsed()),
             on_link: {
                 let links = Arc::clone(&links);
@@ -968,6 +973,12 @@ fn a_companion_and_a_client_on_the_real_sockets() {
     assert_eq!(lease["view_cycle_keys"], json!(["ctrl+shift+b"]));
     assert_eq!(lease["profile"], "companion");
     assert_eq!(lease["update"], "0.2.14");
+    // Fork (quiet downloads): this Mac's download policy, no reporting
+    assert_eq!(lease["downloads"], json!({"mode": "ask", "max_bytes": 5}));
+    assert!(!lease["server_features"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("downloads")));
     assert!(lease["server_features"]
         .as_array()
         .unwrap()

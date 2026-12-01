@@ -3756,11 +3756,14 @@ fn fork_smoke_a_companion_download_is_told_to_its_agent_once_and_listed() {
     user_read.tab = Some(tab.clone());
     let users = hub.run(&BrowserActor::User, user_read).expect("user read");
     assert!(!users.text.contains("download"), "{}", users.text);
+    // Nor does a listing.
+    hub.run(&actor, params(BrowserOp::Downloads))
+        .expect("downloads");
     let first = hub.run(&actor, read_at(0)).expect("read");
     assert!(
         first
             .text
-            .contains("(downloading report.pdf → /Users/u/agent-files/planner/report.pdf…)"),
+            .contains("(downloading \"report.pdf\" → /Users/u/agent-files/planner/report.pdf…)"),
         "{}",
         first.text
     );
@@ -3771,7 +3774,7 @@ fn fork_smoke_a_companion_download_is_told_to_its_agent_once_and_listed() {
     let second = hub.run(&actor, read_at(0)).expect("read");
     assert!(
         second.text.ends_with(
-            "(downloaded report.pdf → /Users/u/agent-files/planner/report.pdf (2.0 KB))"
+            "(downloaded \"report.pdf\" → /Users/u/agent-files/planner/report.pdf (2.0 KB))"
         ),
         "{}",
         second.text
@@ -3790,7 +3793,7 @@ fn fork_smoke_a_companion_download_is_told_to_its_agent_once_and_listed() {
     assert_eq!(listed.header, "[downloads · 1]");
     assert!(
         listed.text.starts_with(&format!(
-            "report.pdf · completed · 2.0 KB · /Users/u/agent-files/planner/report.pdf · from https://files.test · {tab} · "
+            "\"report.pdf\" · completed · 2.0 KB · /Users/u/agent-files/planner/report.pdf · from https://files.test · {tab} · "
         )),
         "{}",
         listed.text
@@ -3813,5 +3816,16 @@ fn fork_smoke_a_companion_download_is_told_to_its_agent_once_and_listed() {
         "downloads never asks the browser"
     );
     assert!(ops_before <= sidecar_ops);
+    // The companion goes away mid-download: the download is interrupted.
+    let mut second_download = download("progressing", 0);
+    second_download.id = "d2-x".into();
+    hub.note_host_download(Some(&target), None, &second_download);
+    hub.expire_host_lease_for_test();
+    hub.supervise();
+    let after = hub
+        .run(&actor, params(BrowserOp::Downloads))
+        .expect("downloads");
+    assert_eq!(after.data["downloads"][0]["id"], "d2-x");
+    assert_eq!(after.data["downloads"][0]["state"], "interrupted");
     let _ = std::fs::remove_dir_all(&home);
 }

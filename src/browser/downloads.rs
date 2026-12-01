@@ -4,7 +4,10 @@
 //! recent ones in memory (at most [`KEEP`], never persisted) for
 //! `browser downloads` and tells the agent that drives the tab once per
 //! state: the next browser result for that tab carries a line like
-//! `downloaded report.pdf → ~/Downloads/herdr/auth/report.pdf (1.2 MB)`.
+//! `downloaded "report.pdf" → ~/Downloads/herdr/auth/report.pdf (1.2 MB)`.
+//! Listing them tells nobody: only the agent's own result on the tab does.
+//! Paths and file names are kept as the companion sent them (the listing's
+//! JSON carries them exactly); only the text lines shorten and escape them.
 //! Pure data.
 
 use std::collections::VecDeque;
@@ -15,11 +18,18 @@ use super::shape::{age, sanitize};
 
 /// Downloads kept.
 pub const KEEP: usize = 50;
-/// Longest file name, path, origin and reason kept.
-const NAME_CHARS: usize = 200;
-const PATH_CHARS: usize = 1024;
+/// A file name or path longer than this (bytes) is not kept (never cut:
+/// a cut path names another file); the companion's are far shorter.
+const NAME_BYTES: usize = 1024;
+const PATH_BYTES: usize = 4096;
+/// Longest origin and reason kept (one line of text).
 const ORIGIN_CHARS: usize = 200;
 const REASON_CHARS: usize = 300;
+/// The most download lines one browser result carries; the rest are
+/// counted (`browser downloads` lists them).
+pub const NOTES_PER_RESULT: usize = 5;
+/// Why a running download stopped when its companion went away.
+pub const COMPANION_GONE: &str = "the companion browser stopped or lost herdr";
 
 pub const PROGRESSING: &str = "progressing";
 pub const COMPLETED: &str = "completed";
@@ -63,9 +73,11 @@ impl DownloadRecord {
         }
     }
 
-    /// The agent's one line: `downloaded report.pdf → ~/…/report.pdf (1.2 MB)`.
+    /// The agent's one line: `downloaded "report.pdf" → ~/…/report.pdf (1.2 MB)`
+    /// (the page-chosen name quoted and escaped, the path escaped).
     pub fn note_line(&self, home: Option<&str>) -> String {
-        let path = short_path(&self.path, home);
+        let path = escaped(&short_path(&self.path, home));
+        let name = format!("{:?}", self.filename);
         let size = match self.size() {
             0 => String::new(),
             n => format!(" ({})", format_bytes(n)),
@@ -76,11 +88,11 @@ impl DownloadRecord {
             .map(|r| format!(": {r}"))
             .unwrap_or_default();
         match self.state.as_str() {
-            COMPLETED => format!("downloaded {} → {path}{size}", self.filename),
-            PROGRESSING if path.is_empty() => format!("downloading {}…", self.filename),
-            PROGRESSING => format!("downloading {} → {path}…", self.filename),
-            BLOCKED => format!("download of {} blocked{reason}", self.filename),
-            state => format!("download of {} {state}{reason}", self.filename),
+            COMPLETED => format!("downloaded {name} → {path}{size}"),
+            PROGRESSING if path.is_empty() => format!("downloading {name}…"),
+            PROGRESSING => format!("downloading {name} → {path}…"),
+            BLOCKED => format!("download of {name} blocked{reason}"),
+            state => format!("download of {name} {state}{reason}"),
         }
     }
 }
@@ -146,12 +158,13 @@ impl DownloadLog {
             }
         };
         let record = &mut self.records[index];
-        record.filename = clip(&download.filename, NAME_CHARS);
-        if record.filename.is_empty() {
-            record.filename = "download".into();
-        }
-        if !download.path.is_empty() {
-            record.path = clip(&download.path, PATH_CHARS);
+        record.filename = match download.filename.as_str() {
+            "" => "download".into(),
+            name if name.len() > NAME_BYTES => "download".into(),
+            name => name.to_string(),
+        };
+        if !download.path.is_empty() && download.path.len() <= PATH_BYTES {
+            record.path = download.path.clone();
         }
         if !download.origin.is_empty() {
             record.origin = clip(&download.origin, ORIGIN_CHARS);
@@ -176,9 +189,12 @@ impl DownloadLog {
     }
 
     /// The lines an agent has not been told yet for the page `target`
-    /// (each record once per state), oldest first; marks them told.
+    /// (each record once per state), oldest first; marks them told. At
+    /// most [`NOTES_PER_RESULT`] lines, then one counting the rest (told
+    /// too: `browser downloads` lists them).
     pub fn take_notes(&mut self, target: &str, home: Option<&str>) -> Vec<String> {
-        self.records
+        let mut lines: Vec<String> = self
+            .records
             .iter_mut()
             .filter(|r| r.target.as_deref() == Some(target))
             .filter(|r| r.told.as_deref() != Some(r.state.as_str()))
@@ -186,14 +202,23 @@ impl DownloadLog {
                 r.told = Some(r.state.clone());
                 r.note_line(home)
             })
-            .collect()
+            .collect();
+        if lines.len() > NOTES_PER_RESULT {
+            let more = lines.len() - NOTES_PER_RESULT;
+            lines.truncate(NOTES_PER_RESULT);
+            lines.push(format!(
+                "and {more} more download{} (browser downloads lists them)",
+                if more == 1 { "" } else { "s" }
+            ));
+        }
+        lines
     }
 
-    /// The recent downloads (of `targets` when given), newest first; marks
-    /// the listed ones told.
-    pub fn list(&mut self, targets: Option<&[String]>) -> Vec<DownloadRecord> {
+    /// The recent downloads (of `targets` when given), newest first. Tells
+    /// nobody: the agent on the tab still gets its notes.
+    pub fn list(&self, targets: Option<&[String]>) -> Vec<DownloadRecord> {
         self.records
-            .iter_mut()
+            .iter()
             .rev()
             .filter(|r| {
                 targets.is_none_or(|targets| {
@@ -202,12 +227,41 @@ impl DownloadLog {
                         .is_some_and(|t| targets.iter().any(|x| x == t))
                 })
             })
-            .map(|r| {
-                r.told = Some(r.state.clone());
-                r.clone()
-            })
+            .cloned()
             .collect()
     }
+
+    /// The companion went away (its lease expired or was dropped): every
+    /// download still running is interrupted, its agent told so. The count.
+    pub fn interrupt_running(&mut self, now: u64) -> usize {
+        let mut count = 0;
+        for record in self.records.iter_mut().filter(|r| !r.ended()) {
+            record.state = INTERRUPTED.into();
+            record.reason = Some(COMPANION_GONE.into());
+            record.updated_unix = now;
+            count += 1;
+        }
+        count
+    }
+}
+
+/// The lease's download policy, from `[browser] downloads`,
+/// `downloads_dir` and `downloads_max_mb` (a heartbeat carries a reloaded
+/// config; a remote machine's helper sends this Mac's).
+pub fn policy(
+    config: &crate::config::BrowserConfig,
+) -> crate::api::schema::BrowserHostDownloadPolicy {
+    crate::api::schema::BrowserHostDownloadPolicy {
+        mode: config.downloads_mode().into(),
+        dir: config.downloads_dir(),
+        max_bytes: config.downloads_max_bytes(),
+    }
+}
+
+/// The home folder paths are shortened against (`~/…`): `HOME`, the
+/// companion's on this machine.
+pub fn home() -> Option<String> {
+    std::env::var("HOME").ok().filter(|home| !home.is_empty())
 }
 
 /// One listed download: `report.pdf · completed · 1.2 MB · ~/…/report.pdf ·
@@ -218,12 +272,12 @@ pub fn list_line(
     home: Option<&str>,
     now: u64,
 ) -> String {
-    let mut parts = vec![record.filename.clone(), record.state.clone()];
+    let mut parts = vec![format!("{:?}", record.filename), record.state.clone()];
     if record.size() > 0 {
         parts.push(format_bytes(record.size()));
     }
     if !record.path.is_empty() {
-        parts.push(short_path(&record.path, home));
+        parts.push(escaped(&short_path(&record.path, home)));
     }
     if !record.origin.is_empty() {
         parts.push(format!("from {}", record.origin));
@@ -275,6 +329,20 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{} {}", value.round() as u64, units[unit])
     }
+}
+
+/// A path for a text line: control characters (a newline in a file name)
+/// shown escaped, everything else as it is.
+fn escaped(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 /// One line of companion-reported text: no control characters, at most
@@ -357,7 +425,7 @@ mod tests {
         log.note(Some("T2"), None, &download("d2", "progressing"), 1);
         assert_eq!(
             log.take_notes("T1", home),
-            ["downloading report.pdf → ~/Downloads/herdr/auth/report.pdf…"]
+            ["downloading \"report.pdf\" → ~/Downloads/herdr/auth/report.pdf…"]
         );
         assert!(log.take_notes("T1", home).is_empty());
         let mut done = download("d1", "completed");
@@ -365,20 +433,20 @@ mod tests {
         log.note(Some("T1"), None, &done, 2);
         assert_eq!(
             log.take_notes("T1", home),
-            ["downloaded report.pdf → ~/Downloads/herdr/auth/report.pdf (1.2 MB)"]
+            ["downloaded \"report.pdf\" → ~/Downloads/herdr/auth/report.pdf (1.2 MB)"]
         );
         let mut capped = download("d4", "cancelled");
         capped.reason = Some("larger than the 2.0 GB cap".into());
         log.note(Some("T1"), None, &capped, 3);
         assert_eq!(
             log.take_notes("T1", home),
-            ["download of report.pdf cancelled: larger than the 2.0 GB cap"]
+            ["download of \"report.pdf\" cancelled: larger than the 2.0 GB cap"]
         );
         assert_eq!(log.take_notes("T2", None).len(), 1);
     }
 
     #[test]
-    fn listing_is_newest_first_filters_by_page_and_counts_as_told() {
+    fn listing_is_newest_first_filters_by_page_and_tells_nobody() {
         let mut log = DownloadLog::default();
         log.note(Some("T1"), None, &download("d1", "completed"), 1);
         log.note(Some("T2"), None, &download("d2", "completed"), 2);
@@ -391,7 +459,47 @@ mod tests {
             .map(|r| r.id)
             .collect();
         assert_eq!(mine, ["d1"]);
-        assert!(log.take_notes("T1", None).is_empty());
+        assert_eq!(
+            log.take_notes("T1", None).len(),
+            1,
+            "a listing does not take the agent's note"
+        );
+    }
+
+    #[test]
+    fn one_result_carries_at_most_five_lines_and_counts_the_rest() {
+        let mut log = DownloadLog::default();
+        for i in 0..8 {
+            log.note(Some("T"), None, &download(&format!("d{i}"), "completed"), 1);
+        }
+        let notes = log.take_notes("T", None);
+        assert_eq!(notes.len(), NOTES_PER_RESULT + 1);
+        assert_eq!(
+            notes[NOTES_PER_RESULT],
+            "and 3 more downloads (browser downloads lists them)"
+        );
+        assert!(log.take_notes("T", None).is_empty());
+    }
+
+    #[test]
+    fn a_lost_companion_interrupts_running_downloads_once() {
+        let mut log = DownloadLog::default();
+        log.note(Some("T"), None, &download("run", "progressing"), 1);
+        log.note(Some("T"), None, &download("done", "completed"), 1);
+        assert_eq!(log.interrupt_running(5), 1);
+        assert_eq!(log.interrupt_running(6), 0);
+        let notes = log.take_notes("T", None);
+        assert!(
+            notes.contains(&format!(
+                "download of \"report.pdf\" interrupted: {COMPANION_GONE}"
+            )),
+            "{notes:?}"
+        );
+        // a late end from a companion that came back changes nothing
+        assert_eq!(
+            log.note(Some("T"), None, &download("run", "completed"), 7),
+            Noted::Nothing
+        );
     }
 
     #[test]
@@ -408,14 +516,26 @@ mod tests {
         assert_eq!(log.list(None).len(), KEEP);
         let mut evil = download("x", "completed");
         evil.filename = "a\u{1b}]52;c;Zm9v\u{7}.pdf\nnext".into();
+        evil.path = "/Users/u/dl/two  spaces\nline.pdf".into();
         let Noted::Ended(record) = log.note(Some("T"), None, &evil, 99) else {
             panic!("ended");
         };
-        assert!(
-            !record.filename.chars().any(char::is_control),
-            "{:?}",
-            record.filename
-        );
+        // kept exactly (the listing's JSON names the real file) ...
+        assert_eq!(record.filename, evil.filename);
+        assert_eq!(record.path, evil.path);
+        // ... and escaped in every text line
+        let line = record.note_line(Some("/Users/u"));
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(line.contains("two  spaces\\nline.pdf"), "{line}");
+        let listed = list_line(&record, None, None, 99);
+        assert!(!listed.chars().any(char::is_control), "{listed:?}");
+        // a path too long to be real is not kept (never cut)
+        let mut long = download("y", "completed");
+        long.path = format!("/{}", "a".repeat(5000));
+        let Noted::Ended(record) = log.note(Some("T"), None, &long, 99) else {
+            panic!("ended");
+        };
+        assert!(record.path.is_empty());
     }
 
     #[test]
@@ -437,7 +557,7 @@ mod tests {
         };
         assert_eq!(
             list_line(&record, Some("companion:t3"), Some("/Users/u"), 220),
-            "report.pdf · completed · 1.2 MB · ~/Downloads/herdr/auth/report.pdf · from https://files.test · companion:t3 · 2m ago"
+            "\"report.pdf\" · completed · 1.2 MB · ~/Downloads/herdr/auth/report.pdf · from https://files.test · companion:t3 · 2m ago"
         );
     }
 }

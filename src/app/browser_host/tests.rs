@@ -421,7 +421,8 @@ fn pane_send_input_text_keeps_its_controls_but_cannot_end_the_paste() {
 
 /// Fork (quiet downloads): a `download` report reaches the hub's ledger
 /// past the report rate limit; its end shows `<tab> downloaded <file>` as a
-/// toast (no click target, no focus), once; a cancelled one shows none.
+/// toast (no click target, no focus), once, never over a toast on screen;
+/// a cancelled one shows none.
 #[test]
 fn fork_smoke_a_companion_download_shows_a_toast_once_and_is_never_rate_limited() {
     use crate::api::schema::{
@@ -482,6 +483,18 @@ fn fork_smoke_a_companion_download_shows_a_toast_once_and_is_never_rate_limited(
         vec![event("completed", "a"), event("cancelled", "b")],
     );
     assert!(app.state.toast.is_none(), "{:?}", app.state.toast);
+    // a toast on screen is left alone
+    let visible = crate::app::state::ToastNotification {
+        kind: crate::app::state::ToastKind::UpdateInstalled,
+        title: "reloaded config".into(),
+        context: String::new(),
+        position: None,
+        target: None,
+    };
+    app.state.toast = Some(visible.clone());
+    report(&mut app, vec![event("completed", "d")]);
+    assert_eq!(app.state.toast, Some(visible));
+    app.state.toast = None;
     // herdr's toasts off: none
     app.state.toast_config.delivery = crate::config::ToastDelivery::Off;
     report(&mut app, vec![event("completed", "c")]);

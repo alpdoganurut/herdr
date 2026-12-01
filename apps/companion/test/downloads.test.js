@@ -126,9 +126,9 @@ test('file names and labels cannot leave the folder or hide', () => {
   assert.strictEqual(d.cleanFilename('..'), 'download');
   assert.strictEqual(d.cleanFilename(''), 'download');
   assert.strictEqual(d.cleanFilename('a‮fdp.exe'), 'a fdp.exe');
-  assert.strictEqual(d.cleanFilename('x:y*z?.zip'), 'x y z .zip');
+  assert.strictEqual(d.cleanFilename('x:y*z?.zip'), 'x y z.zip');
   const long = d.cleanFilename('n'.repeat(300) + '.tar.gz');
-  assert.ok(long.endsWith('.gz') && [...long].length <= 120, long);
+  assert.ok(long.endsWith('.gz') && Buffer.byteLength(long) <= d.MAX_NAME_BYTES, long);
   assert.strictEqual(d.cleanSegment('../..', 'browser'), 'browser');
   assert.strictEqual(d.cleanSegment('a/b\\c', 'browser'), 'a b c');
   assert.strictEqual(d.cleanSegment(' ✻ claude: auth ', 'browser'), '✻ claude auth');
@@ -200,17 +200,82 @@ test('the size cap cancels a known size at once and an unknown one when it passe
   assert.match(out[1].reason, /cap/);
 });
 
-test('a page that sprays downloads is cut off', () => {
-  const b = book(tmp(), { now: () => 1000 });
-  const states = [];
-  for (let i = 0; i < d.RATE_MAX + 2; i++) {
+test('a page that sprays downloads is cut off, its blocked attempts reported once per window', () => {
+  let now = 1000;
+  const root = tmp();
+  const made = [];
+  const counting = { existsSync: fs.existsSync, mkdirSync: (p, o) => made.push(p) && fs.mkdirSync(p, o) };
+  const b = book(root, { now: () => now, fs: counting });
+  const reports = [];
+  const items = [];
+  for (let i = 0; i < d.RATE_MAX + 5; i++) {
     const item = new FakeItem({ filename: `f${i}.txt` });
-    b.handle(item, { rateKey: 'v1', report: (r) => states.push(r.state) });
+    items.push(item);
+    b.handle(item, { rateKey: 'v1', label: 'tab', report: (r) => reports.push(r) });
   }
-  assert.strictEqual(states.filter((s) => s === 'blocked').length, 2);
+  const blocked = reports.filter((r) => r.state === 'blocked');
+  assert.strictEqual(blocked.length, 1, 'one blocked report per window');
+  assert.strictEqual(items.filter((i) => i.calls.includes('cancel')).length, 5, 'every one over the rate is cancelled');
+  assert.strictEqual(made.length, d.RATE_MAX, 'a blocked one makes no folder');
+  // the next window: the next blocked one says how many were not reported
+  now += 61_000;
+  const policy = d.policyFrom({ mode: 'block' });
+  b.handle(new FakeItem(), { rateKey: 'v1', policy, report: (r) => reports.push(r) });
+  assert.match(reports.at(-1).reason, /4 more blocked from this page were not reported/);
   const other = new FakeItem();
   b.handle(other, { rateKey: 'v2' });
   assert.deepStrictEqual(other.calls, ['setSavePath']); // another page is not affected
+});
+
+test('the policy is checked before anything on disk', () => {
+  const touched = [];
+  const spy = { existsSync: (p) => touched.push(p) && false, mkdirSync: (p) => touched.push(p) };
+  for (const [policy, total] of [[d.policyFrom({ mode: 'block' }), 1], [d.policyFrom({ max_bytes: 10 }), 50]]) {
+    const item = new FakeItem({ total });
+    book('/nowhere', { fs: spy }).handle(item, { policy });
+    assert.deepStrictEqual(item.calls, ['cancel']);
+  }
+  const local = new FakeItem({ url: 'file:///etc/passwd' });
+  book('/nowhere', { fs: spy }).handle(local, {});
+  assert.deepStrictEqual(touched, []);
+});
+
+test('names stay within the byte limit with their suffix and extension', () => {
+  const wide = '日本語'.repeat(40) + '.pdf'; // 3 bytes a character
+  const name = d.cleanFilename(wide);
+  assert.ok(name.endsWith('.pdf') && Buffer.byteLength(name) <= d.MAX_NAME_BYTES, name);
+  const root = tmp();
+  const dir = path.join(root, 'herdr', 'tab');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, name), 'x');
+  const item = new FakeItem({ filename: wide });
+  book(root).handle(item, { label: 'tab' });
+  const saved = path.basename(item.savePath);
+  assert.ok(saved.endsWith(' (1).pdf') && Buffer.byteLength(saved) <= d.MAX_NAME_BYTES, saved);
+});
+
+test('with no free name the download is cancelled, never overwriting', () => {
+  const out = [];
+  const item = new FakeItem({ filename: 'a.txt' });
+  book('/x', { fs: { existsSync: () => true, mkdirSync: () => {} } }).handle(item, { report: (r) => out.push(r) });
+  assert.deepStrictEqual(item.calls, ['cancel']);
+  assert.match(out[0].reason, /no free file name/);
+});
+
+test('a name that differs only in case is the same file on macOS and Windows', () => {
+  const root = tmp();
+  const folded = book(root, { foldCase: true, fs: { existsSync: () => false, mkdirSync: () => {} } });
+  const one = new FakeItem({ filename: 'Report.pdf' });
+  const two = new FakeItem({ filename: 'report.PDF' });
+  folded.handle(one, { label: 'tab' });
+  folded.handle(two, { label: 'tab' });
+  assert.strictEqual(path.basename(two.savePath), 'report (1).PDF');
+  const exact = book(root, { foldCase: false, fs: { existsSync: () => false, mkdirSync: () => {} } });
+  const three = new FakeItem({ filename: 'Report.pdf' });
+  const four = new FakeItem({ filename: 'report.PDF' });
+  exact.handle(three, { label: 'tab' });
+  exact.handle(four, { label: 'tab' });
+  assert.strictEqual(path.basename(four.savePath), 'report.PDF');
 });
 
 test('an interrupted download says so', () => {

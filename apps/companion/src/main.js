@@ -228,6 +228,7 @@ class Companion {
     this.dockPlacement = null; // {id, kind} of the placement the dock covers (its bar's window actions)
     this.viewCycleKeys = []; // herdr's cycle key (the lease's view_cycle_keys, parsed; src/keys.js)
     this.viewCycleLabels = '[]';
+    this.downloadPolicy = null; // the lease's `downloads`, kept across a lost link (src/downloads.js)
     this.dockBar = null; // the dock's bar: a view above its pages (it floats over them while unpinned)
     // The bar's auto-hide: the pin per surface (saved), what each bar reports (its height and
     // whether it shows), a counter that makes it show for a moment, the pill menu being open.
@@ -359,6 +360,7 @@ class Companion {
     this.link.on('heartbeat', (lease) => {
       this.onUpdateNote(lease);
       this.onViewCycleKeys(lease);
+      this.onDownloadPolicy(lease);
     });
     this.link.on('lost', () => this.pushStrip());
     this.link.on('link', (l) => {
@@ -447,6 +449,7 @@ class Companion {
     this.features = new Set(lease.server_features || []);
     this.onUpdateNote(lease);
     this.onViewCycleKeys(lease);
+    this.onDownloadPolicy(lease);
     this.feed.reset();
     this.feed.start();
     if (!this.features.has('placements')) this.showStartupWindow();
@@ -1045,14 +1048,22 @@ class Companion {
   downloadContext(viewId) {
     const hit = viewId ? this.store.findView(viewId) : null;
     const label = hit ? this.store.label(hit.group.tab_id) : 'browser';
-    const lease = this.link && this.link.lease;
-    const policy = downloads.policyFrom(lease && lease.downloads);
+    const policy = downloads.policyFrom(this.downloadPolicy);
     const ctx = hit ? this.ctx(hit.entry, hit.group) : {};
     const report = (d) => {
       if (!this.features || !this.features.has(downloads.FEATURE)) return;
       this.queueReport({ kind: 'download', ...ctx, download: d });
     };
     return { label, policy, report };
+  }
+
+  // The policy herdr sent last (register and every heartbeat; a reload changes it). It stays
+  // while the link is down (herdr restarting, a handoff): the defaults only until a lease came.
+  onDownloadPolicy(lease) {
+    if (!lease) return;
+    const next = lease.downloads || null;
+    if (JSON.stringify(next) !== JSON.stringify(this.downloadPolicy || null)) log('download policy', next ? JSON.stringify(next) : 'defaults');
+    this.downloadPolicy = next;
   }
 
   // A page opened a tab (window.open, target=_blank; an html view's script navigation:
