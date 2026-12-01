@@ -26,6 +26,12 @@ use crate::browser::state::{HostTab, ProfileStatus};
 use crate::browser::{unix_now, BrowserError};
 use crate::config::{BrowserConfig, BrowserHostMode};
 
+/// Fork (quiet downloads): the home folder paths are shortened against
+/// (`~/…`; the companion runs on this machine).
+fn download_home() -> Option<String> {
+    std::env::var("HOME").ok().filter(|home| !home.is_empty())
+}
+
 /// The reserved profile a registered host serves.
 pub const COMPANION_PROFILE: &str = "companion";
 /// The host protocol this server speaks (`browser.host_register.protocol`).
@@ -35,7 +41,7 @@ pub const HEARTBEAT_MS: u64 = 5_000;
 /// A lease not renewed within this goes.
 pub const LEASE_TTL_MS: u64 = 15_000;
 /// What the lease answer advertises beyond the register methods.
-pub const SERVER_FEATURES: [&str; 8] = [
+pub const SERVER_FEATURES: [&str; 9] = [
     "host_sync",
     "host_report",
     "send_page",
@@ -49,6 +55,9 @@ pub const SERVER_FEATURES: [&str; 8] = [
     // Fork (browser keys): browser.view_cycle (the lease's view_cycle_keys
     // pressed in the companion; without it the companion takes no key).
     "view_cycle",
+    // Fork (quiet downloads): browser.host_report kind `download` (without
+    // it the companion saves quietly and reports nothing).
+    "downloads",
 ];
 /// Fork (page API): advertised besides [`SERVER_FEATURES`] while `[browser]
 /// page_api` is on: the host gives `page_api` views `window.herdr` and
@@ -290,7 +299,7 @@ impl BrowserHub {
             &lease_id,
             expires_unix,
             managed.then(|| self.companion_update_ready()).flatten(),
-            self.config().page_api,
+            &self.config(),
             self.view_cycle_keys(),
         ))
     }
@@ -320,7 +329,7 @@ impl BrowserHub {
             lease_id,
             expires_unix,
             managed.then(|| self.companion_update_ready()).flatten(),
-            self.config().page_api,
+            &self.config(),
             self.view_cycle_keys(),
         ))
     }
@@ -826,11 +835,11 @@ fn lease_info(
     lease_id: &str,
     expires_unix: u64,
     update: Option<String>,
-    page_api: bool,
+    config: &crate::config::BrowserConfig,
     view_cycle_keys: Vec<String>,
 ) -> BrowserHostLeaseInfo {
     let mut server_features: Vec<String> = SERVER_FEATURES.iter().map(|f| f.to_string()).collect();
-    if page_api {
+    if config.page_api {
         server_features.push(PAGE_MESSAGES_FEATURE.into());
     }
     BrowserHostLeaseInfo {
@@ -844,6 +853,19 @@ fn lease_info(
         server_features,
         update,
         view_cycle_keys,
+        downloads: Some(download_policy(config)),
+    }
+}
+
+/// Fork (quiet downloads): the lease's download policy (a heartbeat
+/// carries a reloaded config).
+pub(crate) fn download_policy(
+    config: &crate::config::BrowserConfig,
+) -> crate::api::schema::BrowserHostDownloadPolicy {
+    crate::api::schema::BrowserHostDownloadPolicy {
+        mode: config.downloads_mode().into(),
+        dir: config.downloads_dir(),
+        max_bytes: config.downloads_max_bytes(),
     }
 }
 
@@ -1215,6 +1237,135 @@ impl BrowserHub {
     }
 
     /// A page error the companion reported for one of its views.
+    /// Fork (quiet downloads): a companion `download` report into the
+    /// ledger; what it changed (an end, the first time, makes the toast).
+    pub fn note_host_download(
+        &self,
+        target: Option<&str>,
+        herdr_tab: Option<&str>,
+        download: &crate::api::schema::BrowserHostDownload,
+    ) -> crate::browser::downloads::Noted {
+        self.inner
+            .downloads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note(target, herdr_tab, download, unix_now())
+    }
+
+    /// Fork (quiet downloads): the downloads of page `target` its agent
+    /// was not told of yet, as lines after the result's text.
+    pub(super) fn append_download_notes(
+        &self,
+        result: &mut crate::api::schema::BrowserRunResult,
+        target: &str,
+    ) {
+        let home = download_home();
+        let notes = self
+            .inner
+            .downloads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_notes(target, home.as_deref());
+        for note in notes {
+            if !result.text.is_empty() {
+                result.text.push('\n');
+            }
+            result.text.push_str(&format!("({note})"));
+        }
+    }
+
+    /// Fork (quiet downloads): `browser downloads [--tab T]`: the
+    /// companion's recent downloads (the tab's, else all), newest first.
+    pub(super) fn downloads_result(
+        &self,
+        tab: Option<&str>,
+    ) -> Result<crate::api::schema::BrowserRunResult, BrowserError> {
+        use crate::browser::downloads::list_line;
+        let tab = tab.map(str::trim).filter(|tab| !tab.is_empty());
+        let filter = match tab {
+            Some(tab) => {
+                let state = self.inner.state.lock().unwrap();
+                let record = state
+                    .resolve_tab(COMPANION_PROFILE, tab)
+                    .ok_or_else(|| BrowserError::tab_not_found(tab))?;
+                if !is_companion(&record.profile) {
+                    return Err(BrowserError::new(
+                        "invalid_request",
+                        format!(
+                            "{} is a herdr+ window tab; downloads are the companion browser's",
+                            record.id()
+                        ),
+                    ));
+                }
+                Some((record.id(), vec![record.target_id.clone()]))
+            }
+            None => None,
+        };
+        let records = self
+            .inner
+            .downloads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .list(filter.as_ref().map(|(_, targets)| targets.as_slice()));
+        let tab_ids: Vec<Option<String>> = {
+            let state = self.inner.state.lock().unwrap();
+            records
+                .iter()
+                .map(|record| {
+                    let target = record.target.as_deref()?;
+                    state
+                        .tabs
+                        .get(&super::TabKey::new(COMPANION_PROFILE, target))
+                        .map(|tab| tab.id())
+                })
+                .collect()
+        };
+        let home = download_home();
+        let now = unix_now();
+        let header = match &filter {
+            Some((id, _)) => format!("[downloads · {id} · {}]", records.len()),
+            None => format!("[downloads · {}]", records.len()),
+        };
+        let text = if records.is_empty() {
+            "no downloads (herdr keeps the companion's recent ones since the server started)"
+                .to_string()
+        } else {
+            records
+                .iter()
+                .zip(&tab_ids)
+                .map(|(record, id)| list_line(record, id.as_deref(), home.as_deref(), now))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let downloads: Vec<Value> = records
+            .iter()
+            .zip(&tab_ids)
+            .map(|(record, id)| {
+                json!({
+                    "id": record.id,
+                    "tab": id,
+                    "herdr_tab": record.herdr_tab,
+                    "filename": record.filename,
+                    "path": record.path,
+                    "origin": record.origin,
+                    "bytes": record.bytes,
+                    "total": record.total,
+                    "state": record.state,
+                    "reason": record.reason,
+                    "started_unix": record.started_unix,
+                    "updated_unix": record.updated_unix,
+                })
+            })
+            .collect();
+        Ok(crate::api::schema::BrowserRunResult {
+            header,
+            text,
+            tab: filter.map(|(id, _)| id),
+            data: json!({ "downloads": downloads }),
+            ..Default::default()
+        })
+    }
+
     pub fn note_host_page_error(&self, target: &str, kind: &str, text: &str) {
         let kind = match kind {
             "load_failed" | "crashed" => kind,

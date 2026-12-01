@@ -418,3 +418,72 @@ fn pane_send_input_text_keeps_its_controls_but_cannot_end_the_paste() {
         format!("\x1b[200~{plain}\x1b[201~").into_bytes()
     );
 }
+
+/// Fork (quiet downloads): a `download` report reaches the hub's ledger
+/// past the report rate limit; its end shows `<tab> downloaded <file>` as a
+/// toast (no click target, no focus), once; a cancelled one shows none.
+#[test]
+fn fork_smoke_a_companion_download_shows_a_toast_once_and_is_never_rate_limited() {
+    use crate::api::schema::{
+        BrowserHostDownload, BrowserHostReportEvent, BrowserHostReportKind, BrowserHostReportParams,
+    };
+    let mut app = model_app();
+    app.state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
+    leased("L-download");
+    let tab_id = app.public_tab_id(1, 0).unwrap();
+    let label = app.tab_label(1, 0);
+    let id = format!("dl-{}", std::process::id());
+    let event = |state: &str, name: &str| BrowserHostReportEvent {
+        kind: BrowserHostReportKind::Download,
+        tab_id: Some(tab_id.clone()),
+        target: Some(format!("T-{id}")),
+        download: Some(BrowserHostDownload {
+            id: format!("{id}-{name}"),
+            filename: format!("{name}.pdf"),
+            path: format!("/somewhere/herdr/{name}.pdf"),
+            origin: "https://files.test".into(),
+            bytes: 10,
+            state: state.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let report = |app: &mut App, events: Vec<BrowserHostReportEvent>| {
+        call(
+            app,
+            Method::BrowserHostReport(BrowserHostReportParams {
+                lease_id: "L-download".into(),
+                events,
+            }),
+        )
+    };
+    // a burst that empties the bucket, then the download's start and end
+    let mut events: Vec<_> = (0..40)
+        .map(|_| BrowserHostReportEvent {
+            kind: BrowserHostReportKind::UserAction,
+            action: Some("reload".into()),
+            tab_id: Some(tab_id.clone()),
+            ..Default::default()
+        })
+        .collect();
+    events.push(event("progressing", "a"));
+    events.push(event("completed", "a"));
+    let answer = report(&mut app, events);
+    assert_eq!(code(&answer), "ok", "{answer}");
+    assert_eq!(answer["result"]["accepted"], 22, "{answer}");
+    let toast = app.state.toast.clone().expect("a download toast");
+    assert_eq!(toast.title, format!("{label} downloaded a.pdf"));
+    assert_eq!(toast.context, "→ /somewhere/herdr/a.pdf");
+    assert!(toast.target.is_none(), "no pane to focus");
+    // a repeated end shows nothing new; a cancelled one shows no toast
+    app.state.toast = None;
+    report(
+        &mut app,
+        vec![event("completed", "a"), event("cancelled", "b")],
+    );
+    assert!(app.state.toast.is_none(), "{:?}", app.state.toast);
+    // herdr's toasts off: none
+    app.state.toast_config.delivery = crate::config::ToastDelivery::Off;
+    report(&mut app, vec![event("completed", "c")]);
+    assert!(app.state.toast.is_none());
+}

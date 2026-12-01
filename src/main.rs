@@ -608,6 +608,14 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Mac; the machine's localhost and private networks through the machine) or "remote" (all of it
 # through the machine). A machine's helper reads it when it starts.
 # egress = "split"
+# A page's download in the companion browser: "save" (no dialog, the window stays where it is:
+# into downloads_dir/<herdr tab>/, never overwriting; the agent on that tab is told the path),
+# "ask" (the save dialog) or "block".
+# downloads = "save"
+# Where saved downloads go (absolute or ~/…); empty: the Downloads folder's herdr folder.
+# downloads_dir = ""
+# A download larger than this many MiB is cancelled.
+# downloads_max_mb = 2048
 
 [coordinator]
 # Run the coordinator agent (a Claude session that watches your agents) in a

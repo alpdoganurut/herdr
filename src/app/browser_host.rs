@@ -9,6 +9,8 @@
 //! that relays it to the client owning the placement.
 //! Fork (browser keys): `browser.view_cycle` (the cycle key pressed in the
 //! companion), queued on the board for the client the user works in.
+//! Fork (quiet downloads): `browser.host_report` `download` events into the
+//! hub's download ledger; a completed one shows a toast (never a focus).
 //!
 //! O(groups) per call, no render work, no sidecar call on this thread
 //! (re-watching restored HTML views runs on the hub's own thread). The
@@ -276,20 +278,29 @@ impl App {
             event.kind == BrowserHostReportKind::UserAction
                 && event.action.as_deref().map(str::trim) == Some("shown")
         };
+        // Fork (quiet downloads): a download's start and end are not limited
+        // either (the companion caps downloads per page; a lost end would
+        // leave the agent's record running).
+        let is_download = |event: &crate::api::schema::BrowserHostReportEvent| {
+            event.kind == BrowserHostReportKind::Download
+        };
         let limited = params
             .events
             .iter()
-            .filter(|event| !is_shown(event))
+            .filter(|event| !is_shown(event) && !is_download(event))
             .count();
         let mut budget = match hub().admit_host_report(&params.lease_id, limited) {
             Ok(admitted) => admitted,
             Err(err) => return error(id, err),
         };
         let mut shown_left = crate::browser::hub::REPORT_MAX_EVENTS;
+        let mut downloads_left = crate::browser::hub::REPORT_MAX_EVENTS;
         let mut accepted = 0u32;
         for event in &params.events {
             let slot = if is_shown(event) {
                 &mut shown_left
+            } else if is_download(event) {
+                &mut downloads_left
             } else {
                 &mut budget
             };
@@ -347,6 +358,20 @@ impl App {
                         accepted += 1;
                     }
                 }
+                BrowserHostReportKind::Download => {
+                    let Some(download) = event.download.as_ref() else {
+                        continue;
+                    };
+                    let noted = hub().note_host_download(
+                        event.target.as_deref(),
+                        event.tab_id.as_deref(),
+                        download,
+                    );
+                    if let crate::browser::downloads::Noted::Ended(record) = noted {
+                        self.show_download_toast(&record);
+                    }
+                    accepted += 1;
+                }
                 BrowserHostReportKind::Unknown => {}
             }
         }
@@ -356,6 +381,47 @@ impl App {
             id,
             ResponseResult::BrowserHostReported { accepted, dropped },
         )
+    }
+
+    /// Fork (quiet downloads): `<tab> downloaded <file>` with its short
+    /// path, as an in-app toast (never a focus, no click action: the toast
+    /// has no file target). Only a completed download, only with herdr's own
+    /// toasts on, never over a needs-attention toast.
+    pub(crate) fn show_download_toast(
+        &mut self,
+        record: &crate::browser::downloads::DownloadRecord,
+    ) {
+        if record.state != crate::browser::downloads::COMPLETED
+            || self.state.toast_config.delivery != crate::config::ToastDelivery::Herdr
+        {
+            return;
+        }
+        if self
+            .state
+            .toast
+            .as_ref()
+            .is_some_and(|toast| toast.kind == crate::app::state::ToastKind::NeedsAttention)
+        {
+            return;
+        }
+        let label = record
+            .herdr_tab
+            .as_deref()
+            .and_then(|tab_id| self.parse_tab_id(tab_id))
+            .and_then(|(ws_idx, tab_idx)| self.state.workspaces[ws_idx].tab_display_name(tab_idx))
+            .filter(|label| !label.trim().is_empty())
+            .unwrap_or_else(|| "browser".into());
+        let home = std::env::var("HOME").ok();
+        let path = crate::browser::downloads::short_path(&record.path, home.as_deref());
+        let previous = self.state.toast.clone();
+        self.state.toast = Some(crate::app::state::ToastNotification {
+            kind: crate::app::state::ToastKind::Finished,
+            title: format!("{label} downloaded {}", record.filename),
+            context: format!("→ {path}"),
+            position: None,
+            target: None,
+        });
+        self.sync_toast_deadline(previous);
     }
 
     /// The agent pane a page from herdr tab `(ws_idx, tab_idx)` goes to:

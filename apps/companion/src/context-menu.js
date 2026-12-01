@@ -15,7 +15,7 @@
 const WEB = /^(https?|about):/i;
 // An image the page may offer to save: from the web or inline, never a local file.
 const SAVABLE_IMAGE = /^(https?|data):/i;
-// What a page may download (each one through the save dialog): never a local file.
+// What a page may download (src/downloads.js decides where it goes): never a local file.
 const DOWNLOADABLE = /^(https?|data|blob):/i;
 const downloadAllowed = (url) => DOWNLOADABLE.test(String(url || ''));
 

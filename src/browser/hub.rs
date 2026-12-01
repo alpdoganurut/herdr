@@ -156,6 +156,8 @@ struct Inner {
     link: super::link::LinkSlot,
     /// Fork (companion browser): page errors waiting for their agents.
     page_errors: Mutex<super::page_errors::PageErrorQueue>,
+    /// Fork (quiet downloads): the companion's recent downloads.
+    downloads: Mutex<super::downloads::DownloadLog>,
     /// Fork (companion browser): the tabs `show` opened (HTML views).
     html_views: Mutex<HashSet<TabKey>>,
     /// Fork (companion launcher): the companion app herdr starts and watches.
@@ -291,6 +293,7 @@ fn keeps_read_cache(op: &BrowserOp) -> bool {
             | BrowserOp::Console { .. }
             | BrowserOp::Network { .. }
             | BrowserOp::Focus
+            | BrowserOp::Downloads
     )
 }
 
@@ -340,6 +343,7 @@ impl BrowserHub {
                 companion_host: Mutex::new(None),
                 link: super::link::LinkSlot::default(),
                 page_errors: Mutex::new(Default::default()),
+                downloads: Mutex::new(Default::default()),
                 html_views: Mutex::new(HashSet::new()),
                 launcher: super::companion_app::Launcher::new(),
                 companion_wait_ms: AtomicU64::new(0),
@@ -1390,6 +1394,13 @@ impl BrowserHub {
                 "this server does not know that browser operation; restart the Claude session or update herdr",
             ));
         }
+        // Fork (quiet downloads): answered from herdr's memory; never starts
+        // a browser or needs a current tab.
+        if matches!(params.op, BrowserOp::Downloads) {
+            let mut result = self.downloads_result(params.tab.as_deref())?;
+            result.ms = started.elapsed().as_millis() as u64;
+            return Ok(result);
+        }
         let pane = actor.pane_id().map(str::to_string);
         // A qualified tab (`work:t3`) names its profile; it must agree with --profile.
         let tab_profile = match params.tab.as_deref().and_then(|tab| tab.split_once(':')) {
@@ -1531,8 +1542,13 @@ impl BrowserHub {
         self.flush();
         self.schedule_ntp_push();
         match result {
-            Ok((mut result, _, _)) => {
+            Ok((mut result, key, _)) => {
                 result.ms = ms;
+                // Fork (quiet downloads): the page's downloads its agent was
+                // not told of yet, once each.
+                if let Some(key) = key.filter(|key| agent && is_companion(&key.profile)) {
+                    self.append_download_notes(&mut result, &key.target_id);
+                }
                 // Fork (companion browser): which host the new page went to.
                 if matches!(params.op, BrowserOp::Open { .. } | BrowserOp::Show { .. }) {
                     let host = if is_companion(&profile) {
@@ -1886,6 +1902,12 @@ impl BrowserHub {
                 };
                 self.execute(actor, profile, pane, &read, config, deadline, now)
             }
+            // Fork (quiet downloads): a batch step.
+            BrowserOp::Downloads => Ok((
+                self.downloads_result(params.tab.as_deref())?,
+                None,
+                "downloads".into(),
+            )),
             BrowserOp::Batch {
                 ops,
                 stop_on_error,
@@ -2470,6 +2492,7 @@ impl BrowserHub {
                     | BrowserOp::Use
                     | BrowserOp::Snapshot { .. }
                     | BrowserOp::Batch { .. }
+                    | BrowserOp::Downloads
                     | BrowserOp::Unknown => unreachable!(),
                 };
                 Ok((result, Some(key), detail))

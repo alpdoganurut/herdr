@@ -19,6 +19,8 @@ pub mod brand;
 // Fork (companion launcher): the companion app's install and its launcher.
 pub mod companion_app;
 pub mod companion_install;
+// Fork (quiet downloads): the companion's recent downloads.
+pub mod downloads;
 pub mod host;
 pub mod hub;
 pub mod launch;

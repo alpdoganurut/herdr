@@ -3675,6 +3675,19 @@
               "type": "object"
             },
             {
+              "description": "Fork (quiet downloads): the companion's recent downloads (the\ngiven tab's, else every one), newest first. Answered from herdr's\nmemory: never starts or asks the browser.",
+              "properties": {
+                "op": {
+                  "const": "downloads",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op"
+              ],
+              "type": "object"
+            },
+            {
               "properties": {
                 "op": {
                   "const": "unknown",
@@ -3845,6 +3858,66 @@
           "required": [
             "host",
             "port"
+          ],
+          "type": "object"
+        },
+        "BrowserHostDownload": {
+          "description": "Fork (quiet downloads): one page download of the companion, as it\nstarted (`progressing`) or ended. The companion saves it without a\ndialog (`[browser] downloads`); the path is on the companion's machine.",
+          "properties": {
+            "bytes": {
+              "default": 0,
+              "description": "Bytes received.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "filename": {
+              "default": "",
+              "description": "The file name it is saved as.",
+              "type": "string"
+            },
+            "id": {
+              "description": "The companion's id of the download (the same at its start and end).",
+              "type": "string"
+            },
+            "mime": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "origin": {
+              "default": "",
+              "description": "Where it comes from: the URL's origin only (`data:` for inline data).",
+              "type": "string"
+            },
+            "path": {
+              "default": "",
+              "description": "Where it is saved (empty until known: a save dialog's choice).",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Why it was cancelled, interrupted or blocked.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "default": "",
+              "description": "`progressing`, `completed`, `cancelled`, `interrupted` or `blocked`\n(never started: a local file, `[browser] downloads = \"block\"`, too\nmany from one page).",
+              "type": "string"
+            },
+            "total": {
+              "default": 0,
+              "description": "The full size, when the server said (0: unknown).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id"
           ],
           "type": "object"
         },
@@ -4020,6 +4093,17 @@
                 "null"
               ]
             },
+            "download": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/BrowserHostDownload"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fork (quiet downloads): a `download` event's download."
+            },
             "error": {
               "description": "A page error's kind: `load_failed` or `crashed`.",
               "type": [
@@ -4067,12 +4151,21 @@
         },
         "BrowserHostReportKind": {
           "description": "The kind of a `browser.host_report` event. Append-closed.",
-          "enum": [
-            "user_action",
-            "page_error",
-            "unknown"
-          ],
-          "type": "string"
+          "oneOf": [
+            {
+              "enum": [
+                "user_action",
+                "page_error",
+                "unknown"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "download",
+              "description": "Fork (quiet downloads): a page download started or ended\n(`download` holds it; feature `downloads`).",
+              "type": "string"
+            }
+          ]
         },
         "BrowserHostReportParams": {
           "description": "`browser.host_report`.",
@@ -5349,6 +5442,19 @@
               "required": [
                 "op",
                 "file"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Fork (quiet downloads): the companion's recent downloads (the\ngiven tab's, else every one), newest first. Answered from herdr's\nmemory: never starts or asks the browser.",
+              "properties": {
+                "op": {
+                  "const": "downloads",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op"
               ],
               "type": "object"
             },
@@ -16217,6 +16323,33 @@
           ],
           "type": "object"
         },
+        "BrowserHostDownloadPolicy": {
+          "description": "Fork (quiet downloads): the lease's download policy, from `[browser]\ndownloads`, `downloads_dir` and `downloads_max_mb`.",
+          "properties": {
+            "dir": {
+              "description": "The folder downloads go to (`~/…` allowed); absent: the system\nDownloads folder's `herdr` folder.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "max_bytes": {
+              "description": "A download larger than this is cancelled.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "mode": {
+              "description": "`save` (no dialog), `ask` (the save dialog) or `block`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode",
+            "max_bytes"
+          ],
+          "type": "object"
+        },
         "BrowserHostEntry": {
           "description": "One entry of a group, as `browser.host_state` answers it and\n`browser.host_sync` sends it (`view_id` / `target` only in a sync).",
           "properties": {
@@ -16330,6 +16463,17 @@
         "BrowserHostLeaseInfo": {
           "description": "The lease `browser.host_register` and `browser.host_heartbeat` answer.",
           "properties": {
+            "downloads": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/BrowserHostDownloadPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fork (quiet downloads): how the host saves page downloads; absent\n(an older server, a remote machine's helper): the host's defaults\n(save, the Downloads folder's `herdr` folder, 2 GiB)."
+            },
             "expires_unix": {
               "format": "uint64",
               "minimum": 0,

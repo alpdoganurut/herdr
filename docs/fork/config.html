@@ -530,6 +530,12 @@ footer{max-width:1180px;margin:0 auto;padding:2rem 1.25rem 3rem;border-top:1px s
       <div class="s"><span class="badge cfg">config only</span></div>
     </div>
     <div class="row">
+      <div class="f"><h3>Downloads</h3><p>A page's download in the companion: <code>"save"</code> puts it in <code>downloads_dir</code> (empty: <code>~/Downloads/herdr</code>), a folder per herdr tab, never overwriting, with no dialog and without raising the window; the agent on that tab is told the path. <code>"ask"</code>: the save dialog. <code>"block"</code>: none. Larger than <code>downloads_max_mb</code> (2048): cancelled.</p></div>
+      <div class="d"><span class="pill val">"save"</span></div>
+      <div class="k"><code>[browser] downloads = "ask"</code></div>
+      <div class="s"><span class="badge cfg">config only</span></div>
+    </div>
+    <div class="row">
       <div class="f"><h3>Remote browser: run saved machines' browsers on this Mac</h3><p>Agents on a saved machine use a companion browser on your Mac, one per machine with its own logins, started by a helper your client runs while it is connected to that machine. macOS; not over <code>herdr --remote</code>. Applies after a config reload.</p></div>
       <div class="d"><span class="pill on">on</span></div>
       <div class="k"><code>[browser] remote_machines = false</code></div>

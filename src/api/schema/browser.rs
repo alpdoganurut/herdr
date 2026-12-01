@@ -347,6 +347,10 @@ pub enum BrowserOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
+    /// Fork (quiet downloads): the companion's recent downloads (the
+    /// given tab's, else every one), newest first. Answered from herdr's
+    /// memory: never starts or asks the browser.
+    Downloads,
     #[serde(other)]
     Unknown,
 }
@@ -410,6 +414,7 @@ impl BrowserOp {
             BrowserOp::Snapshot { .. } => "snapshot",
             BrowserOp::Batch { .. } => "batch",
             BrowserOp::Show { .. } => "show",
+            BrowserOp::Downloads => "downloads",
             BrowserOp::Unknown => "unknown",
         }
     }
@@ -996,6 +1001,11 @@ pub struct BrowserHostLeaseInfo {
     /// Empty when the key is off or only prefixed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub view_cycle_keys: Vec<String>,
+    /// Fork (quiet downloads): how the host saves page downloads; absent
+    /// (an older server, a remote machine's helper): the host's defaults
+    /// (save, the Downloads folder's `herdr` folder, 2 GiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloads: Option<BrowserHostDownloadPolicy>,
 }
 
 /// `browser.host_state`.
@@ -1118,6 +1128,9 @@ pub enum BrowserHostReportKind {
     #[default]
     UserAction,
     PageError,
+    /// Fork (quiet downloads): a page download started or ended
+    /// (`download` holds it; feature `downloads`).
+    Download,
     #[serde(other)]
     Unknown,
 }
@@ -1147,6 +1160,57 @@ pub struct BrowserHostReportEvent {
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_ms: Option<u64>,
+    /// Fork (quiet downloads): a `download` event's download.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download: Option<BrowserHostDownload>,
+}
+
+/// Fork (quiet downloads): one page download of the companion, as it
+/// started (`progressing`) or ended. The companion saves it without a
+/// dialog (`[browser] downloads`); the path is on the companion's machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
+pub struct BrowserHostDownload {
+    /// The companion's id of the download (the same at its start and end).
+    pub id: String,
+    /// The file name it is saved as.
+    #[serde(default)]
+    pub filename: String,
+    /// Where it is saved (empty until known: a save dialog's choice).
+    #[serde(default)]
+    pub path: String,
+    /// Where it comes from: the URL's origin only (`data:` for inline data).
+    #[serde(default)]
+    pub origin: String,
+    /// Bytes received.
+    #[serde(default)]
+    pub bytes: u64,
+    /// The full size, when the server said (0: unknown).
+    #[serde(default)]
+    pub total: u64,
+    /// `progressing`, `completed`, `cancelled`, `interrupted` or `blocked`
+    /// (never started: a local file, `[browser] downloads = "block"`, too
+    /// many from one page).
+    #[serde(default)]
+    pub state: String,
+    /// Why it was cancelled, interrupted or blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+}
+
+/// Fork (quiet downloads): the lease's download policy, from `[browser]
+/// downloads`, `downloads_dir` and `downloads_max_mb`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
+pub struct BrowserHostDownloadPolicy {
+    /// `save` (no dialog), `ask` (the save dialog) or `block`.
+    pub mode: String,
+    /// The folder downloads go to (`~/…` allowed); absent: the system
+    /// Downloads folder's `herdr` folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    /// A download larger than this is cancelled.
+    pub max_bytes: u64,
 }
 
 /// `browser.host_report`.

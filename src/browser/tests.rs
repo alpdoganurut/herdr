@@ -3701,3 +3701,117 @@ fn with_the_window_off_a_cursor_on_a_window_tab_is_ignored() {
     assert_eq!(err.code, "no_current_tab");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Fork (quiet downloads): the lease carries the download policy and the
+/// `downloads` feature; a companion page's download reaches its agent once
+/// in the next result on that tab (never a user's), and `downloads` lists
+/// it without asking the browser.
+#[test]
+fn fork_smoke_a_companion_download_is_told_to_its_agent_once_and_listed() {
+    let (hub, shared, _stream, home) = hub("companion-downloads");
+    hub.apply_config(&BrowserConfig {
+        downloads: "ask".into(),
+        downloads_dir: "~/agent-files".into(),
+        downloads_max_mb: 10,
+        ..window_config()
+    });
+    let lease = hub
+        .host_register(&register_params("a"))
+        .expect("registered");
+    assert!(lease.server_features.iter().any(|f| f == "downloads"));
+    let policy = lease.downloads.expect("the lease's download policy");
+    assert_eq!(policy.mode, "ask");
+    assert_eq!(policy.dir.as_deref(), Some("~/agent-files"));
+    assert_eq!(policy.max_bytes, 10 * 1024 * 1024);
+    let actor = pane("w2:pD");
+    let opened = hub
+        .run(&actor, params(open_op("https://files.test/")))
+        .expect("open");
+    let tab = opened.tab.clone().expect("a companion tab");
+    assert!(tab.starts_with("companion:"), "{tab}");
+    let target = hub
+        .with_state(|state| {
+            state
+                .resolve_tab("companion", &tab)
+                .map(|record| record.target_id.clone())
+        })
+        .expect("the tab's target");
+    let download = |state: &str, bytes: u64| crate::api::schema::BrowserHostDownload {
+        id: "d1-x".into(),
+        filename: "report.pdf".into(),
+        path: "/Users/u/agent-files/planner/report.pdf".into(),
+        origin: "https://files.test".into(),
+        bytes,
+        total: 2048,
+        state: state.into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        hub.note_host_download(Some(&target), Some("w2:tD"), &download("progressing", 0)),
+        super::downloads::Noted::Started(_)
+    ));
+    let ops_before = shared.lock().unwrap().ops.len();
+    // The user's own op does not take the agent's note.
+    let mut user_read = read_at(0);
+    user_read.tab = Some(tab.clone());
+    let users = hub.run(&BrowserActor::User, user_read).expect("user read");
+    assert!(!users.text.contains("download"), "{}", users.text);
+    let first = hub.run(&actor, read_at(0)).expect("read");
+    assert!(
+        first
+            .text
+            .contains("(downloading report.pdf → /Users/u/agent-files/planner/report.pdf…)"),
+        "{}",
+        first.text
+    );
+    let ended = hub.note_host_download(Some(&target), Some("w2:tD"), &download("completed", 2048));
+    assert!(
+        matches!(ended, super::downloads::Noted::Ended(ref r) if r.herdr_tab.as_deref() == Some("w2:tD"))
+    );
+    let second = hub.run(&actor, read_at(0)).expect("read");
+    assert!(
+        second.text.ends_with(
+            "(downloaded report.pdf → /Users/u/agent-files/planner/report.pdf (2.0 KB))"
+        ),
+        "{}",
+        second.text
+    );
+    let third = hub.run(&actor, read_at(0)).expect("read");
+    assert!(
+        !third.text.contains("downloaded"),
+        "told once: {}",
+        third.text
+    );
+    // `downloads`: from memory, the tab's or all, no sidecar call.
+    let sidecar_ops = shared.lock().unwrap().ops.len();
+    let listed = hub
+        .run(&actor, params(BrowserOp::Downloads))
+        .expect("downloads");
+    assert_eq!(listed.header, "[downloads · 1]");
+    assert!(
+        listed.text.starts_with(&format!(
+            "report.pdf · completed · 2.0 KB · /Users/u/agent-files/planner/report.pdf · from https://files.test · {tab} · "
+        )),
+        "{}",
+        listed.text
+    );
+    assert_eq!(listed.data["downloads"][0]["state"], "completed");
+    assert_eq!(listed.data["downloads"][0]["herdr_tab"], "w2:tD");
+    let mut for_tab = params(BrowserOp::Downloads);
+    for_tab.tab = Some(tab.clone());
+    let only = hub.run(&actor, for_tab).expect("downloads --tab");
+    assert_eq!(only.header, format!("[downloads · {tab} · 1]"));
+    let mut window_tab = params(BrowserOp::Downloads);
+    window_tab.tab = Some("t99".into());
+    assert_eq!(
+        hub.run(&actor, window_tab).unwrap_err().code,
+        "tab_not_found"
+    );
+    assert_eq!(
+        shared.lock().unwrap().ops.len(),
+        sidecar_ops,
+        "downloads never asks the browser"
+    );
+    assert!(ops_before <= sidecar_ops);
+    let _ = std::fs::remove_dir_all(&home);
+}

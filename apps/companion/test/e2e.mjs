@@ -44,6 +44,9 @@ async function waitFor(fn, ms = 10000, step = 100) {
 
 const mock = createMockHerdr({ socketPath: sock, verifyCdp: true, heartbeatMs: 1000, ttlMs: 8000 });
 await mock.listen();
+// quiet downloads: the lease's policy (a folder in the run's tmp, a 1 MiB cap)
+const dlDir = path.join(tmp, 'dl');
+mock.state.downloads = { mode: 'save', dir: dlDir, max_bytes: 1024 * 1024 };
 
 // One request per connection (the mock, like herdr, closes after answering).
 async function api(method, params) {
@@ -123,6 +126,14 @@ const web = http.createServer((req, res) => {
   hits++;
   webAgents.push(req.headers['user-agent'] || '');
   const u = req.url.split('?')[0];
+  // downloads: an attachment, and one over the run's 1 MiB cap
+  if (u === '/dl/report.txt' || u === '/dl/big.bin') {
+    const body = u === '/dl/report.txt' ? Buffer.from('downloaded body') : Buffer.alloc(2 * 1024 * 1024, 1);
+    res.setHeader('content-type', 'application/octet-stream');
+    res.setHeader('content-length', String(body.length));
+    res.setHeader('content-disposition', `attachment; filename="${u.slice(4)}"`);
+    return res.end(body);
+  }
   res.setHeader('content-type', 'text/html');
   if (u === '/drag1' || u === '/drag2') return res.end(`<title>${u}</title>${DRAG_CSS}<div id=d>d</div><iframe src="http://localhost:${web.address().port}/dragframe"></iframe>`);
   if (u === '/dragframe') return res.end(`<title>frame</title>${DRAG_CSS}<div id=d>f</div>`);
@@ -847,6 +858,32 @@ try {
   const pweb = await ctl(`__herdrCompanion.open({tab_id:'w1:t2', url:'http://127.0.0.1:${webPort}/papi-web'})`);
   const pwebPage = await waitFor(() => pageForTarget(pweb.target_id), 5000);
   check('a web tab has no window.herdr', pwebPage && (await pwebPage.evaluate(() => typeof window.herdr)) === 'undefined');
+  // quiet downloads: saved without a dialog into <dir>/<herdr tab label>/, never over a file;
+  // herdr hears the start and the end; one over the cap is cancelled
+  const tabDir = path.join(dlDir, 'builder');
+  fs.mkdirSync(tabDir, { recursive: true });
+  fs.writeFileSync(path.join(tabDir, 'report.txt'), 'old');
+  const clickDownload = (u) =>
+    pwebPage.evaluate((href) => {
+      const a = document.createElement('a');
+      a.href = href;
+      document.body.append(a);
+      a.click();
+    }, u);
+  await clickDownload(`http://127.0.0.1:${webPort}/dl/report.txt`);
+  const savedPath = path.join(tabDir, 'report (1).txt');
+  const dlSaved = await waitFor(() => fs.existsSync(savedPath) && fs.readFileSync(savedPath, 'utf8') === 'downloaded body', 10000);
+  check('a download is saved with no dialog into the herdr tab folder, never over a file', dlSaved && fs.readFileSync(path.join(tabDir, 'report.txt'), 'utf8') === 'old', fs.existsSync(tabDir) && fs.readdirSync(tabDir));
+  const dlEnd = await waitFor(() => mock.state.reports.find((r) => r.kind === 'download' && r.download && r.download.filename === 'report.txt' && r.download.state === 'completed'), 5000);
+  const dlStart = mock.state.reports.find((r) => r.kind === 'download' && r.download && r.download.filename === 'report.txt' && r.download.state === 'progressing');
+  check(
+    'herdr hears its start and end: tab, page target, path, size, origin only',
+    dlStart && dlEnd && dlEnd.tab_id === 'w1:t2' && dlEnd.target === pweb.target_id && dlEnd.download.path === savedPath && dlEnd.download.bytes === 15 && dlEnd.download.origin === `http://127.0.0.1:${webPort}` && dlEnd.download.id === dlStart.download.id,
+    dlEnd,
+  );
+  await clickDownload(`http://127.0.0.1:${webPort}/dl/big.bin`);
+  const dlBig = await waitFor(() => mock.state.reports.find((r) => r.kind === 'download' && r.download && r.download.filename === 'big.bin' && r.download.state !== 'progressing'), 8000);
+  check('a download over the cap is cancelled and says why', dlBig && dlBig.download.state === 'cancelled' && /cap/.test(dlBig.download.reason || '') && !fs.existsSync(path.join(tabDir, 'big.bin')), dlBig);
   await api('mock.focus_tab', { tab_id: 'w1:t2' });
   await ctl(`__herdrCompanion.focus(${JSON.stringify(psh.view_id)})`);
   await sleep(300);

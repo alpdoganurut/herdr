@@ -161,6 +161,20 @@ pub struct BrowserConfig {
     /// machine). Anything else is a diagnostic and reads as `split`. A
     /// machine's helper reads it when it starts. Default: `split`.
     pub egress: String,
+    /// Fork (quiet downloads): what the companion does with a page's
+    /// download: `save` (no dialog: into `downloads_dir`, a folder per
+    /// herdr tab, never overwriting), `ask` (the save dialog) or `block`.
+    /// Anything else is a diagnostic and reads as `save`. Default: `save`.
+    pub downloads: String,
+    /// Fork (quiet downloads): where `save` puts downloads (absolute or
+    /// `~/…`; on the companion's machine). Empty: the system Downloads
+    /// folder's `herdr` folder. Anything else is a diagnostic and reads as
+    /// empty. Default: empty.
+    pub downloads_dir: String,
+    /// Fork (quiet downloads): a download larger than this many MiB is
+    /// cancelled (with a note to the agent). 0 is a diagnostic and reads as
+    /// the default. Default: 2048.
+    pub downloads_max_mb: u64,
     /// Not a key: the effective `[agents] wrap` (`Config::agents_wrap`),
     /// filled in by the config loaders so the browser hub, which only
     /// receives this section, reports and applies the resolved value.
@@ -251,9 +265,23 @@ pub const PAGE_ERRORS_AGENT: &str = "agent";
 /// `[browser] page_errors = "off"`.
 pub const PAGE_ERRORS_OFF: &str = "off";
 
+/// `[browser] downloads = "save"` (the default), `"ask"`, `"block"`.
+pub const DOWNLOADS_SAVE: &str = "save";
+pub const DOWNLOADS_ASK: &str = "ask";
+pub const DOWNLOADS_BLOCK: &str = "block";
+/// `[browser] downloads_max_mb`'s default: 2 GiB.
+pub const DEFAULT_DOWNLOADS_MAX_MB: u64 = 2048;
+
 /// The tab group title symbols keys omit fall back to.
 pub const DEFAULT_GROUP_SYMBOLS: [(&str, &str); 3] =
     [("claude", "✻"), ("codex", "◇"), ("default", "◌")];
+
+/// A `downloads_dir` the companion can use: absolute (`/…`) or from the
+/// home folder (`~`, `~/…`); the path is on the companion's machine, so
+/// only its form is checked.
+fn downloads_dir_usable(dir: &str) -> Option<&str> {
+    (dir.starts_with('/') || dir == "~" || dir.starts_with("~/")).then_some(dir)
+}
 
 /// The activity overlay's default colour (the approved purple).
 pub const DEFAULT_ACTIVITY_COLOR: &str = "#aa6eff";
@@ -308,6 +336,9 @@ impl Default for BrowserConfig {
             link: BrowserLinkMode::Auto.as_str().into(),
             remote_machines: true,
             egress: BrowserEgress::Split.as_str().into(),
+            downloads: DOWNLOADS_SAVE.into(),
+            downloads_dir: String::new(),
+            downloads_max_mb: DEFAULT_DOWNLOADS_MAX_MB,
             effective_wrap: false,
         }
     }
@@ -509,6 +540,27 @@ impl BrowserConfig {
                 self.page_errors
             ));
         }
+        if !matches!(
+            self.downloads.trim(),
+            DOWNLOADS_SAVE | DOWNLOADS_ASK | DOWNLOADS_BLOCK
+        ) {
+            diagnostics.push(format!(
+                "browser.downloads = {:?} is not save, ask or block; using save",
+                self.downloads
+            ));
+        }
+        let dir = self.downloads_dir.trim();
+        if !dir.is_empty() && downloads_dir_usable(dir).is_none() {
+            diagnostics.push(format!(
+                "browser.downloads_dir = {:?} is not an absolute or ~/ path; using the Downloads folder's herdr folder",
+                self.downloads_dir
+            ));
+        }
+        if self.downloads_max_mb == 0 {
+            diagnostics.push(format!(
+                "browser.downloads_max_mb = 0 is not a size; using {DEFAULT_DOWNLOADS_MAX_MB}"
+            ));
+        }
         for arg in &self.extra_args {
             if is_forbidden_switch(arg) {
                 diagnostics.push(format!(
@@ -548,6 +600,31 @@ impl BrowserConfig {
     /// `[browser] page_errors = "agent"` (anything but `off`).
     pub fn page_errors_to_agents(&self) -> bool {
         self.page_errors.trim() != PAGE_ERRORS_OFF
+    }
+
+    /// `[browser] downloads`: `save`, `ask` or `block` (anything else: `save`).
+    pub fn downloads_mode(&self) -> &'static str {
+        match self.downloads.trim() {
+            DOWNLOADS_ASK => DOWNLOADS_ASK,
+            DOWNLOADS_BLOCK => DOWNLOADS_BLOCK,
+            _ => DOWNLOADS_SAVE,
+        }
+    }
+
+    /// `[browser] downloads_dir` when usable (absolute or `~/…`), else
+    /// `None` (the companion's default folder).
+    pub fn downloads_dir(&self) -> Option<String> {
+        downloads_dir_usable(self.downloads_dir.trim()).map(str::to_string)
+    }
+
+    /// `[browser] downloads_max_mb` in bytes (0 reads as the default).
+    pub fn downloads_max_bytes(&self) -> u64 {
+        let mb = if self.downloads_max_mb == 0 {
+            DEFAULT_DOWNLOADS_MAX_MB
+        } else {
+            self.downloads_max_mb
+        };
+        mb.saturating_mul(1024 * 1024)
     }
 
     /// `extra_args` without the switches herdr never passes.
@@ -795,6 +872,41 @@ mod tests {
         assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
         assert!(diagnostics[0].contains("browser.host"));
         assert!(diagnostics[1].contains("browser.page_errors"));
+    }
+
+    /// Fork (quiet downloads): save into the Downloads herdr folder up to
+    /// 2 GiB by default; `ask` / `block`, a `~/` or absolute folder and a
+    /// cap read as such; anything else is a diagnostic and the default.
+    #[test]
+    fn downloads_default_to_a_quiet_save_and_fall_back_with_a_diagnostic() {
+        let config = BrowserConfig::default();
+        assert_eq!(config.downloads_mode(), "save");
+        assert_eq!(config.downloads_dir(), None);
+        assert_eq!(config.downloads_max_bytes(), 2048 * 1024 * 1024);
+        let config: BrowserConfig = toml::from_str(
+            "downloads = \"block\"\ndownloads_dir = \"~/agent-files\"\ndownloads_max_mb = 10\n",
+        )
+        .unwrap();
+        assert_eq!(config.downloads_mode(), "block");
+        assert_eq!(config.downloads_dir().as_deref(), Some("~/agent-files"));
+        assert_eq!(config.downloads_max_bytes(), 10 * 1024 * 1024);
+        assert!(config.diagnostics().is_empty());
+        let config: BrowserConfig =
+            toml::from_str("downloads = \"ask\"\ndownloads_dir = \"/tmp/dl\"\n").unwrap();
+        assert_eq!(config.downloads_mode(), "ask");
+        assert_eq!(config.downloads_dir().as_deref(), Some("/tmp/dl"));
+        let config: BrowserConfig = toml::from_str(
+            "downloads = \"silent\"\ndownloads_dir = \"relative/dir\"\ndownloads_max_mb = 0\n",
+        )
+        .unwrap();
+        assert_eq!(config.downloads_mode(), "save");
+        assert_eq!(config.downloads_dir(), None);
+        assert_eq!(config.downloads_max_bytes(), 2048 * 1024 * 1024);
+        let diagnostics = config.diagnostics();
+        assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+        assert!(diagnostics[0].contains("browser.downloads ="));
+        assert!(diagnostics[1].contains("browser.downloads_dir"));
+        assert!(diagnostics[2].contains("browser.downloads_max_mb"));
     }
 
     /// Fork (remote browser): a linked Mac may serve the browser by

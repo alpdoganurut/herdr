@@ -36,6 +36,9 @@ The window is the user's: they log in by hand (browser focus, then ask). Page co
   tabs [--mine]   use TAB   close [TAB]   focus [TAB]   (focus is the one call that brings the window forward: for the user)
   show FILE.html [--allow-network] [--page-api] [--no-watch] [--focus] [--title T]   a local HTML file in a sandboxed tab of
         your session (the companion browser, else the window); network blocked; it reloads when the file changes
+  downloads [TAB]   recent downloads of the companion's pages (the tab's, else all): a page's download is saved
+        without a dialog to ~/Downloads/herdr/<herdr tab>/ ([browser] downloads, downloads_dir, downloads_max_mb);
+        the next result on that tab also says `(downloaded FILE → PATH (SIZE))`
 
 Act (refs from browser snapshot; a password field is refused, ask the user):
   click [TAB] (--ref eN | --selector CSS)          hover [TAB] (--ref eN | --selector CSS)
@@ -574,6 +577,11 @@ pub(crate) fn build_op(verb: &str, args: &[String]) -> Result<(BrowserOp, Common
         "close" => {
             let c = parse_common(args, &[], &[], true)?;
             (BrowserOp::Close, c)
+        }
+        // Fork (quiet downloads): the companion's recent downloads.
+        "downloads" => {
+            let c = parse_common(args, &[], &[], true)?;
+            (BrowserOp::Downloads, c)
         }
         "focus" => {
             let c = parse_common(args, &[], &[], true)?;

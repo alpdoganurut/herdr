@@ -1291,6 +1291,9 @@ impl Helper {
             // only the helper's own launch registers: it is always managed
             update,
             view_cycle_keys: state.cycle_keys.clone(),
+            // Fork (quiet downloads): the companion's defaults (no
+            // `downloads` feature either: its downloads are not reported)
+            downloads: None,
         };
         let mut lease = match serde_json::to_value(info) {
             Ok(lease) => lease,

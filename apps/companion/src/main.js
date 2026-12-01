@@ -19,6 +19,7 @@ const { sessionCounts, sessionMenuItems } = require('./info.js');
 const { pageMenuItems, pageMenuActions } = require('./context-menu.js');
 const bar = require('./ui/bar-model.js');
 const pageApi = require('./page-api.js');
+const downloads = require('./downloads.js');
 const keys = require('./keys.js');
 const remote = require('./remote.js');
 const rules = require('./remote-rules.js');
@@ -208,6 +209,8 @@ class Companion {
       onPopupContextMenu: (owner, win, params) => this.openPageMenu(owner, params, { win }),
       // page API: views get window.herdr only while herdr advertises page messages
       pageApiOn: () => !remote.on && !!(this.features && this.features.has(pageApi.FEATURE)),
+      // downloads (src/downloads.js): saved into the page's herdr tab folder, told to herdr
+      downloadContext: (id) => this.downloadContext(id),
     });
     this.pageRates = new Map(); // view_id -> RateLimit (page API)
     // pages' alert / confirm / prompt (src/dialogs.js), shown in the dialog card over the page
@@ -1033,6 +1036,23 @@ class Companion {
       text: String(text || '').slice(0, 300),
       ...this.ctx(hit.entry, hit.group),
     });
+  }
+
+  // A page's download: its folder is named after the page's herdr tab; herdr's policy (the
+  // lease's `downloads`; the defaults without one) decides; herdr hears of its start and end
+  // (feature `downloads`), with the tab it came from (the context of the start, so a tab
+  // closed meanwhile is still named). Nothing here raises or focuses a window.
+  downloadContext(viewId) {
+    const hit = viewId ? this.store.findView(viewId) : null;
+    const label = hit ? this.store.label(hit.group.tab_id) : 'browser';
+    const lease = this.link && this.link.lease;
+    const policy = downloads.policyFrom(lease && lease.downloads);
+    const ctx = hit ? this.ctx(hit.entry, hit.group) : {};
+    const report = (d) => {
+      if (!this.features || !this.features.has(downloads.FEATURE)) return;
+      this.queueReport({ kind: 'download', ...ctx, download: d });
+    };
+    return { label, policy, report };
   }
 
   // A page opened a tab (window.open, target=_blank; an html view's script navigation:
@@ -2235,9 +2255,10 @@ class Companion {
     const now = Date.now();
     this.tokens = Math.min(REPORT_RATE, this.tokens + ((now - this.tokensAt) / 1000) * REPORT_RATE);
     this.tokensAt = now;
-    // `shown` (the user looks: herdr clears needs-you) is never rate limited; herdr admits
-    // it past its own bucket too
-    if (ev.action !== 'shown') {
+    // `shown` (the user looks: herdr clears needs-you) and downloads (src/downloads.js caps them
+    // per page; a lost end would leave the agent's record running) are never rate limited;
+    // herdr admits them past its own bucket too
+    if (ev.action !== 'shown' && ev.kind !== 'download') {
       if (this.tokens < 1) return; // over the rate: dropped here, never an error
       this.tokens -= 1;
     }

@@ -14,7 +14,7 @@ const NETWORK_URLS = ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'];
 const PAGE_PRELOAD = path.join(__dirname, 'preload', 'page.js');
 const remote = require('./remote.js');
 const { FILE_SCHEME, cleanText, isFileToken, parseFileUrl, fileResponse } = require('./remote-rules.js');
-const { downloadAllowed } = require('./context-menu.js');
+const { DownloadBook } = require('./downloads.js');
 const { openKind, popupWindowOptions, clampBounds, POPUP_CAP } = require('./popups.js');
 // The longest a hidden view paints for one capture hold (holdPaint); the sidecar asks for
 // what is left of its screenshot's deadline and lets go when its captures settle.
@@ -34,15 +34,20 @@ function webUserAgent(ses, log) {
   }
 }
 
-// Every download of a page's session (a link, Save Image As…) goes through the save dialog
-// (no save path is set: Electron asks where), starting in Downloads; a local file is never
-// copied out (file: and other non-web URLs are cancelled).
-function guardDownloads(ses) {
-  ses.on('will-download', (_e, item) => {
-    if (!downloadAllowed(item.getURL())) return item.cancel();
+// Every download of a page's session (a link, Save Image As…) goes to onDownload(item, wc)
+// (src/downloads.js: saved without a dialog unless herdr says `ask`), synchronously: the save
+// path is set before Electron would ask. A local file is never copied out (file: and other
+// non-web URLs are cancelled).
+function guardDownloads(ses, onDownload) {
+  ses.on('will-download', (_e, item, wc) => {
+    if (!onDownload) return item.cancel();
     try {
-      item.setSaveDialogOptions({ defaultPath: path.join(app.getPath('downloads'), item.getFilename() || 'download') });
-    } catch {}
+      onDownload(item, wc);
+    } catch {
+      try {
+        item.cancel(); // never the dialog by accident
+      } catch {}
+    }
   });
 }
 
@@ -94,7 +99,7 @@ const DEAD_PROXY = { proxyRules: 'http://127.0.0.1:9', proxyBypassRules: '<-loop
 // network blocked unless allowed, every permission denied. Set up once per partition. A remote
 // companion's serves one shown file's token (`far`: {token, read(rel, offset)}), no file here.
 const htmlSessions = new Map(); // partition -> {ses, rootReal, ready}
-function htmlSession(rootReal, allowNetwork, log, far = null) {
+function htmlSession(rootReal, allowNetwork, log, far = null, onDownload = null) {
   const partition = viewPartition(rootReal, allowNetwork);
   const have = htmlSessions.get(partition);
   if (have) return have;
@@ -123,7 +128,7 @@ function htmlSession(rootReal, allowNetwork, log, far = null) {
   }
   ses.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
   ses.setPermissionCheckHandler(() => false);
-  guardDownloads(ses);
+  guardDownloads(ses, onDownload);
   webUserAgent(ses, log);
   const out = { ses, rootReal, ready, partition };
   htmlSessions.set(partition, out);
@@ -190,7 +195,9 @@ class ViewManager {
   //         readFile(pageToken, rel, offset): a remote companion's shown file (a link.file answer),
   //         onGone(viewId): its WebContents went without destroy() (window.close(), a CDP close),
   //         headless: popups never show, popupLevel() -> {raised, allSpaces} | null: the level popups take (the dock's),
-  //         onPopupContextMenu(ownerViewId, win, params)}
+  //         onPopupContextMenu(ownerViewId, win, params),
+  //         downloadContext(viewId|null) -> {label, policy, report(d)}: a download's folder label,
+  //         herdr's policy and where its reports go (src/downloads.js)}
   constructor(hooks) {
     this.hooks = hooks;
     this.log = hooks.log || (() => {});
@@ -203,6 +210,31 @@ class ViewManager {
     this.autoAnswered = new Set(); // `${kind}|${origin}` already logged (a popup's dialog or permission)
     // the last layout(): {shownViewId, bounds}; null until the first (views are placed by it)
     this.placed = null;
+    this.downloadBook = null; // src/downloads.js, made at the first download
+    this.onDownload = (item, wc) => this.handleDownload(item, wc);
+  }
+
+  // A page's download (every session's will-download): saved as herdr's policy says, for the
+  // page (or the popup's page) it came from; never raises or focuses a window.
+  handleDownload(item, wc) {
+    const viewId = this.ownerViewId(wc);
+    if (!this.downloadBook) {
+      this.downloadBook = new DownloadBook({ home: app.getPath('home'), downloads: app.getPath('downloads'), log: this.log });
+    }
+    const ctx = (this.hooks.downloadContext && this.hooks.downloadContext(viewId)) || {};
+    return this.downloadBook.handle(item, { ...ctx, rateKey: viewId || '' });
+  }
+
+  // The view a webContents belongs to: its own, or the page a popup was opened by; else null.
+  ownerViewId(wc) {
+    const own = this.viewIdOf(wc);
+    if (own || !wc) return own;
+    for (const [win, info] of this.popups) {
+      try {
+        if (!win.isDestroyed() && win.webContents === wc) return (info && info.owner) || null;
+      } catch {}
+    }
+    return null;
   }
 
   // A view that stays above the pages in whatever window hosts them.
@@ -531,7 +563,7 @@ class ViewManager {
     const ses = session.fromPartition(WEB_PARTITION);
     if (this.webSessionReady) return ses;
     this.webSessionReady = true;
-    guardDownloads(ses);
+    guardDownloads(ses, this.onDownload);
     webUserAgent(ses, this.log);
     if (remote.on) return ses; // denied for every session (remote.js)
     ses.setPermissionRequestHandler((wc, permission, cb, details = {}) => {
@@ -589,9 +621,9 @@ class ViewManager {
       const token = isFileToken(entry.serve) ? entry.serve : null;
       const far = token && { token, read: (rel, offset) => this.hooks.readFile(token, rel, offset) };
       entry.page_token = token;
-      ({ ses, ready: sesReady } = htmlSession(`remote ${token || entry.view_id}`, false, this.log, far));
+      ({ ses, ready: sesReady } = htmlSession(`remote ${token || entry.view_id}`, false, this.log, far, this.onDownload));
     } else if (isHtml) {
-      ({ ses, rootReal, ready: sesReady } = htmlSession(viewRoot(entry.root, entry.file), entry.allow_network, this.log));
+      ({ ses, rootReal, ready: sesReady } = htmlSession(viewRoot(entry.root, entry.file), entry.allow_network, this.log, null, this.onDownload));
     } else {
       ses = this.webSession();
     }

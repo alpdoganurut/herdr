@@ -1949,6 +1949,24 @@
           "type": "string",
           "default": "\"split\"",
           "description": "Fork (remote browser): on the Mac you connect from, how a saved machine's browser reaches the web. `split` (the default) loads public sites from this Mac and the machine's localhost, private networks and this Mac's own networks through the machine; `remote` sends every page's traffic through the machine. Anything else reads as `split` with a diagnostic. Settings → Browser shows it while a machine is shown. A machine's browser helper reads it when it starts."
+        },
+        {
+          "key": "browser.downloads",
+          "type": "string",
+          "default": "\"save\"",
+          "description": "Fork (quiet downloads): what the companion browser does with a page's download. `save` (the default) saves it without a dialog and without bringing the window up: into `downloads_dir`, a folder per herdr tab (`~/Downloads/herdr/<tab>/<file>`), a free name (`file (1).pdf`) instead of overwriting. The agent driving that tab finds `(downloaded FILE → PATH (SIZE))` in its next browser result and can list them with `herdr browser downloads` (MCP `browser_downloads`); herdr shows a short toast. `ask` keeps the save dialog; `block` cancels every download. Only web downloads (never a local file), at most 10 per page per minute, never over `downloads_max_mb`. Anything else reads as `save` with a diagnostic. Applies to new downloads within seconds after `herdr server reload-config`. A Mac serving a saved machine's browser uses the defaults and does not report its downloads."
+        },
+        {
+          "key": "browser.downloads_dir",
+          "type": "string",
+          "default": "\"\"",
+          "description": "Fork (quiet downloads): the folder `downloads = \"save\"` puts downloads in (absolute or `~/…`, on the companion's machine), with a folder per herdr tab inside. Empty (the default): the system Downloads folder's `herdr` folder. Anything else reads as empty with a diagnostic."
+        },
+        {
+          "key": "browser.downloads_max_mb",
+          "type": "integer",
+          "default": "2048",
+          "description": "Fork (quiet downloads): a download larger than this many MiB is cancelled, at once when the server says its size, else when it passes the cap; the agent is told why. `0` reads as the default with a diagnostic."
         }
       ]
     },

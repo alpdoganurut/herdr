@@ -242,7 +242,7 @@ export function createMockHerdr({ socketPath, verifyCdp = false, log = () => {},
   }
 
   function leaseBody() {
-    return { lease_id: state.lease.lease_id, profile: 'companion', state: 'attached', heartbeat_ms: heartbeatMs, ttl_ms: ttlMs, expires_unix: now() + Math.round(ttlMs / 1000), host_protocol: 1, server_features: ['host_sync', 'host_report', 'send_page', 'show', 'page_errors', ...(state.noPageMessages ? [] : ['page_messages']), ...(state.viewCycleKeys ? ['view_cycle'] : [])], ...(state.update ? { update: state.update } : {}), ...(state.leaseLink ? { link: state.leaseLink } : {}), ...(state.viewCycleKeys && state.viewCycleKeys.length ? { view_cycle_keys: state.viewCycleKeys } : {}) };
+    return { lease_id: state.lease.lease_id, profile: 'companion', state: 'attached', heartbeat_ms: heartbeatMs, ttl_ms: ttlMs, expires_unix: now() + Math.round(ttlMs / 1000), host_protocol: 1, server_features: ['host_sync', 'host_report', 'send_page', 'show', 'page_errors', ...(state.noPageMessages ? [] : ['page_messages']), ...(state.viewCycleKeys ? ['view_cycle'] : []), ...(state.downloads ? ['downloads'] : [])], ...(state.downloads ? { downloads: state.downloads } : {}), ...(state.update ? { update: state.update } : {}), ...(state.leaseLink ? { link: state.leaseLink } : {}), ...(state.viewCycleKeys && state.viewCycleKeys.length ? { view_cycle_keys: state.viewCycleKeys } : {}) };
   }
 
   function focus(tab_id) {
