@@ -85,6 +85,17 @@ pub fn valid_source_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
+/// Whether `name` is reserved: it would read like herdr, the coordinator,
+/// the user or the system on a message header (`herdr`, `coordinator`,
+/// `user`, `system`, a name starting `the-`, or one containing
+/// `coordinator` or `user`).
+pub fn reserved_source_name(name: &str) -> bool {
+    matches!(name, "herdr" | "coordinator" | "user" | "system")
+        || name.starts_with("the-")
+        || name.contains("coordinator")
+        || name.contains("user")
+}
+
 /// The default token file of `name`: `<config dir>/sources/<name>.token`.
 pub fn default_token_path(name: &str) -> PathBuf {
     super::config_dir()
@@ -148,6 +159,12 @@ impl MessagesConfig {
             if !valid_source_name(name) {
                 diagnostics.push(format!(
                     "{label}: name must be 1..={SOURCE_NAME_MAX_CHARS} lowercase letters, digits, '.', '_' or '-', starting with a letter or digit; source ignored"
+                ));
+                continue;
+            }
+            if reserved_source_name(name) {
+                diagnostics.push(format!(
+                    "{label}: the name is reserved (herdr, coordinator, user, system, the-…, or one containing coordinator or user); source ignored"
                 ));
                 continue;
             }
@@ -326,6 +343,34 @@ rate_per_10m = 0
             config.source("fast").map(|source| source.rate_per_10m),
             Some(DEFAULT_RATE_PER_10M)
         );
+    }
+
+    #[test]
+    fn names_that_read_like_herdr_or_the_user_are_reserved() {
+        for name in [
+            "herdr",
+            "coordinator",
+            "user",
+            "system",
+            "the-coordinator",
+            "the-lead",
+            "my-coordinator",
+            "your-user",
+            "users",
+        ] {
+            assert!(reserved_source_name(name), "{name}");
+            let config = load(&format!(
+                "[[messages.sources]]\nname = \"{name}\"\ntargets = [\"lead\"]\n"
+            ));
+            assert_eq!(config.source(name), None, "{name}");
+            assert!(
+                config.diagnostics().iter().any(|d| d.contains("reserved")),
+                "{name}"
+            );
+        }
+        for name in ["slack-relay", "theme-bot", "cron"] {
+            assert!(!reserved_source_name(name), "{name}");
+        }
     }
 
     #[test]

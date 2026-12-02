@@ -35,15 +35,18 @@ Exit codes (with --json, stdout holds {\"code\", \"message\"} for an error):
   4   unsupported          the server is older and lacks messages.*
   10  unknown_source       no usable [[messages.sources]] entry by that name
   11  bad_token            the token file is missing, unreadable, too open, or wrong
-  12  from_pane            run inside a herdr pane (agents use agents_send_message)
+  12  from_pane            run inside a herdr pane or under herdr, or herdr cannot place
+                           the process (always on Windows); agents use agents_send_message
   13  target_not_allowed   --to is not in the source's targets
   14  target_missing       the target runs no agent now
   15  target_suspended     the target agent is suspended (show a card instead)
   16  rate_limited         the source's budget or the loop guard (loop_guard)
-  17  too_large            text over 8 KiB or data over 32 KiB
+  17  too_large            text over 2 KiB, data over 4 KiB, or the whole message over 7 500 bytes
   18  target_ambiguous     a role:<role> target matches several agents
   19  not_deliverable      no_message_reader or quiet_unsupported
-  20  not_found            status: no such message from this source";
+  20  not_found            status: no such message from this source (in the last day)
+  21  source_backlog       16 messages of this source are still waiting; retry later
+  22  queue_full           herdr's queue or the agent's quiet store is full";
 
 pub(crate) const USAGE: &str = "\
 usage: herdr message send --as <source> --to <target> [--quiet] [--data <text|@file|->]
@@ -78,6 +81,8 @@ pub(crate) fn exit_code(code: &str) -> i32 {
         "target_ambiguous" => 18,
         "no_message_reader" | "quiet_unsupported" => 19,
         "not_found" => 20,
+        "source_backlog" => 21,
+        "queue_full" => 22,
         _ => 1,
     }
 }
@@ -733,6 +738,8 @@ mod tests {
             "target_ambiguous",
             "no_message_reader",
             "not_found",
+            "source_backlog",
+            "queue_full",
         ];
         let exits: std::collections::BTreeSet<i32> =
             codes.iter().map(|code| exit_code(code)).collect();

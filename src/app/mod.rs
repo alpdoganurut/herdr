@@ -31,10 +31,10 @@ mod browser;
 mod browser_host;
 // fork (page API): browser.page_message.
 mod browser_page_message;
-// fork (external sources): messages.send_external / status / notify_external.
 mod closed_sessions;
 mod codex_sessions;
 pub(crate) mod coordinator;
+// fork (external sources): messages.send_external / status / notify_external.
 pub(crate) mod external_messages;
 pub(crate) mod launch_gate;
 pub(crate) mod message_pointer;

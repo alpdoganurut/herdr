@@ -3,13 +3,16 @@
 //! and compared by the server on every call. The token never leaves the
 //! file except as the caller's request parameter; nothing prints it.
 //!
-//! On Unix the file is created mode 0600 (`O_EXCL`, or a 0600 temp file
-//! renamed over it for a rotation) in a directory created 0700, and the
-//! server refuses a token file that group or others can read. Elsewhere the
-//! modes are the platform's defaults.
+//! The file work is the platform's (src/platform/secret_files.rs): read
+//! without following a symlink and without blocking, only a regular file
+//! owned by this user that nobody else may read (Unix); created `O_EXCL`
+//! mode 0600 in directories created 0700, rotated through a 0600 temp file
+//! renamed over it. A symlink is refused both ways.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+
+use crate::platform::SecretFileError;
 
 /// Random bytes in a token (hex: twice as many characters).
 const TOKEN_BYTES: usize = 32;
@@ -22,22 +25,26 @@ const MAX_TOKEN_FILE_BYTES: u64 = 4096;
 /// Why a token file cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TokenFileError {
-    Missing,
-    Unreadable(String),
-    /// Group or others may read it (Unix).
-    Insecure,
+    File(SecretFileError),
     /// Empty or shorter than [`MIN_TOKEN_CHARS`].
     TooShort,
 }
 
 impl TokenFileError {
     /// The server's log detail (never sent to the caller, which only hears
-    /// `bad_token`).
+    /// `bad_token`; the CLI shows it for the file it read itself).
     pub(crate) fn detail(&self) -> String {
         match self {
-            Self::Missing => "token file missing (run herdr message token <source>)".into(),
-            Self::Unreadable(err) => format!("token file unreadable: {err}"),
-            Self::Insecure => "token file is readable by group or others (chmod 600)".into(),
+            Self::File(SecretFileError::Missing) => {
+                "token file missing (run herdr message token <source>)".into()
+            }
+            Self::File(SecretFileError::Symlink) => "token file is a symbolic link".into(),
+            Self::File(SecretFileError::NotRegular) => "token file is not a regular file".into(),
+            Self::File(SecretFileError::NotOwner) => "token file belongs to another user".into(),
+            Self::File(SecretFileError::Insecure) => {
+                "token file is readable by group or others (chmod 600)".into()
+            }
+            Self::File(SecretFileError::Io(err)) => format!("token file unreadable: {err}"),
             Self::TooShort => format!("token file holds fewer than {MIN_TOKEN_CHARS} characters"),
         }
     }
@@ -45,40 +52,16 @@ impl TokenFileError {
 
 /// The token in `path`, trimmed.
 pub(crate) fn read_token(path: &Path) -> Result<String, TokenFileError> {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(TokenFileError::Missing),
-        Err(err) => return Err(TokenFileError::Unreadable(err.to_string())),
-    };
-    let meta = file
-        .metadata()
-        .map_err(|err| TokenFileError::Unreadable(err.to_string()))?;
-    if !meta.is_file() {
-        return Err(TokenFileError::Unreadable("not a regular file".into()));
-    }
-    if !private_mode(&meta) {
-        return Err(TokenFileError::Insecure);
-    }
+    let file = crate::platform::open_secret_file(path).map_err(TokenFileError::File)?;
     let mut text = String::new();
     file.take(MAX_TOKEN_FILE_BYTES)
         .read_to_string(&mut text)
-        .map_err(|err| TokenFileError::Unreadable(err.to_string()))?;
+        .map_err(|err| TokenFileError::File(SecretFileError::Io(err.to_string())))?;
     let token = text.trim().to_string();
     if token.chars().count() < MIN_TOKEN_CHARS {
         return Err(TokenFileError::TooShort);
     }
     Ok(token)
-}
-
-#[cfg(unix)]
-fn private_mode(meta: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o077 == 0
-}
-
-#[cfg(not(unix))]
-fn private_mode(_meta: &std::fs::Metadata) -> bool {
-    true
 }
 
 /// Whether `presented` is `expected`, in time independent of where they
@@ -108,7 +91,8 @@ pub(crate) enum TokenWrite {
 
 /// Create the token file at `path` (a new random token), or replace its
 /// token when `rotate`. `private_dir` is a directory herdr owns (the
-/// default `<config dir>/sources`): tightened to 0700 on Unix.
+/// default `<config dir>/sources`): made 0700 on Unix. A symlink at `path`
+/// (dangling or not) is refused.
 pub(crate) fn write_token(
     path: &Path,
     rotate: bool,
@@ -119,17 +103,33 @@ pub(crate) fn write_token(
         .filter(|parent| !parent.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    create_private_dir(&parent)?;
+    crate::platform::create_secret_dir(&parent)?;
     if let Some(dir) = private_dir.filter(|dir| *dir == parent) {
-        tighten_dir(dir)?;
+        crate::platform::tighten_secret_dir(dir)?;
     }
-    let exists = path.exists();
-    if exists && !rotate {
+    let existing = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the token file is a symbolic link; point token_file at the real file",
+            ))
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the token file path is not a regular file",
+            ))
+        }
+        Ok(_) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+    if existing && !rotate {
         return Ok(TokenWrite::Kept);
     }
     let token = new_token()?;
-    if !exists {
-        match create_private_file(path) {
+    if !existing {
+        match crate::platform::create_secret_file(path) {
             Ok(mut file) => {
                 file.write_all(format!("{token}\n").as_bytes())?;
                 file.sync_all()?;
@@ -150,7 +150,7 @@ pub(crate) fn write_token(
     let tmp = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let result = (|| {
-        let mut file = create_private_file(&tmp)?;
+        let mut file = crate::platform::create_secret_file(&tmp)?;
         file.write_all(format!("{token}\n").as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&tmp, path)
@@ -161,89 +161,10 @@ pub(crate) fn write_token(
     result.map(|()| TokenWrite::Rotated)
 }
 
-#[cfg(unix)]
-fn create_private_dir(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    if dir.is_dir() {
-        return Ok(());
-    }
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-}
-
-#[cfg(not(unix))]
-fn create_private_dir(dir: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(dir)
-}
-
-#[cfg(unix)]
-fn tighten_dir(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(not(unix))]
-fn tighten_dir(_dir: &Path) -> io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn create_private_file(path: &Path) -> io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn create_private_file(path: &Path) -> io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-}
-
 /// A new token: [`TOKEN_BYTES`] random bytes as hex.
 fn new_token() -> io::Result<String> {
-    let bytes = random_bytes()?;
+    let bytes = crate::platform::random_secret_bytes::<TOKEN_BYTES>()?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
-#[cfg(unix)]
-fn random_bytes() -> io::Result<[u8; TOKEN_BYTES]> {
-    let mut bytes = [0u8; TOKEN_BYTES];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(bytes)
-}
-
-/// Without `/dev/urandom`: std's per-process random hash keys (seeded from
-/// the OS) mixed with the clock, a counter and the process id, through
-/// SHA-256.
-#[cfg(not(unix))]
-fn random_bytes() -> io::Result<[u8; TOKEN_BYTES]> {
-    use sha2::{Digest, Sha256};
-    use std::hash::{BuildHasher, Hasher};
-    let mut hasher = Sha256::new();
-    for round in 0u64..8 {
-        let mut keyed = std::collections::hash_map::RandomState::new().build_hasher();
-        keyed.write_u64(round);
-        keyed.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0),
-        );
-        keyed.write_u32(std::process::id());
-        hasher.update(keyed.finish().to_le_bytes());
-    }
-    let digest = hasher.finalize();
-    let mut bytes = [0u8; TOKEN_BYTES];
-    bytes.copy_from_slice(&digest[..TOKEN_BYTES]);
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -306,20 +227,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_group_readable_or_short_token_file_is_refused() {
+    fn a_group_readable_short_or_symlinked_token_file_is_refused() {
         use std::os::unix::fs::PermissionsExt;
         let root = temp_dir("insecure");
         let path = root.join("open.token");
         std::fs::write(&path, "a".repeat(64)).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(read_token(&path), Err(TokenFileError::Insecure));
+        assert_eq!(
+            read_token(&path),
+            Err(TokenFileError::File(SecretFileError::Insecure))
+        );
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(read_token(&path).unwrap(), "a".repeat(64));
         std::fs::write(&path, "short\n").unwrap();
         assert_eq!(read_token(&path), Err(TokenFileError::TooShort));
         assert_eq!(
             read_token(&root.join("none.token")),
-            Err(TokenFileError::Missing)
+            Err(TokenFileError::File(SecretFileError::Missing))
+        );
+        // A dangling symlink is neither kept nor written through.
+        let link = root.join("dangling.token");
+        std::os::unix::fs::symlink(root.join("elsewhere"), &link).unwrap();
+        assert!(write_token(&link, false, None).is_err());
+        assert!(write_token(&link, true, None).is_err());
+        assert!(!root.join("elsewhere").exists());
+        assert_eq!(
+            read_token(&link),
+            Err(TokenFileError::File(SecretFileError::Symlink))
         );
         let _ = std::fs::remove_dir_all(&root);
     }

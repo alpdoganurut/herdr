@@ -890,11 +890,11 @@ fn message_command() -> Command {
                 .arg(source())
                 .arg(option("to", "TARGET").required(true).help("One entry of the source's targets"))
                 .arg(flag("quiet").help("Store it for the agent's next prompt instead of typing it in (Claude agents)"))
-                .arg(option("data", "TEXT|@FILE|-").help("Attached content, shown quoted as untrusted data (at most 32 KiB)"))
+                .arg(option("data", "TEXT|@FILE|-").help("Attached content, shown quoted as untrusted data (at most 4 KiB)"))
                 .arg(path_option("text-file", "PATH|-").help("Read the text from a file, or - for stdin"))
                 .arg(token_file())
                 .arg(json())
-                .arg(Arg::new("text").value_name("TEXT").num_args(0..).help("The message (at most 8 KiB); - reads stdin")),
+                .arg(Arg::new("text").value_name("TEXT").num_args(0..).help("The message (at most 2 KiB); - reads stdin")),
         )
         .subcommand(
             Command::new("status")

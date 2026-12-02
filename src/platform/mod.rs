@@ -612,6 +612,12 @@ pub(crate) use unix_common::{
 };
 
 mod client_state;
+/// Fork (external sources): token files and their random bytes.
+mod secret_files;
+pub(crate) use secret_files::{
+    create_secret_dir, create_secret_file, open_secret_file, random_secret_bytes,
+    tighten_secret_dir, SecretFileError,
+};
 /// Fork: the coordinator relies on the public JSON API socket, confirmed on
 /// unix only so far.
 pub(crate) fn coordinator_supported() -> bool {
@@ -641,6 +647,44 @@ pub(crate) fn process_ancestry(pid: u32) -> Vec<u32> {
         }
     }
     chain
+}
+
+/// Fork (external sources): `pid` and every process above it, nearest
+/// first, only when the walk reaches the root (a parent of pid 1, launchd
+/// or init); `None` when a parent is unknown (a process gone, a platform
+/// that cannot walk parents), on a loop, or past 64 levels. A caller herdr
+/// cannot place is never taken as outside every pane.
+pub(crate) fn process_ancestry_to_root(pid: u32) -> Option<Vec<u32>> {
+    ancestry_to_root(pid, parent_pid)
+}
+
+/// [`process_ancestry_to_root`] over `parent`.
+pub(crate) fn ancestry_to_root(pid: u32, parent: impl Fn(u32) -> Option<u32>) -> Option<Vec<u32>> {
+    if pid <= 1 {
+        return None;
+    }
+    let mut chain = vec![pid];
+    let mut current = pid;
+    for _ in 0..64 {
+        match parent(current)? {
+            1 => return Some(chain),
+            next if next > 1 && !chain.contains(&next) => {
+                chain.push(next);
+                current = next;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Fork (external sources): whether process `pid` is a herdr process (its
+/// short name is `herdr`): a server, a client, or this CLI.
+pub(crate) fn process_is_herdr(pid: u32) -> bool {
+    process_comm_name(pid).is_some_and(|name| {
+        let name = name.trim();
+        name == "herdr" || name.eq_ignore_ascii_case("herdr.exe")
+    })
 }
 
 // Fork (stall attribution): what the perf watchdog reads about the machine
@@ -923,6 +967,31 @@ fn child_exit_classification_only_checkpoints_interruptions() {
     #[cfg(unix)]
     assert!(ChildExitReason::Handoff.requires_session_checkpoint());
     assert!(!ChildExitReason::WaitFailed.requires_session_checkpoint());
+}
+
+#[test]
+fn fork_ancestry_to_root_needs_a_complete_walk() {
+    let parents = |pid: u32| match pid {
+        30 => Some(20),
+        20 => Some(10),
+        10 => Some(1),
+        40 => Some(41),
+        41 => Some(40),
+        50 => None,
+        _ => None,
+    };
+    assert_eq!(ancestry_to_root(30, parents), Some(vec![30, 20, 10]));
+    // A parent herdr cannot see (gone, or a platform without parents).
+    assert_eq!(ancestry_to_root(50, parents), None);
+    // A loop, a deep chain, pid 1 itself.
+    assert_eq!(ancestry_to_root(40, parents), None);
+    assert_eq!(ancestry_to_root(1000, |pid| Some(pid + 1)), None);
+    assert_eq!(ancestry_to_root(1, parents), None);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let me = process_ancestry_to_root(std::process::id()).expect("the test walks to the root");
+        assert_eq!(me[0], std::process::id());
+    }
 }
 
 #[cfg(all(test, unix))]

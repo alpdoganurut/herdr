@@ -6642,7 +6642,7 @@
           "description": "`messages.send_external`: message an agent the source may reach.",
           "properties": {
             "data": {
-              "description": "Optional attached content (at most 32 KiB), shown quoted as\nuntrusted data.",
+              "description": "Optional attached content (at most 4 KiB), shown quoted as\nuntrusted data.",
               "type": [
                 "string",
                 "null"
@@ -6657,7 +6657,7 @@
               "type": "string"
             },
             "text": {
-              "description": "The message (at most 8 KiB).",
+              "description": "The message (at most 2 KiB).",
               "type": "string"
             },
             "to": {

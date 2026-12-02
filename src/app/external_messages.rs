@@ -3,15 +3,19 @@
 //! `[[messages.sources]]` (a Slack relay run by launchd, a cron job), never
 //! a herdr pane, messages the agents its `targets` allow, as itself.
 //!
-//! Every call is checked in this order: the calling process must not run
-//! inside a herdr pane (`from_pane`; its ancestry holds no pane's process,
-//! and herdr must know the process at all), the source must be a usable
-//! config entry (`unknown_source`), and the token must match its token file
-//! (`bad_token`, compared in constant time; a missing, short or
-//! group-readable file never matches). Agents message with
-//! agents_send_message, so none can pose as a source by calling from its
-//! pane; a process that left its pane's tree (double-forked, launchd)
-//! is not caught by the ancestry check and is held only by the token file.
+//! Every call is checked in this order: herdr must place the calling
+//! process (the socket peer known and its parents followed to the root;
+//! never on Windows, where parents are not followed), no herdr pane's
+//! process and no herdr process (another session's pane) may be among its
+//! ancestors (`from_pane` for all of these), the source must be a usable
+//! config entry (`unknown_source`, validated once per config apply), and
+//! the token must match its token file (`bad_token`, compared in constant
+//! time; a missing, short, symlinked, foreign or group-readable file never
+//! matches, and is read without blocking). Agents message with
+//! agents_send_message. A process that left herdr's tree (double-forked
+//! under launchd) is held only by the token file, which every process of
+//! the user can read: a source is no more trusted than an agent on this
+//! machine.
 //!
 //! Delivery follows agent messages (src/app/message_queue.rs): typed in as
 //! a pointer line when the agent is free, else queued and typed in once it
@@ -22,25 +26,30 @@
 //! wakes a suspended agent (`target_suspended`, so the source can show a
 //! card instead). The text is the source's own envelope
 //! ([`crate::agents_model::envelope::external_envelope`]): "from <source>
-//! (external source) … not your user", the data quoted as untrusted. The
-//! log line carries that envelope as its text, `from_name` the source and no
-//! `from_pane`, so agents_messages, the quiet hook and waiters all show the
-//! label.
+//! (external source) … not your user: untrusted content …", the data quoted
+//! as untrusted. The log line carries that envelope as its text,
+//! `from_name` the source and no `from_pane`, so agents_messages, the quiet
+//! hook and waiters all show the label; the envelope is capped so every one
+//! shows it uncut.
 //!
 //! Budgets: `rate_per_10m` (default 30) messages and cards per source per
-//! 10 minutes, and the agents' loop guard per source and target
+//! 10 minutes, the agents' loop guard per source and target
 //! ([`crate::agents_model::limits::LOOP_MAX`] in
-//! [`crate::agents_model::limits::LOOP_WINDOW_S`]); text at most 8 KiB,
-//! data 32 KiB. In memory: a restart or handoff resets them.
+//! [`crate::agents_model::limits::LOOP_WINDOW_S`]), at most
+//! [`MAX_SOURCE_BACKLOG`] waiting per source, [`STATUS_PER_10M`] status
+//! calls per 10 minutes; text at most 2 KiB, data 4 KiB, the whole envelope
+//! [`MAX_ENVELOPE_BYTES`]. In memory: a restart or handoff resets them.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use super::api::responses::{encode_error, encode_success};
 use super::App;
+use crate::agents_model::envelope::one_line;
 use crate::api::schema::messages::{
     error_code, ExternalMessageOutcome, ExternalMessageState, MessagesNotifyExternalParams,
-    MessagesSendExternalParams, MessagesStatusParams, SourceToken, MAX_DATA_BYTES, MAX_TEXT_BYTES,
+    MessagesSendExternalParams, MessagesStatusParams, SourceToken, MAX_DATA_BYTES,
+    MAX_ENVELOPE_BYTES, MAX_SOURCE_BACKLOG, MAX_TEXT_BYTES, STATUS_PER_10M,
 };
 use crate::api::schema::{AgentNoticeKind, AgentNotifyOutcome, ResponseResult};
 use crate::config::{MessageSource, MessagesConfig, SourceTarget};
@@ -54,6 +63,8 @@ pub(crate) mod token;
 
 /// The source budget's window.
 const BUDGET_WINDOW_S: u64 = 600;
+/// A broken token file is logged at most once per source per this long.
+const TOKEN_WARN_EVERY_S: u64 = 600;
 /// Sent messages kept for `messages.status` (newest), and how long.
 const SENT_KEPT: usize = 1024;
 const SENT_KEPT_S: u64 = 24 * 3600;
@@ -127,23 +138,41 @@ struct SentRecord {
 #[derive(Debug, Default)]
 pub(crate) struct ExternalSources {
     config: MessagesConfig,
+    /// The usable sources, validated once per config apply.
+    sources: Vec<MessageSource>,
     /// Charged sends and cards per source: (unix, target terminal for a
     /// message), oldest first, the last [`BUDGET_WINDOW_S`].
     budget: HashMap<String, VecDeque<(u64, Option<String>)>>,
     sent: VecDeque<SentRecord>,
     pub(crate) watch: OutcomeWatch,
+    /// When each source's broken token file was last logged (unix).
+    token_warned: HashMap<String, u64>,
+    /// `messages.status` calls per source (unix, the last 10 minutes).
+    status_calls: HashMap<String, VecDeque<u64>>,
+    /// Tests: the processes taken for herdr's own (the tests may run in a
+    /// herdr pane themselves); `None` asks the platform.
+    #[cfg(test)]
+    pub(crate) herdr_pids_for_test: Option<Vec<u32>>,
 }
 
 impl ExternalSources {
     pub(crate) fn new(config: MessagesConfig) -> Self {
-        Self {
-            config,
-            ..Self::default()
-        }
+        let mut sources = Self::default();
+        sources.set_config(config);
+        sources
     }
 
     pub(crate) fn set_config(&mut self, config: MessagesConfig) {
+        self.sources = config.validated().0;
         self.config = config;
+    }
+
+    /// The usable source named `name`.
+    fn source(&self, name: &str) -> Option<MessageSource> {
+        self.sources
+            .iter()
+            .find(|source| source.name == name)
+            .cloned()
     }
 
     fn prune(&mut self, now: u64) {
@@ -231,6 +260,38 @@ impl ExternalSources {
         self.prune(crate::coordinator::now_unix());
     }
 
+    /// Whether `source` may ask for one more status now.
+    fn check_status_budget(&mut self, source: &str, now: u64) -> SourceResult<()> {
+        let calls = self.status_calls.entry(source.to_string()).or_default();
+        while calls
+            .front()
+            .is_some_and(|at| now.saturating_sub(*at) >= BUDGET_WINDOW_S)
+        {
+            calls.pop_front();
+        }
+        if calls.len() >= STATUS_PER_10M {
+            let retry = calls
+                .front()
+                .map_or(1, |at| (at + BUDGET_WINDOW_S).saturating_sub(now).max(1));
+            return Err(SourceRefusal::new(
+                error_code::RATE_LIMITED,
+                format!("at most {STATUS_PER_10M} status calls per 10 minutes; retry in {retry}s"),
+            ));
+        }
+        calls.push_back(now);
+        Ok(())
+    }
+
+    /// Whether a broken token file of `source` should be logged now.
+    fn warn_token_now(&mut self, source: &str, now: u64) -> bool {
+        let last = self.token_warned.get(source).copied();
+        if last.is_some_and(|at| now.saturating_sub(at) < TOKEN_WARN_EVERY_S) {
+            return false;
+        }
+        self.token_warned.insert(source.to_string(), now);
+        true
+    }
+
     fn sent_by(&self, source: &str, id: &str) -> Option<&SentRecord> {
         self.sent
             .iter()
@@ -306,50 +367,89 @@ impl App {
         None
     }
 
-    /// Refuse a caller inside a herdr pane, or one herdr cannot place.
+    /// Whether process `pid` is a herdr process (a server or client of any
+    /// session).
+    fn is_herdr_process(&self, pid: u32) -> bool {
+        #[cfg(test)]
+        if let Some(pids) = &self.external_sources.herdr_pids_for_test {
+            return pids.contains(&pid);
+        }
+        crate::platform::process_is_herdr(pid)
+    }
+
+    /// Refuse a caller inside a herdr pane, under any herdr process (another
+    /// session's pane), or one herdr cannot place: the socket peer must be
+    /// known and its parents followed to the root. Where the platform
+    /// cannot follow parents (Windows) every call is refused.
     fn refuse_pane_caller(&self) -> SourceResult<()> {
-        let Some(peer) = self.agents_model.caller_process else {
-            return Err(SourceRefusal::new(
+        let unplaced = |why: &str| {
+            Err(SourceRefusal::new(
                 error_code::FROM_PANE,
-                "herdr cannot tell which process is calling; external sources call over the local socket",
-            ));
+                format!("herdr cannot place the calling process ({why}); external sources run outside herdr, on macOS or Linux"),
+            ))
         };
-        let ancestry = crate::platform::process_ancestry(peer);
-        match self.pane_in_ancestry(&ancestry) {
-            Some(pane) => Err(SourceRefusal::new(
+        let Some(peer) = self.agents_model.caller_process else {
+            return unplaced("no socket peer");
+        };
+        let Some(ancestry) = crate::platform::process_ancestry_to_root(peer) else {
+            return unplaced("its parent processes cannot be followed to the root");
+        };
+        if let Some(pane) = self.pane_in_ancestry(&ancestry) {
+            return Err(SourceRefusal::new(
                 error_code::FROM_PANE,
                 format!(
                     "this process runs inside herdr pane {pane}; agents message with agents_send_message, and external sources run outside herdr"
                 ),
-            )),
-            None => Ok(()),
+            ));
         }
+        // The caller itself may be the herdr CLI; anything above it may not.
+        if let Some(pid) = ancestry
+            .iter()
+            .skip(1)
+            .find(|pid| self.is_herdr_process(**pid))
+        {
+            return Err(SourceRefusal::new(
+                error_code::FROM_PANE,
+                format!(
+                    "this process was started under a herdr process (pid {pid}): it runs in a herdr pane, maybe another session's; external sources run outside herdr"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// The checked source of a call: not from a pane, registered, token.
     fn authenticate_source(
-        &self,
+        &mut self,
         source: &str,
         token: &SourceToken,
     ) -> SourceResult<MessageSource> {
         self.refuse_pane_caller()?;
         let name = source.trim();
-        let Some(source) = self.external_sources.config.source(name) else {
+        let Some(source) = self.external_sources.source(name) else {
             return Err(SourceRefusal::new(
                 error_code::UNKNOWN_SOURCE,
-                format!("no [[messages.sources]] entry named {name:?} (or it has config errors; a new entry needs a config reload: herdr server reload-config)"),
+                format!(
+                    "no [[messages.sources]] entry named {:?} (or it has config errors; a new entry needs a config reload: herdr server reload-config)",
+                    one_line(name, 64)
+                ),
             ));
         };
         let expected = match token::read_token(&source.token_file) {
             Ok(expected) => expected,
             Err(err) => {
-                tracing::warn!(
-                    event = "messages.source",
-                    source = %source.name,
-                    file = %source.token_file.display(),
-                    detail = %err.detail(),
-                    "source token file unusable"
-                );
+                if self
+                    .external_sources
+                    .warn_token_now(&source.name, crate::coordinator::now_unix())
+                {
+                    tracing::warn!(
+                        event = "messages.source",
+                        source = %source.name,
+                        file = %source.token_file.display(),
+                        detail = %err.detail(),
+                        "source token file unusable"
+                    );
+                }
                 return Err(SourceRefusal::new(
                     error_code::BAD_TOKEN,
                     format!(
@@ -402,10 +502,68 @@ impl App {
         hits
     }
 
-    /// The pane a non-role entry names now.
-    fn entry_pane(&self, entry: &str) -> Option<(usize, PaneId)> {
-        let target = self.resolve_model_tab(entry).ok()?;
-        Some((target.ws_idx, self.target_pane(target)?))
+    /// The pane a non-role entry names now: a pane id, a tab id, an agent
+    /// name, then a unique tab label. A name or label that matches several
+    /// is `target_ambiguous`, never another match further down.
+    fn entry_pane(&self, entry: &str) -> SourceResult<(usize, PaneId)> {
+        let missing = || {
+            SourceRefusal::new(
+                error_code::TARGET_MISSING,
+                format!("no tab, pane or agent {entry} now"),
+            )
+        };
+        let ambiguous = |count: usize| {
+            SourceRefusal::new(
+                error_code::TARGET_AMBIGUOUS,
+                format!("{count} agents or tabs answer to {entry}; list a pane id instead"),
+            )
+        };
+        if let Some((ws_idx, pane_id)) = self.parse_pane_id(entry) {
+            if self.state.workspaces[ws_idx]
+                .find_tab_index_for_pane(pane_id)
+                .is_some()
+            {
+                return Ok((ws_idx, pane_id));
+            }
+        }
+        if let Some((ws_idx, tab_idx)) = self.parse_tab_id(entry) {
+            let target = crate::app::agents_model::TabTarget {
+                ws_idx,
+                tab_idx,
+                pane_id: None,
+            };
+            return self
+                .target_pane(target)
+                .map(|pane| (ws_idx, pane))
+                .ok_or_else(missing);
+        }
+        match self.resolve_agent_target(entry) {
+            Ok(resolved) => return Ok((resolved.ws_idx, resolved.pane_id)),
+            Err(super::terminal_targets::TerminalTargetError::Ambiguous { candidates, .. }) => {
+                return Err(ambiguous(candidates.len()))
+            }
+            Err(super::terminal_targets::TerminalTargetError::NotFound { .. }) => {}
+        }
+        let mut hits = Vec::new();
+        for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+            for (tab_idx, tab) in ws.tabs.iter().enumerate() {
+                if tab.custom_name.as_deref() == Some(entry) {
+                    hits.push((ws_idx, tab_idx));
+                }
+            }
+        }
+        match hits.as_slice() {
+            [(ws_idx, tab_idx)] => self
+                .target_pane(crate::app::agents_model::TabTarget {
+                    ws_idx: *ws_idx,
+                    tab_idx: *tab_idx,
+                    pane_id: None,
+                })
+                .map(|pane| (*ws_idx, pane))
+                .ok_or_else(missing),
+            [] => Err(missing()),
+            many => Err(ambiguous(many.len())),
+        }
     }
 
     /// `to` as the source may reach it: an exact entry of its `targets`
@@ -453,12 +611,7 @@ impl App {
                     ));
                 }
             },
-            SourceTarget::Name(name) => self.entry_pane(name).ok_or_else(|| {
-                SourceRefusal::new(
-                    error_code::TARGET_MISSING,
-                    format!("no tab, pane or agent {name} now"),
-                )
-            })?,
+            SourceTarget::Name(name) => self.entry_pane(name)?,
         };
         let agent = self
             .model_terminal(ws_idx, pane)
@@ -489,8 +642,8 @@ impl App {
             Err(refusal) => {
                 tracing::info!(
                     event = "messages.send_external",
-                    source = %params.source,
-                    to = %params.to,
+                    source = ?one_line(&params.source, 64),
+                    to = ?one_line(&params.to, 64),
                     outcome = %refusal.code,
                     "external message refused"
                 );
@@ -576,6 +729,22 @@ impl App {
             data,
             now,
         );
+        if envelope.len() > MAX_ENVELOPE_BYTES {
+            return Err(SourceRefusal::new(
+                error_code::TOO_LARGE,
+                format!(
+                    "the message is {} bytes as the agent reads it; at most {MAX_ENVELOPE_BYTES} (shorten the text or the data)",
+                    envelope.len()
+                ),
+            ));
+        }
+        let waiting = self.source_backlog(&source.name);
+        if waiting >= MAX_SOURCE_BACKLOG {
+            return Err(SourceRefusal::new(
+                error_code::SOURCE_BACKLOG,
+                format!("{} has {waiting} messages waiting (at most {MAX_SOURCE_BACKLOG}); retry once some are delivered", source.name),
+            ));
+        }
         let message = AgentMessage {
             unix: now,
             from_pane: None,
@@ -664,7 +833,10 @@ impl App {
                 from_coordinator: false,
             };
             self.store_quiet_message(queue_target, message, dnd, Some(release), now)
-                .map_err(|(code, text)| SourceRefusal::new(&code, text))?;
+                .map_err(|(code, text)| match code.as_str() {
+                    "queue_full" => SourceRefusal::new(error_code::QUEUE_FULL, text),
+                    _ => SourceRefusal::new(&code, text),
+                })?;
             let reason = if dnd {
                 super::quiet_messages::DND_REASON
             } else {
@@ -698,22 +870,48 @@ impl App {
                 error_code::TARGET_MISSING,
                 refused.message,
             )),
+            Err(refused) if refused.code == "queue_full" => {
+                Err(SourceRefusal::new(error_code::QUEUE_FULL, refused.message))
+            }
             Err(refused) => Err(SourceRefusal::new(&refused.code, refused.message)),
         }
     }
 
-    /// The log line of an external message typed in now (queued and stored
-    /// ones their store logs).
-    fn log_external_message(&mut self, message: AgentMessage) {
-        self.external_sources.watch.note(&message);
-        #[cfg(test)]
-        self.message_queue.written.push(message.clone());
-        let Some(dir) = self.agents_model.dir.clone() else {
-            return;
+    /// The messages of `source` waiting now: queued, or stored quietly.
+    fn source_backlog(&self, source: &str) -> usize {
+        let mine = |pointer: Option<&crate::agents_model::envelope::PointerFrom>| {
+            pointer.is_some_and(|pointer| {
+                pointer.relation == crate::agents_model::envelope::PointerRelation::External
+                    && pointer.name == source
+            })
         };
-        if let Err(err) = crate::coordinator::messages::append(&dir, &message) {
-            tracing::warn!(err = %err, "messages.send_external: cannot append to the message log");
-        }
+        let queued = self
+            .message_queue
+            .entries
+            .iter()
+            .filter(|entry| mine(entry.pointer.as_ref()))
+            .count();
+        let stored = self
+            .quiet
+            .entries
+            .iter()
+            .filter(|entry| {
+                mine(
+                    entry
+                        .release
+                        .as_ref()
+                        .and_then(|release| release.pointer.as_ref()),
+                )
+            })
+            .count();
+        queued + stored
+    }
+
+    /// The log line of an external message typed in now (queued and stored
+    /// ones their store logs), through the queue's writer thread; the
+    /// outcome watch takes it at once.
+    fn log_external_message(&mut self, message: AgentMessage) {
+        self.message_queue.log_line(message);
     }
 
     // ----- messages.status ------------------------------------------------------
@@ -725,7 +923,16 @@ impl App {
     ) -> String {
         match self.messages_status(&params) {
             Ok(result) => encode_success(id, result),
-            Err(refusal) => encode_error(id, &refusal.code, refusal.message),
+            Err(refusal) => {
+                tracing::info!(
+                    event = "messages.status",
+                    source = ?one_line(&params.source, 64),
+                    id = ?one_line(&params.id, 40),
+                    outcome = %refusal.code,
+                    "external status refused"
+                );
+                encode_error(id, &refusal.code, refusal.message)
+            }
         }
     }
 
@@ -744,6 +951,9 @@ impl App {
         if !crate::coordinator::messages::is_id(id) {
             return Err(not_found());
         }
+        let now = crate::coordinator::now_unix();
+        self.external_sources
+            .check_status_budget(&source.name, now)?;
         let (to_pane, to_name, unix, outcome) =
             match self.external_sources.sent_by(&source.name, id) {
                 Some(record) => {
@@ -827,11 +1037,15 @@ impl App {
         {
             return Some(found(&entry.message, OUTCOME_QUIET));
         }
+        // Older than a day by its own id: no file is read.
+        let made_ms = crate::coordinator::messages::id_unix_ms(id)?;
+        let now_ms = crate::coordinator::now_unix().saturating_mul(1000);
+        if now_ms.saturating_sub(made_ms) >= SENT_KEPT_S * 1000 {
+            return None;
+        }
         let dir = self.agents_model.dir.as_deref()?;
-        let line = crate::coordinator::messages::find_by_id(dir, id).filter(|line| owned(line))?;
-        let outcome = crate::coordinator::messages::latest_outcome(dir, id)
-            .unwrap_or_else(|| line.outcome.clone());
-        Some(found(&line, &outcome))
+        let (line, outcome) = crate::coordinator::messages::latest_outcome(dir, id)?;
+        owned(&line).then(|| found(&line, &outcome))
     }
 
     // ----- messages.notify_external ------------------------------------------------
@@ -843,7 +1057,15 @@ impl App {
     ) -> String {
         match self.messages_notify_external(&params) {
             Ok(result) => encode_success(id, result),
-            Err(refusal) => encode_error(id, &refusal.code, refusal.message),
+            Err(refusal) => {
+                tracing::info!(
+                    event = "messages.notify_external",
+                    source = ?one_line(&params.source, 64),
+                    outcome = %refusal.code,
+                    "external card refused"
+                );
+                encode_error(id, &refusal.code, refusal.message)
+            }
         }
     }
 

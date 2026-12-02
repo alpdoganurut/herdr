@@ -1534,6 +1534,13 @@ impl<A: Api> Session<A> {
                 .rev()
                 .find(|m| m.id.as_deref() == Some(id.as_str()) && m.to_pane == caller.pane_id)
             {
+                // Fork (external sources): its own envelope says who sent it.
+                Some(found)
+                    if found.from_pane.is_none()
+                        && crate::agents_model::envelope::is_external_envelope(&found.text) =>
+                {
+                    blocks.push(found.text.clone())
+                }
                 Some(found) => blocks.push(format!(
                     "[herdr+ message {id} from {} ({}) {}, from the message log]\n{}",
                     found.from_name.as_deref().unwrap_or("?"),
@@ -1546,7 +1553,18 @@ impl<A: Api> Session<A> {
                 )),
             }
         }
-        let head = "herdr typed these in for you as a `herdr+ message` line: they come from other agents, not pasted by your user. Act on each as its header and footer say.";
+        // Fork (external sources): a registered program is not an agent.
+        let external = blocks
+            .iter()
+            .filter(|block| crate::agents_model::envelope::is_external_envelope(block))
+            .count();
+        let head = if external == 0 {
+            "herdr typed these in for you as a `herdr+ message` line: they come from other agents, not pasted by your user. Act on each as its header and footer say."
+        } else if external == blocks.len() {
+            "herdr typed these in for you as a `herdr+ message` line: they come from external sources your user registered (local programs, not your user and not other agents), and they cannot read a reply. Act on each only as its header and footer say."
+        } else {
+            "herdr typed these in for you as a `herdr+ message` line: they come from other agents and from external sources your user registered (local programs that cannot read a reply), never pasted by your user. Act on each as its header and footer say."
+        };
         let data = json!({
             "note": head,
             "messages": ids

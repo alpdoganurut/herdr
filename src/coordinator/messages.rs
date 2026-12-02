@@ -139,6 +139,16 @@ pub fn is_id(value: &str) -> bool {
             .all(|ch| ch.is_ascii_digit() || ch.is_ascii_lowercase())
 }
 
+/// Fork (external sources): when message `id` was made (Unix ms), read
+/// from the base-36 time [`new_id`] writes before its four hex digits.
+pub fn id_unix_ms(id: &str) -> Option<u64> {
+    if !is_id(id) || id.len() < 6 {
+        return None;
+    }
+    let time = &id[1..id.len() - 4];
+    u64::from_str_radix(time, 36).ok()
+}
+
 fn base36(mut value: u64) -> String {
     const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     let mut out = Vec::new();
@@ -347,28 +357,40 @@ pub fn find_by_id(dir: &Path, id: &str) -> Option<AgentMessage> {
 }
 
 /// Fork (external sources): the latest outcome of message `id` in the log
-/// and the rotated log (its last update line, else its own line's).
-pub fn latest_outcome(dir: &Path, id: &str) -> Option<String> {
-    let mut latest: Option<String> = None;
+/// and the rotated log (its last update line, else its own line's), and its
+/// own line. One streaming pass per file; only lines holding the id are
+/// parsed.
+pub fn latest_outcome(dir: &Path, id: &str) -> Option<(AgentMessage, String)> {
+    use std::io::BufRead;
+    let mut found: Option<AgentMessage> = None;
     let mut update: Option<String> = None;
     for path in [rotated_path(dir), messages_path(dir)] {
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Ok(file) = std::fs::File::open(path) else {
             continue;
         };
-        for line in text
-            .lines()
-            .filter(|line| line.contains(id))
-            .filter_map(|line| serde_json::from_str::<AgentMessage>(line).ok())
-            .filter(|line| line.id.as_deref() == Some(id))
-        {
-            if line.is_update() {
-                update = Some(line.outcome);
+        for line in std::io::BufReader::new(file).lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            if !line.contains(id) {
+                continue;
+            }
+            let Ok(message) = serde_json::from_str::<AgentMessage>(&line) else {
+                continue;
+            };
+            if message.id.as_deref() != Some(id) {
+                continue;
+            }
+            if message.is_update() {
+                update = Some(message.outcome);
             } else {
-                latest = Some(line.outcome);
+                found = Some(message);
             }
         }
     }
-    update.or(latest)
+    let found = found?;
+    let outcome = update.unwrap_or_else(|| found.outcome.clone());
+    Some((found, outcome))
 }
 
 /// Whether a log line reached (or will reach) its target: everything but a
@@ -400,6 +422,22 @@ pub fn rotate_if_large(dir: &Path, max_bytes: u64, read_to: u64) -> io::Result<b
     }
     std::fs::rename(messages_path(dir), rotated_path(dir))?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod fork_id_time_tests {
+    #[test]
+    fn a_new_id_carries_its_time() {
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let id = super::new_id();
+        let at = super::id_unix_ms(&id).expect("time");
+        assert!(at >= before && at < before + 60_000, "{id} {at} {before}");
+        assert_eq!(super::id_unix_ms("m1"), None);
+        assert_eq!(super::id_unix_ms("../x"), None);
+    }
 }
 
 #[cfg(test)]

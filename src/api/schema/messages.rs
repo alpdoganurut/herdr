@@ -49,8 +49,13 @@ pub mod error_code {
     /// The source's budget (messages and cards per 10 minutes), or the
     /// card limits; the message says when to retry.
     pub const RATE_LIMITED: &str = "rate_limited";
-    /// The text or data is over its cap.
+    /// The text, the data or the whole envelope is over its cap.
     pub const TOO_LARGE: &str = "too_large";
+    /// The source already has [`super::MAX_SOURCE_BACKLOG`] messages
+    /// waiting (queued or stored); retry once some are delivered.
+    pub const SOURCE_BACKLOG: &str = "source_backlog";
+    /// herdr's queue or the agent's quiet store is full.
+    pub const QUEUE_FULL: &str = "queue_full";
     /// A required field is empty.
     pub const INVALID_PARAMS: &str = "invalid_params";
     /// `messages.status`: no message with this id from this source.
@@ -58,9 +63,17 @@ pub mod error_code {
 }
 
 /// The longest text (bytes).
-pub const MAX_TEXT_BYTES: usize = 8 * 1024;
+pub const MAX_TEXT_BYTES: usize = 2 * 1024;
 /// The longest data (bytes).
-pub const MAX_DATA_BYTES: usize = 32 * 1024;
+pub const MAX_DATA_BYTES: usize = 4 * 1024;
+/// The longest whole envelope (header, text, data, footer) after cleaning:
+/// every reader shows it uncut (agents_messages answers at most 8 KiB, the
+/// quiet hook 16 000 characters).
+pub const MAX_ENVELOPE_BYTES: usize = 7_500;
+/// Messages of one source waiting at once (queued or stored).
+pub const MAX_SOURCE_BACKLOG: usize = 16;
+/// `messages.status` calls per source per 10 minutes.
+pub const STATUS_PER_10M: usize = 60;
 
 /// The source's token, never printed.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
@@ -82,9 +95,9 @@ pub struct MessagesSendExternalParams {
     pub token: SourceToken,
     /// One entry of the source's `targets`, exactly as configured.
     pub to: String,
-    /// The message (at most 8 KiB).
+    /// The message (at most 2 KiB).
     pub text: String,
-    /// Optional attached content (at most 32 KiB), shown quoted as
+    /// Optional attached content (at most 4 KiB), shown quoted as
     /// untrusted data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<String>,

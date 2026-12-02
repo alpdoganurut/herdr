@@ -194,7 +194,7 @@ A local program that is not a herdr pane (a Slack relay run by launchd, a cron j
 
 ```toml
 [[messages.sources]]
-name = "slack-relay"                       # lowercase a-z, 0-9, . _ -, at most 32
+name = "slack-relay"                       # lowercase a-z, 0-9, . _ -, at most 32; not herdr, coordinator, user, system, the-…
 targets = ["lead-3", "role:triage", "w11:p1D"]
 # token_file = "~/.config/herdr/sources/slack-relay.token"   # the default
 # rate_per_10m = 30
@@ -202,10 +202,10 @@ targets = ["lead-3", "role:triage", "w11:p1D"]
 
 | Feature | Default | Where to change | In Settings? |
 |---|---|---|---|
-| Registered sources | none | one `[[messages.sources]]` table each; a bad, duplicate or target-less entry is a config warning and answers `unknown_source` | No, config only |
-| What a source may message | required | `targets`: agent names, pane ids, tab ids or tab labels, and `role:<role>` (the one agent with that team role; several answer `target_ambiguous`). `--to` must be one entry exactly, else `target_not_allowed` | No, config only |
-| Its token | `<config dir>/sources/<name>.token` | `token_file = "~/path"`. `herdr message token <name>` creates it (mode 600, directory 700) and prints only the path; `--rotate` replaces the token. A missing, short or group-readable file answers `bad_token` | No, config only |
-| Its budget | 30 messages and cards per 10 minutes | `rate_per_10m = 1..300`; the agents' loop guard (30 to one agent in 10 minutes) holds on top | No, config only |
+| Registered sources | none | one `[[messages.sources]]` table each; a bad, reserved (`herdr`, `coordinator`, `user`, `system`, `the-…`, or containing `coordinator` or `user`), duplicate or target-less entry is a config warning and answers `unknown_source` | No, config only |
+| What a source may message | required | `targets`: agent names, pane ids, tab ids or tab labels, and `role:<role>` (the one agent with that team role). `--to` must be one entry exactly, else `target_not_allowed`; a name, label or role that matches several answers `target_ambiguous` | No, config only |
+| Its token | `<config dir>/sources/<name>.token` | `token_file = "~/path"`. `herdr message token <name>` creates it (mode 600, directory 700) and prints only the path; `--rotate` replaces the token. A missing, short, symlinked, foreign or group-readable file answers `bad_token` | No, config only |
+| Its budget | 30 messages and cards per 10 minutes | `rate_per_10m = 1..300`; on top: the agents' loop guard (30 to one agent in 10 minutes), 16 messages waiting at once (`source_backlog`), 60 status calls per 10 minutes | No, config only |
 
 The program runs, outside herdr (no `HERDR_*` environment needed; the socket is found from `HOME`):
 
@@ -216,7 +216,9 @@ herdr message status --as slack-relay --json m1abc2de3f      # queued | stored |
 herdr message notify --as slack-relay --title "Slack: incident in #ops" "lead-3 is suspended"
 ```
 
-A source added or changed in config.toml takes effect when the server reloads its config (`prefix+shift+r`, Settings, or `herdr server reload-config`); until then the running server answers `unknown_source`. The token file comes from `--token-file`, else `HERDR_SOURCE_TOKEN_FILE`, else the source's `token_file`. Calls from inside a herdr pane are refused (`from_pane`): agents use `agents_send_message`. Each error class has its own exit code (`herdr message --help`). Text is capped at 8 KiB and data at 32 KiB (`too_large`). The same methods are on the socket API: `messages.send_external`, `messages.status`, `messages.notify_external`.
+A source added or changed in config.toml takes effect when the server reloads its config (`prefix+shift+r`, Settings, or `herdr server reload-config`); until then the running server answers `unknown_source`. The token file comes from `--token-file`, else `HERDR_SOURCE_TOKEN_FILE`, else the source's `token_file`. Calls from inside a herdr pane are refused (`from_pane`): agents use `agents_send_message`. Each error class has its own exit code (`herdr message --help`). Text is capped at 2 KiB, data at 4 KiB and the whole message as the agent reads it at 7 500 bytes, so every reader shows it uncut (`too_large`).
+
+What a source is trusted with: the token file is mode 600, but every process running as you can read it, agents included, so a source is no more trusted than an agent on this machine; the header and footer tell the agent it is untrusted content, not your request. The `from_pane` check refuses a caller inside a herdr pane or under any herdr process (another session's too), and one whose parent processes herdr cannot follow to the root: on Windows that is every call, so external sources are macOS and Linux only for now. A process that left herdr's tree (double-forked under launchd) is held only by the token. On Windows the token file also gets no mode check and a weaker random source. The same methods are on the socket API: `messages.send_external`, `messages.status`, `messages.notify_external`.
 
 ### Handoff and compact (`[agents.handoff]`, Claude only)
 

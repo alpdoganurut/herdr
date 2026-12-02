@@ -64,8 +64,10 @@ fn setup_with(rate: Option<u32>) -> Fixture {
             rate_per_10m: rate,
         }],
     });
-    // A process outside every pane (no test pane runs it).
+    // A process outside every pane (no test pane runs it); the tests may
+    // themselves run in a herdr pane, so no ancestor counts as herdr's.
     app.agents_model.caller_process = Some(std::process::id());
+    app.external_sources.herdr_pids_for_test = Some(Vec::new());
     Fixture {
         app,
         token,
@@ -202,7 +204,7 @@ async fn fork_smoke_an_external_message_reaches_its_target_labelled_as_the_sourc
         )),
         "{envelope}"
     );
-    assert!(lines[0].ends_with("\u{2014} a program your user registered, not your user]"));
+    assert!(lines[0].ends_with(crate::agents_model::envelope::EXTERNAL_HEADER_TAIL));
     assert_eq!(&lines[1..4], ["```text", "deploy failed on main", "```"]);
     assert_eq!(
         lines[4],
@@ -271,6 +273,7 @@ async fn status_answers_only_the_source_that_sent_it() {
     token::write_token(&other, false, None).unwrap();
     let other_token = token::read_token(&other).unwrap();
     let mut config = fx.app.external_sources.config.clone();
+    let herdr_pids = fx.app.external_sources.herdr_pids_for_test.clone();
     config.sources.push(MessageSourceConfig {
         name: "cron".into(),
         targets: vec!["fixer".into()],
@@ -278,6 +281,7 @@ async fn status_answers_only_the_source_that_sent_it() {
         rate_per_10m: None,
     });
     fx.app.external_sources.set_config(config);
+    fx.app.external_sources.herdr_pids_for_test = herdr_pids;
     let foreign = call(
         &mut fx.app,
         Method::MessagesStatus(MessagesStatusParams {
@@ -610,4 +614,99 @@ async fn status_after_a_restart_reads_the_queue_and_the_log() {
     assert_eq!(state["result"]["state"], "delivered", "{state}");
     assert_eq!(state["result"]["outcome"], "confirmed");
     assert_eq!(code(&status(&mut fx, &forged_id)), "not_found");
+}
+
+#[tokio::test]
+async fn a_caller_under_any_herdr_process_is_refused() {
+    let mut fx = setup();
+    let ancestry = crate::platform::process_ancestry_to_root(std::process::id())
+        .expect("the test process walks to the root");
+    // Its parent stands in for another session's herdr server.
+    fx.app.external_sources.herdr_pids_for_test = Some(vec![ancestry[1]]);
+    let reply = send_to(&mut fx, "fixer", "hi");
+    assert_eq!(code(&reply), "from_pane", "{reply}");
+    assert!(reply["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("under a herdr process"));
+    // The caller itself may be the herdr CLI.
+    fx.app.external_sources.herdr_pids_for_test = Some(vec![std::process::id()]);
+    assert_ne!(code(&send_to(&mut fx, "fixer", "hi")), "from_pane");
+}
+
+#[tokio::test]
+async fn an_envelope_that_would_not_fit_a_reader_is_too_large() {
+    let mut fx = setup();
+    let _rx = ready_lead(&mut fx);
+    // Within the text and data caps, but cleaning grows it past the
+    // envelope cap (every framing look-alike line gets a wide bracket).
+    let mut big = params(&fx, "fixer", &"t".repeat(MAX_TEXT_BYTES));
+    big.data = Some("\n[herdr".repeat(MAX_DATA_BYTES / 7));
+    let reply = send(&mut fx, big);
+    assert_eq!(code(&reply), "too_large", "{reply}");
+    assert!(reply["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("as the agent reads it"));
+    // The largest plain message fits.
+    let mut most = params(&fx, "fixer", &"t".repeat(MAX_TEXT_BYTES));
+    most.data = Some("d".repeat(MAX_DATA_BYTES));
+    let reply = send(&mut fx, most);
+    assert_eq!(code(&reply), "ok", "{reply}");
+}
+
+#[tokio::test]
+async fn a_source_may_keep_only_so_many_messages_waiting() {
+    let mut fx = setup_with(Some(300));
+    let _rx = ready_lead(&mut fx);
+    let lead_pane = pane(&fx.app, 1, 1);
+    terminal_mut(&mut fx.app, lead_pane)
+        .set_detected_state(Some(crate::detect::Agent::Claude), AgentState::Working);
+    for n in 0..MAX_SOURCE_BACKLOG {
+        let reply = send_to(&mut fx, "fixer", &format!("n{n}"));
+        assert_eq!(reply["result"]["outcome"], "queued", "{n}: {reply}");
+    }
+    let reply = send_to(&mut fx, "fixer", "one more");
+    assert_eq!(code(&reply), "source_backlog", "{reply}");
+}
+
+#[tokio::test]
+async fn an_ambiguous_label_is_ambiguous_not_missing() {
+    let mut fx = setup();
+    let _rx = ready_lead(&mut fx);
+    // A second tab labelled `fixer` elsewhere.
+    fx.app.state.workspaces[2].test_add_tab(Some("fixer"));
+    fx.app.state.ensure_test_terminals();
+    let reply = send_to(&mut fx, "fixer", "hi");
+    assert_eq!(code(&reply), "target_ambiguous", "{reply}");
+}
+
+#[tokio::test]
+async fn status_calls_are_budgeted_per_source() {
+    let mut fx = setup();
+    for _ in 0..STATUS_PER_10M {
+        assert_eq!(code(&status(&mut fx, "m0nope0000")), "not_found");
+    }
+    assert_eq!(code(&status(&mut fx, "m0nope0000")), "rate_limited");
+}
+
+#[tokio::test]
+async fn quiet_external_messages_get_their_own_quiet_header() {
+    let mut fx = setup();
+    let _rx = ready_lead(&mut fx);
+    let mut quiet = params(&fx, "fixer", "fyi");
+    quiet.quiet = true;
+    let reply = send(&mut fx, quiet);
+    let id = reply["result"]["id"].as_str().unwrap().to_string();
+    let stored = fx
+        .app
+        .quiet
+        .entries
+        .iter()
+        .find(|entry| entry.id() == id)
+        .expect("stored");
+    let (context, _) = crate::app::quiet_messages::quiet_context(&[stored], 8, 8_000);
+    assert!(context.starts_with(crate::app::quiet_messages::QUIET_HEADER_EXTERNAL));
+    assert!(!context.contains("from other agents"));
+    assert!(!context.contains("reply_to"));
 }

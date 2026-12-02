@@ -717,11 +717,11 @@ footer{max-width:1180px;margin:0 auto;padding:2rem 1.25rem 3rem;border-top:1px s
   </div>
 
   <h4>External message sources · <code>[[messages.sources]]</code></h4>
-  <p class="lede" style="margin-bottom:.9rem">A local program that is not a herdr pane (a Slack relay run by launchd, a cron job) messages agents as itself: <code>herdr message send --as slack-relay --to role:triage "…"</code>, run outside herdr. Agents see <code>from slack-relay (external source)</code>, never you; data is quoted as untrusted content. Typed in when the agent is free, else queued for 2 h; never urgent, never pasted, never a wake-up (a suspended agent answers <code>target_suspended</code>: send a card with <code>herdr message notify</code>). Calls from a herdr pane answer <code>from_pane</code>.</p>
+  <p class="lede" style="margin-bottom:.9rem">A local program that is not a herdr pane (a Slack relay run by launchd, a cron job) messages agents as itself: <code>herdr message send --as slack-relay --to role:triage "…"</code>, run outside herdr. Agents see <code>from slack-relay (external source)</code>, never you; data is quoted as untrusted content. Typed in when the agent is free, else queued for 2 h; never urgent, never pasted, never a wake-up (a suspended agent answers <code>target_suspended</code>: send a card with <code>herdr message notify</code>). Calls from a herdr pane or under any herdr process answer <code>from_pane</code>, and so does every call on Windows. Any process running as you, agents included, can read the token: a source is no more trusted than an agent.</p>
   <div class="rows">
     <div class="row head"><span>Feature</span><span>Default</span><span>Where to change</span><span>In Settings?</span></div>
     <div class="row">
-      <div class="f"><h3>Registered sources</h3><p><code>name</code>: lowercase a-z, 0-9, <code>.</code> <code>_</code> <code>-</code>, at most 32.</p></div>
+      <div class="f"><h3>Registered sources</h3><p><code>name</code>: lowercase a-z, 0-9, <code>.</code> <code>_</code> <code>-</code>, at most 32; not <code>herdr</code>, <code>coordinator</code>, <code>user</code>, <code>system</code>, <code>the-…</code>.</p></div>
       <div class="d"><span class="pill off">none</span></div>
       <div class="k"><code>[[messages.sources]] name = "slack-relay"</code><small>a bad, duplicate or target-less entry is a warning and answers <code>unknown_source</code></small></div>
       <div class="s"><span class="badge cfg">config only</span></div>
@@ -739,7 +739,7 @@ footer{max-width:1180px;margin:0 auto;padding:2rem 1.25rem 3rem;border-top:1px s
       <div class="s"><span class="badge cfg">config only</span></div>
     </div>
     <div class="row">
-      <div class="f"><h3>Its budget</h3><p>Messages and cards per 10 minutes; the loop guard holds on top.</p></div>
+      <div class="f"><h3>Its budget</h3><p>Messages and cards per 10 minutes; on top the loop guard, 16 waiting at once, 60 status calls per 10 minutes. Text 2 KiB, data 4 KiB.</p></div>
       <div class="d"><span class="pill val">30</span></div>
       <div class="k"><code>rate_per_10m = 1..300</code></div>
       <div class="s"><span class="badge cfg">config only</span></div>

@@ -1766,6 +1766,8 @@ async fn fork_smoke_an_external_source_inside_a_pane_is_refused_by_its_process()
                 rate_per_10m: None,
             }],
         });
+    // The test may run in a herdr pane itself: no ancestor is herdr's here.
+    server.app.external_sources.herdr_pids_for_test = Some(Vec::new());
     let send = |server: &mut HeadlessServer, peer: Option<u32>, token: &str| {
         api_from(
             server,

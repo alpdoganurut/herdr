@@ -434,6 +434,12 @@ impl MessageQueue {
         }
     }
 
+    /// Fork (external sources): a log line through the queue's writer
+    /// thread (an external message typed in now), never on the loop.
+    pub(crate) fn log_line(&mut self, line: AgentMessage) {
+        self.log(line);
+    }
+
     fn log(&mut self, line: AgentMessage) {
         // Fork (external sources): `messages.status` follows its messages.
         self.outcome_watch.note(&line);
