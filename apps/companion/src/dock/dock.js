@@ -703,6 +703,12 @@ class DockController {
     if (this.carryTimer.unref) this.carryTimer.unref();
   }
 
+  // The user focused a companion window during the grace (the floating window back after
+  // docking ended): the keyboard is where they put it, no take, no return.
+  userFocused() {
+    if (this.carry.until) this.dropKeyboard();
+  }
+
   // Another app came to the front during the grace: no take, no return.
   dropKeyboard() {
     this.carry.drop();

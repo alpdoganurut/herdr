@@ -657,6 +657,8 @@ class Companion {
   onWindowFocus() {
     this.focusDialog();
     if (Date.now() < this.selfRaiseUntil) return;
+    // the user chose this window: a keyboard carry waiting in the dock gives way
+    if (this.dock) this.dock.userFocused();
     const g = this.shownGroup();
     const e = this.activeEntry(g);
     if (!e) return;

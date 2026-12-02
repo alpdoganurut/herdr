@@ -914,6 +914,37 @@ test('a hide in the gap, then docking ends: the carry survives the second hide',
   r.ctl.stop();
 });
 
+test('the user focuses the restored floating window during the leave grace: no return', (t) => {
+  const r = keyboardRig(t, { holds: { dock: true } });
+  r.step(r.covering);
+  r.calls.length = 0;
+  r.step(r.none); // Browser view to none: the floating window comes back
+  r.holds.dock = false;
+  r.tick(LEAVE_GRACE_MS - 50);
+  r.ctl.userFocused(); // the user clicks it
+  assert.equal(r.ctl.debug().keyboard.last, 'dropped');
+  r.tick(KEYBOARD_GRACE_MS * 2);
+  assert.deepEqual(r.calls, ['hide', 'leave'], 'no return');
+  r.step(r.covering);
+  assert.deepEqual(r.calls, ['hide', 'leave', 'enter', 'show inactive'], 'and no take');
+  r.ctl.userFocused(); // nothing waiting: nothing changes
+  assert.equal(r.ctl.debug().keyboard.last, 'inactive');
+  r.ctl.stop();
+});
+
+test('the user focuses a window during the kind change: the dock comes back without taking it', (t) => {
+  const r = keyboardRig(t, { holds: { dock: true } });
+  r.step(r.covering);
+  r.calls.length = 0;
+  r.step(r.gap);
+  r.holds.dock = false;
+  r.ctl.userFocused();
+  r.step(r.covering);
+  r.tick(KEYBOARD_GRACE_MS * 2);
+  assert.deepEqual(r.calls, ['hide', 'show inactive']);
+  r.ctl.stop();
+});
+
 test('another app activated during the grace: no take, no return', (t) => {
   const r = keyboardRig(t, { holds: { dock: true } });
   r.step(r.covering);
