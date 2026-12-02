@@ -468,12 +468,27 @@ pub fn strip_controls(value: &str) -> String {
     {
         return value.to_string();
     }
-    value
+    let chars: Vec<char> = value
         .replace("\r\n", "\n")
         .replace(['\r', '\u{2028}', '\u{2029}'], "\n")
         .chars()
-        .filter(|ch| !dropped(*ch))
-        .collect()
+        .collect();
+    let mut out = String::with_capacity(chars.len());
+    for (i, &ch) in chars.iter().enumerate() {
+        if !dropped(ch) || (ch == '\u{200D}' && joins_non_ascii(&chars, i)) {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Fork: a zero-width joiner between two non-ASCII characters (emoji
+/// sequences, Indic scripts) is kept; next to ASCII (where herdr's framing
+/// lives) it is dropped like the other format characters.
+fn joins_non_ascii(chars: &[char], i: usize) -> bool {
+    let before = i.checked_sub(1).and_then(|j| chars.get(j));
+    let after = chars.get(i + 1);
+    matches!((before, after), (Some(b), Some(a)) if !b.is_ascii() && !a.is_ascii() && !is_format(*b) && !is_format(*a))
 }
 
 /// Fork: Unicode format characters (category Cf: zero-width characters,
@@ -828,6 +843,9 @@ mod tests {
         assert_eq!(strip_controls("[\u{200D}herdr"), "[herdr");
         assert_eq!(message_text("[\u{200D}herdr+ x"), "\u{ff3b}herdr+ x");
         assert_eq!(strip_controls("plain é ✓"), "plain é ✓");
+        // emoji sequences keep their joiner
+        assert_eq!(strip_controls("👩\u{200D}💻 ok"), "👩\u{200D}💻 ok");
+        assert_eq!(strip_controls("a\u{200D}👩"), "a👩");
     }
 
     #[test]
