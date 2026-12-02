@@ -373,7 +373,85 @@ function orderFrontTerminal({ pid, rank, onscreen }, done) {
   });
 }
 
+// The keyboard across a moment without a dock. The browser key pressed in the dock changes
+// the placement's kind (docked to Browser view), and herdr publishes a changed kind hidden
+// first: the dock hides and comes back. Hidden while it held the keyboard, the companion
+// stays the active app with no window to type into; so the dock that comes back within
+// KEYBOARD_GRACE_MS takes the keyboard again, and when none comes back (the browser went
+// away) the keyboard goes back to the terminal. The same when the floating window had the
+// keyboard and the dock takes over. Another app activated meanwhile: neither.
+// herdr's hidden-first kind lasts until its next frame (tens of ms); a first dock waits for
+// the window probe and the terminal's settings (about 100 ms).
+const KEYBOARD_GRACE_MS = 800;
+// Docking ended (the browser closed from its page): nothing is expected back, so the
+// keyboard goes back to the terminal sooner.
+const LEAVE_GRACE_MS = 250;
+// The browser key pressed in a window says it has the keyboard this long, until the window
+// loses it (KeyboardMark): herdr's answer hides the dock well within it.
+const KEY_HOLD_MS = 2000;
+
+// Which companion window ('dock' or 'win', the floating one) the browser key was last
+// pressed in: it has the keyboard until it blurs or KEY_HOLD_MS passed. Headless (no focus
+// events) this is the only sign of the keyboard.
+class KeyboardMark {
+  constructor() {
+    this.which = null;
+    this.at = 0;
+  }
+
+  mark(which, now) {
+    this.which = which;
+    this.at = now;
+  }
+
+  // `which` lost the keyboard (its window blurred).
+  blur(which) {
+    if (this.which === which) this.which = null;
+  }
+
+  holds(which, now) {
+    return this.which === which && now - this.at < KEY_HOLD_MS;
+  }
+}
+
+class KeyboardCarry {
+  constructor() {
+    this.until = 0; // the grace's end (0: none)
+  }
+
+  // A window that held the keyboard hid (`held`): the grace starts. A hide that did not hold
+  // it (the same placement change can hide twice) keeps a grace already running.
+  hid(held, now, grace = KEYBOARD_GRACE_MS) {
+    if (held) this.until = now + grace;
+  }
+
+  armed(now) {
+    return this.until > 0 && now < this.until;
+  }
+
+  // The dock shows: whether it takes the keyboard (once).
+  take(now) {
+    const yes = this.armed(now);
+    this.until = 0;
+    return yes;
+  }
+
+  // The grace ran out with nothing shown: whether the keyboard goes back (once).
+  expire(now) {
+    const yes = this.until > 0 && now >= this.until;
+    if (yes) this.until = 0;
+    return yes;
+  }
+
+  drop() {
+    this.until = 0;
+  }
+}
+
 // The Electron side. `host` is the companion (main.js): views, windows, strip, groups.
+// Optional host callbacks for the keyboard (KeyboardCarry): `holdsKeyboard(which)` ('dock' or
+// 'win', the floating window): whether it has the user's keyboard; `dockTakesKeyboard(win)`;
+// `returnKeyboard()`.
 class DockController {
   // `readSettings(pid, fake, done)`: the terminal's settings (tests replace it).
   // `readFront(done)`: the frontmost app's pid (tests replace it).
@@ -424,6 +502,12 @@ class DockController {
     this.settleTimer = null;
     this.accessory = false;
     this.level = 'normal'; // the dock window's level (decide().level)
+    this.selfPid = selfPid;
+    this.carry = new KeyboardCarry();
+    this.carryTimer = null;
+    // the keyboard carry for the test hook: the last outcome ('take', 'inactive', 'return' or
+    // 'dropped'), the counts, when a window that held it last hid and how long until a take
+    this.keyboard = { last: null, taken: 0, returned: 0, heldAt: 0, gapMs: null };
     this.frontSub = null;
     // The frontmost app, the moment it changes (no permission needed).
     const prefs = electron.systemPreferences;
@@ -453,6 +537,8 @@ class DockController {
   // Another app is frontmost (`pid`): the dock's level follows at once.
   onFront(pid) {
     if (this.stopped || !pid) return;
+    // the user went to another app (the terminal) meanwhile: the keyboard is theirs to place
+    if (pid !== this.selfPid && this.carry.until) this.dropKeyboard();
     this.core.setFront(pid, Date.now());
     this.apply();
   }
@@ -571,15 +657,62 @@ class DockController {
       const first = !this.shown;
       if (first) {
         this.shown = true;
-        if (!this.headless) win.showInactive();
+        // the keyboard it held before a moment hidden (KeyboardCarry); else not the keyboard
+        const take = this.carry.take(now);
+        this.clearCarryTimer();
+        this.keyboard.last = take ? 'take' : 'inactive';
+        if (take) {
+          this.keyboard.taken += 1;
+          this.keyboard.gapMs = now - this.keyboard.heldAt;
+        }
+        if (take && this.host.dockTakesKeyboard) this.host.dockTakesKeyboard(win);
+        else if (!this.headless) win.showInactive();
         this.noteDockWid(win);
       }
       // back at the normal level: at its front, so directly above the terminal again at once
       if (d.level === 'normal' && (first || dropped || d.raise)) this.raise(win);
     } else if (this.shown) {
+      // no placement shown (herdr's changed kind comes hidden first): it may come back
+      const held = !d.target && this.holds('dock');
       this.shown = false;
       if (!this.headless) win.hide();
+      this.hidKeyboard(held, now);
     }
+  }
+
+  // Whether `which` ('dock' or 'win') has the user's keyboard (the host knows; none: no).
+  holds(which) {
+    return !!(this.host.holdsKeyboard && this.host.holdsKeyboard(which));
+  }
+
+  // A window hid (`held`: it had the keyboard): the grace runs; a dock shown within it takes
+  // the keyboard (apply), else it goes back to the terminal.
+  hidKeyboard(held, now, grace = KEYBOARD_GRACE_MS) {
+    if (!held) return;
+    this.carry.hid(true, now, grace);
+    this.keyboard.heldAt = now;
+    this.clearCarryTimer();
+    this.carryTimer = setTimeout(() => {
+      this.carryTimer = null;
+      if (this.stopped || (this.docked && this.shown)) return;
+      if (!this.carry.expire(Date.now())) return;
+      this.keyboard.last = 'return';
+      this.keyboard.returned += 1;
+      if (this.host.returnKeyboard) this.host.returnKeyboard();
+    }, grace);
+    if (this.carryTimer.unref) this.carryTimer.unref();
+  }
+
+  // Another app came to the front during the grace: no take, no return.
+  dropKeyboard() {
+    this.carry.drop();
+    this.clearCarryTimer();
+    this.keyboard.last = 'dropped';
+  }
+
+  clearCarryTimer() {
+    clearTimeout(this.carryTimer);
+    this.carryTimer = null;
   }
 
   // The dock window's level ('raised' or 'normal'); whether it changed. A level change can
@@ -628,6 +761,9 @@ class DockController {
   }
 
   enter() {
+    // the floating window hides for the dock: its keyboard goes to the dock (asked first:
+    // leaving the Dock below may take the window's focus)
+    const held = this.holds('win');
     this.docked = true;
     clearTimeout(this.policyTimer);
     this.log('dock: docked mode');
@@ -643,9 +779,11 @@ class DockController {
       });
     }
     this.host.enterDocked();
+    this.hidKeyboard(held, Date.now());
   }
 
   leave() {
+    const held = this.shown && this.holds('dock');
     this.docked = false;
     this.shown = false;
     this.core.bound = null;
@@ -655,6 +793,8 @@ class DockController {
     if (win) this.setLevel(win, 'normal');
     if (win && !this.headless) win.hide();
     this.host.leaveDocked();
+    // the browser went away with the keyboard in it (a dock that comes back takes it again)
+    this.hidKeyboard(held, Date.now(), LEAVE_GRACE_MS);
     clearTimeout(this.policyTimer);
     this.policyTimer = setTimeout(() => {
       if (this.docked || !this.accessory) return;
@@ -679,11 +819,13 @@ class DockController {
       level: this.level,
       front: this.core.front,
       paired: { for: this.core.pairedFor, at: this.core.pairAt, off: this.core.pairOff, missed: this.core.pairMissed },
+      keyboard: { ...this.keyboard, carrying: this.carry.armed(Date.now()) },
     };
   }
 
   stop() {
     this.stopped = true;
+    this.clearCarryTimer();
     clearTimeout(this.settleTimer);
     clearTimeout(this.policyTimer);
     for (const entry of this.configs.values()) clearTimeout(entry.timer);
@@ -697,4 +839,4 @@ class DockController {
   }
 }
 
-module.exports = { RAISED, DockCore, DockController, SETTLE_MS, RESETTLE_MS, FRONT_SETTLE_MS, PAIR_MS, NO_WINDOW, NOT_MAC, CONFIG_PENDING, CONFIG_FOLLOW_MS, FRONT_TIMEOUT_MS, geometryKey, activatedPid, pairStatus };
+module.exports = { RAISED, DockCore, DockController, KeyboardCarry, KeyboardMark, KEYBOARD_GRACE_MS, LEAVE_GRACE_MS, KEY_HOLD_MS, SETTLE_MS, RESETTLE_MS, FRONT_SETTLE_MS, PAIR_MS, NO_WINDOW, NOT_MAC, CONFIG_PENDING, CONFIG_FOLLOW_MS, FRONT_TIMEOUT_MS, geometryKey, activatedPid, pairStatus };

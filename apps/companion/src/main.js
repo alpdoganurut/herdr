@@ -14,7 +14,7 @@ const { resolveSocketPath, serialized } = require('./herdr-api.js');
 const { parseManaged, registerFields, startupWindow, watchdogFor, onQuitSignals, quitOnce } = require('./managed.js');
 const { PlacementFeed, anyDockPlacement } = require('./dock/placements.js');
 const { WindowProbe } = require('./dock/window-probe.js');
-const { DockController, RAISED } = require('./dock/dock.js');
+const { DockController, KeyboardMark, RAISED } = require('./dock/dock.js');
 const { sessionCounts, sessionMenuItems } = require('./info.js');
 const { pageMenuItems, pageMenuActions } = require('./context-menu.js');
 const bar = require('./ui/bar-model.js');
@@ -188,6 +188,7 @@ class Companion {
     this.refreshSerial = serialized(() => this.readHostState(), (e) => log('host_state apply failed', e.message));
     this.focusTimer = null;
     this.selfRaiseUntil = 0; // window focus events before this are our own raise
+    this.keyMark = new KeyboardMark(); // the window the browser key was last pressed in
     this.views = new ViewManager({
       log,
       onNav: (id, patch) => this.onNav(id, patch),
@@ -295,6 +296,7 @@ class Companion {
     nativeTheme.on('updated', onTheme);
     this.win.on('closed', () => nativeTheme.removeListener('updated', onTheme));
     this.win.on('focus', () => this.onWindowFocus());
+    this.win.on('blur', () => this.keyMark.blur('win'));
     // the floating bar (the window's own page): the companion's keys, like a page's
     this.win.webContents.on('before-input-event', (e, input) => {
       if (this.appKey(input)) e.preventDefault();
@@ -779,7 +781,10 @@ class Companion {
       if (Date.now() >= this.selfRaiseUntil) this.pulseBar();
     });
     // The keyboard went elsewhere (a click into the terminal): the dock's level and order again.
-    win.on('blur', () => this.dock && this.dock.onBlur());
+    win.on('blur', () => {
+      this.keyMark.blur('dock');
+      if (this.dock) this.dock.onBlur();
+    });
     win.on('closed', () => {
       if (this.dockWin === win) this.dockWin = null;
       if (this.dockBar === barView) this.dockBar = null;
@@ -853,7 +858,9 @@ class Companion {
   appKey(input) {
     if (!input || input.type !== 'keyDown') return false;
     if (keys.isCycleKey(this.viewCycleKeys, input)) {
-      // a held key steps once (herdr drops its autorepeat too)
+      // a held key steps once (herdr drops its autorepeat too); the window it was pressed in
+      // has the keyboard (holdsKeyboard)
+      this.keyMark.mark(this.docked ? 'dock' : 'win', Date.now());
       if (!input.isAutoRepeat) this.cycleView();
       return true;
     }
@@ -934,17 +941,42 @@ class Companion {
   }
 
   // The keyboard back to the terminal: hiding the app activates the one before it (the
-  // terminal); the dock comes back over it without taking the keyboard.
+  // terminal); the dock (or the floating window, after docking ended) comes back over it
+  // without taking the keyboard.
   returnKeyboard() {
     if (HEADLESS || process.platform !== 'darwin') return;
+    const floating = !this.docked && !!this.win && this.win.isVisible();
     app.hide();
     setTimeout(() => {
       const win = this.dockWindow();
-      if (win && this.dock && this.dock.shown) {
+      if (this.docked && win && this.dock && this.dock.shown) {
         win.showInactive();
         this.dock.raise(win);
-      }
+      } else if (floating && !this.docked && this.win) this.win.showInactive();
     }, 60);
+  }
+
+  // dock.js (its keyboard carry): whether the dock ('dock') or the floating window ('win') has
+  // the user's keyboard: it is the key window, or the browser key was just pressed in it.
+  // A window the companion raised itself for an agent never counts.
+  holdsKeyboard(which) {
+    const win = which === 'dock' ? this.dockWindow() : this.win;
+    if (!win) return false;
+    const now = Date.now();
+    if (this.keyMark.holds(which, now)) return true;
+    return !HEADLESS && now >= this.selfRaiseUntil && win.isVisible() && win.isFocused();
+  }
+
+  // dock.js: the dock comes back after a moment hidden that took the keyboard from it: shown
+  // with the keyboard, in its page (or the dialog card: the window's focus gives it that).
+  dockTakesKeyboard(win) {
+    if (HEADLESS) return;
+    win.show();
+    win.focus();
+    if (this.dialogShown) return;
+    const e = this.activeEntry();
+    const wc = e ? this.views.wcOf(e.view_id) : null;
+    if (wc && !wc.isDestroyed()) wc.focus();
   }
 
   async openEntry(tabId, spec, { background = true } = {}) {

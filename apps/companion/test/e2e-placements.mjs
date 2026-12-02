@@ -290,8 +290,20 @@ if (covering) {
     // herdr's cycle key pressed in the companion (browser.view_cycle, the lease's
     // view_cycle_keys): herdr's client steps like ctrl+shift+b in its terminal
     const cycleKey = (surface) => ctl('send_key', { surface, keyCode: 'B', modifiers: ['control', 'shift'] });
+    // the keyboard across the cycle (dock.js KeyboardCarry): headless, only the key pressed
+    // in the companion says it has the keyboard, so the clicks above carried nothing
+    const kb = async () => ((await debug()) || {}).keyboard || {};
+    const kb0 = await kb();
+    check('expand and restore by click (no keyboard headless): the dock came back without it', kb0.taken === 0 && kb0.returned === 0, kb0);
     check('send_key reaches the docked bar', ((await cycleKey('dock')) || {}).ok === true);
     check("ctrl+shift+b in the docked companion: herdr's client turns the tab to Browser view", (await waitFor(async () => ((await kindNow()) === 'full') || null, 10000)) === true, await debug().catch((e) => e.message));
+    // herdr publishes a changed kind hidden until its frame makes room; the poll may only see
+    // the shown one (then the dock never hid and kept its keyboard)
+    const kb1 = await kb();
+    const took = kb1.heldAt ? await waitFor(async () => ((await kb()).taken === 1 ? kb() : null), 5000) : null;
+    check('a dock hidden for the changed kind comes back with the keyboard (or never hid)', kb1.heldAt ? !!took && took.last === 'take' : kb1.taken === 0 && kb1.returned === 0, took || kb1);
+    console.log(kb1.heldAt ? `    (hidden ${took && took.gapMs} ms between the kinds)` : '    (the dock never hid between the kinds)');
+    const taken1 = kb1.heldAt ? 1 : 0;
     await waitFor(() => dockBar.evaluate(() => document.getElementById('expand').dataset.action === 'restore' || null), 5000);
     await cycleKey('dock');
     const none = await waitFor(async () => {
@@ -299,8 +311,12 @@ if (covering) {
       return d && !d.docked ? d : null;
     }, 15000);
     check('again: neither docked nor Browser view (the companion leaves docked mode)', !!none, await debug().catch((e) => e.message));
+    const back = await waitFor(async () => ((await kb()).returned === 1 ? kb() : null), 5000);
+    check('no dock came back: the keyboard went back to the terminal, once', !!back && back.last === 'return' && back.taken === taken1, back || (await kb()));
     await cycleKey('bar');
     check("in the floating window: herdr's client (the one in front, no placement) docks the tab again", (await waitFor(async () => ((await kindNow()) === 'side') || null, 15000)) === true, await debug().catch((e) => e.message));
+    const docked2 = await waitFor(async () => ((await kb()).taken === taken1 + 1 ? kb() : null), 5000);
+    check('the floating window had the keyboard: the dock takes it', !!docked2 && docked2.last === 'take' && docked2.returned === 1, docked2 || (await kb()));
   }
   if (pg && pg.view_id) await ctl('close', pg.view_id);
 

@@ -4,7 +4,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
-const { DockCore, DockController, SETTLE_MS, RESETTLE_MS, FRONT_SETTLE_MS, PAIR_MS, NO_WINDOW, NOT_MAC, CONFIG_PENDING, CONFIG_FOLLOW_MS, FRONT_TIMEOUT_MS, geometryKey, activatedPid, pairStatus } = require('../src/dock/dock.js');
+const { DockCore, DockController, KeyboardCarry, KeyboardMark, KEYBOARD_GRACE_MS, LEAVE_GRACE_MS, KEY_HOLD_MS, SETTLE_MS, RESETTLE_MS, FRONT_SETTLE_MS, PAIR_MS, NO_WINDOW, NOT_MAC, CONFIG_PENDING, CONFIG_FOLLOW_MS, FRONT_TIMEOUT_MS, geometryKey, activatedPid, pairStatus } = require('../src/dock/dock.js');
 const { chooseTarget, anyDockPlacement } = require('../src/dock/placements.js');
 const { REASONS } = require('../src/dock/geometry.js');
 
@@ -766,4 +766,227 @@ test('rapid placement flips: the dock follows the latest list only', () => {
     if (want.show) assert.deepEqual(d.rect, want.rect, `list ${i}`);
     if (!list.some((p) => p.placement.shown)) assert.equal(d.show, false, `list ${i}: nothing shown`);
   }
+});
+
+// The keyboard across a moment without a dock (the browser key in the dock changes the
+// placement's kind; herdr publishes it hidden first): held when it hid, it is taken again by
+// a dock shown within the grace, or goes back to the terminal once; never otherwise.
+test('the keyboard carry: taken once within the grace, else expired once; a hide that did not hold it keeps it', () => {
+  const k = new KeyboardCarry();
+  assert.equal(k.take(0), false, 'nothing held: a show never takes the keyboard');
+  k.hid(false, 0);
+  assert.equal(k.armed(1), false);
+  k.hid(true, 100);
+  k.hid(false, 150); // the same change hides again (leave() after apply()): still carried
+  assert.equal(k.armed(150), true);
+  assert.equal(k.expire(100 + KEYBOARD_GRACE_MS - 1), false);
+  assert.equal(k.take(100 + KEYBOARD_GRACE_MS - 1), true);
+  assert.equal(k.take(100 + KEYBOARD_GRACE_MS - 1), false, 'once');
+  k.hid(true, 0);
+  assert.equal(k.take(KEYBOARD_GRACE_MS), false, 'a show after the grace does not take it');
+  k.hid(true, 0);
+  assert.equal(k.expire(KEYBOARD_GRACE_MS), true);
+  assert.equal(k.expire(KEYBOARD_GRACE_MS + 1), false, 'returned once');
+  assert.equal(k.take(KEYBOARD_GRACE_MS + 1), false, 'and a later show does not take it');
+  k.hid(true, 0);
+  k.drop();
+  assert.equal(k.armed(1), false);
+  assert.equal(k.expire(KEYBOARD_GRACE_MS), false);
+});
+
+function keyboardRig(t, { holds = {} } = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 });
+  const feed = Object.assign(new EventEmitter(), { report() {} });
+  const probe = Object.assign(new EventEmitter(), { watch() {}, stop() {}, fakeFile: null });
+  const calls = [];
+  const dockWin = {
+    getBounds: () => ({ x: 1, y: 2, width: 3, height: 4 }),
+    setBounds() {},
+    showInactive: () => calls.push('show inactive'),
+    hide: () => calls.push('hide'),
+    setAlwaysOnTop() {},
+    moveAbove() {},
+    getMediaSourceId: () => 'window:99:0',
+    setVisibleOnAllWorkspaces() {},
+    isVisible: () => false,
+  };
+  const host = {
+    dockWindow: () => dockWin,
+    dockShowsTab() {},
+    enterDocked: () => calls.push('enter'),
+    leaveDocked: () => calls.push('leave'),
+    layout() {},
+    holdsKeyboard: (which) => !!holds[which],
+    dockTakesKeyboard: (w) => calls.push(w === dockWin ? 'take' : 'take ?'),
+    returnKeyboard: () => calls.push('return'),
+  };
+  let sub = null;
+  const electron = {
+    screen: { getDisplayMatching: () => ({ scaleFactor: 2, bounds: { x: 0, y: 0, width: 100, height: 100 } }) },
+    app: {},
+    systemPreferences: { subscribeWorkspaceNotification: (name, cb) => ((sub = cb), 1), unsubscribeWorkspaceNotification() {} },
+  };
+  const ctl = new DockController({ host, feed, probe, headless: false, platform: 'darwin', electron, readFront: () => {}, selfPid: SELF });
+  ctl.accessory = true; // enter() leaves the app's Dock icon alone
+  const rect = { x: 1, y: 2, width: 3, height: 4 };
+  const target = { placement: { id: 'p1', kind: 'side', tab_id: 't1' } };
+  const covering = { docked: true, show: true, rect, fullScreen: false, level: 'raised', raise: false, target, tabId: null, watch: {}, reports: [] };
+  const gap = { docked: true, show: false, rect: null, target: null, watch: {}, reports: [] }; // the kind changing: no placement shown
+  const none = { docked: false, show: false, rect: null, target: null, watch: {}, reports: [] };
+  const state = { next: covering };
+  ctl.core = { decide: () => state.next, setPlacements() {}, onSample() {}, setFront(pid) { this.front = pid; }, bound: { wid: 11 }, dockWid: null };
+  const front = (pid) => sub(null, { NSWorkspaceApplicationKey: `<NSRunningApplication: 0x1 (app - ${pid})>` });
+  const step = (next) => {
+    state.next = next;
+    ctl.apply();
+  };
+  return { ctl, calls, holds, step, front, covering, gap, none, tick: (ms) => t.mock.timers.tick(ms) };
+}
+
+test('docked to Browser view with the keyboard in the dock: the dock comes back with it', (t) => {
+  const r = keyboardRig(t, { holds: { dock: true } });
+  r.step(r.covering);
+  assert.deepEqual(r.calls, ['enter', 'show inactive'], 'first shown: never the keyboard');
+  r.calls.length = 0;
+  r.step(r.gap); // herdr's changed kind, hidden first
+  r.holds.dock = false; // the hide took the window's focus
+  r.tick(100);
+  r.step({ ...r.covering, target: { placement: { id: 'p1', kind: 'full', tab_id: 't1' } } });
+  assert.deepEqual(r.calls, ['hide', 'take']);
+  assert.equal(r.ctl.debug().keyboard.taken, 1);
+  r.calls.length = 0;
+  r.tick(KEYBOARD_GRACE_MS * 2);
+  assert.deepEqual(r.calls, [], 'no return once taken');
+  r.ctl.stop();
+});
+
+test('the keyboard in the terminal (herdr\'s own key): the dock comes back without it', (t) => {
+  const r = keyboardRig(t);
+  r.step(r.covering);
+  r.calls.length = 0;
+  r.step(r.gap);
+  r.step(r.covering);
+  r.tick(KEYBOARD_GRACE_MS * 2);
+  assert.deepEqual(r.calls, ['hide', 'show inactive']);
+  assert.equal(r.ctl.debug().keyboard.taken, 0);
+  assert.equal(r.ctl.debug().keyboard.returned, 0);
+  r.ctl.stop();
+});
+
+test('a dock hidden with a placement still shown (moving, off screen) carries nothing', (t) => {
+  const r = keyboardRig(t, { holds: { dock: true } });
+  r.step(r.covering);
+  r.calls.length = 0;
+  r.step({ ...r.covering, show: false, rect: null }); // the target is there: moving, another Space
+  r.tick(KEYBOARD_GRACE_MS * 2);
+  r.step(r.covering);
+  assert.deepEqual(r.calls, ['hide', 'show inactive'], 'no return, no take');
+  r.ctl.stop();
+});
+
+test('Browser view to none with the keyboard in the dock: it goes back to the terminal once', (t) => {
+  const r = keyboardRig(t, { holds: { dock: true } });
+  r.step(r.covering);
+  r.calls.length = 0;
+  r.step(r.none);
+  r.holds.dock = false;
+  assert.deepEqual(r.calls, ['hide', 'leave']);
+  r.tick(LEAVE_GRACE_MS - 1);
+  assert.deepEqual(r.calls, ['hide', 'leave'], 'a dock may still come back');
+  r.tick(1);
+  assert.deepEqual(r.calls, ['hide', 'leave', 'return']);
+  assert.equal(r.ctl.debug().keyboard.last, 'return');
+  r.tick(KEYBOARD_GRACE_MS * 2);
+  r.step(r.covering);
+  assert.deepEqual(r.calls, ['hide', 'leave', 'return', 'enter', 'show inactive'], 'once; a later dock does not take it');
+  r.ctl.stop();
+});
+
+test('a hide in the gap, then docking ends: the carry survives the second hide', (t) => {
+  const r = keyboardRig(t, { holds: { dock: true } });
+  r.step(r.covering);
+  r.calls.length = 0;
+  r.step(r.gap);
+  r.holds.dock = false;
+  r.step(r.none); // leave() with the dock already hidden: not held, the carry stays
+  r.tick(KEYBOARD_GRACE_MS);
+  assert.deepEqual(r.calls, ['hide', 'hide', 'leave', 'return']);
+  r.ctl.stop();
+});
+
+test('another app activated during the grace: no take, no return', (t) => {
+  const r = keyboardRig(t, { holds: { dock: true } });
+  r.step(r.covering);
+  r.calls.length = 0;
+  r.step(r.gap);
+  r.holds.dock = false;
+  r.front(SELF); // the companion itself: still carried
+  assert.equal(r.ctl.debug().keyboard.carrying, true);
+  r.front(OTHER); // the user clicked the terminal
+  assert.equal(r.ctl.debug().keyboard.last, 'dropped');
+  r.step(r.covering);
+  r.tick(KEYBOARD_GRACE_MS * 2);
+  assert.deepEqual(r.calls, ['hide', 'show inactive']);
+  r.step(r.none);
+  r.tick(KEYBOARD_GRACE_MS * 2);
+  assert.ok(!r.calls.includes('return'));
+  r.ctl.stop();
+});
+
+test('floating window to docked with its keyboard: the dock takes it; without: inactive', (t) => {
+  const r = keyboardRig(t, { holds: { win: true } });
+  r.step(r.covering);
+  assert.deepEqual(r.calls, ['enter', 'take']);
+  r.calls.length = 0;
+  r.holds.win = false;
+  r.step(r.none);
+  r.step(r.covering);
+  assert.deepEqual(r.calls, ['hide', 'leave', 'enter', 'show inactive']);
+  r.ctl.stop();
+});
+
+test('floating window to docked, the dock never shows (unsupported): the keyboard goes back', (t) => {
+  const r = keyboardRig(t, { holds: { win: true } });
+  r.step({ ...r.covering, show: false, rect: null });
+  r.tick(KEYBOARD_GRACE_MS);
+  assert.deepEqual(r.calls, ['enter', 'return']);
+  r.ctl.stop();
+  r.tick(KEYBOARD_GRACE_MS);
+});
+
+test('stop() cancels a running grace', (t) => {
+  const r = keyboardRig(t, { holds: { dock: true } });
+  r.step(r.covering);
+  r.step(r.none);
+  r.ctl.stop();
+  r.tick(KEYBOARD_GRACE_MS * 2);
+  assert.ok(!r.calls.includes('return'));
+});
+
+test('the browser key marks its window as having the keyboard until it blurs or KEY_HOLD_MS passed', () => {
+  const m = new KeyboardMark();
+  assert.equal(m.holds('dock', 0), false);
+  m.mark('dock', 100);
+  assert.equal(m.holds('dock', 100 + KEY_HOLD_MS - 1), true);
+  assert.equal(m.holds('win', 101), false);
+  assert.equal(m.holds('dock', 100 + KEY_HOLD_MS), false, 'a stale mark never counts');
+  m.mark('dock', 200);
+  m.blur('win');
+  assert.equal(m.holds('dock', 201), true, "another window's blur leaves it");
+  m.blur('dock'); // the user clicked the terminal: herdr's own key there carries nothing
+  assert.equal(m.holds('dock', 202), false);
+  m.mark('win', 300);
+  assert.equal(m.holds('win', 301), true);
+});
+
+test('enter() asks about the floating window before docking changes anything', (t) => {
+  const r = keyboardRig(t, { holds: { win: true } });
+  const enter = r.ctl.host.enterDocked;
+  r.ctl.host.enterDocked = () => {
+    r.holds.win = false; // hiding the floating window takes its focus
+    enter();
+  };
+  r.step(r.covering);
+  assert.deepEqual(r.calls, ['enter', 'take']);
+  r.ctl.stop();
 });
