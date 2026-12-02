@@ -6606,6 +6606,98 @@
           ],
           "type": "object"
         },
+        "MessagesNotifyExternalParams": {
+          "description": "`messages.notify_external`: show the user a card from the source.",
+          "properties": {
+            "body": {
+              "description": "At most 3 lines and 280 characters after sanitizing.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/schemas/request/$defs/AgentNoticeKind",
+              "default": "info"
+            },
+            "source": {
+              "type": "string"
+            },
+            "title": {
+              "description": "One line, at most 80 characters after sanitizing; must not be empty.",
+              "type": "string"
+            },
+            "token": {
+              "$ref": "#/schemas/request/$defs/SourceToken"
+            }
+          },
+          "required": [
+            "source",
+            "token",
+            "title"
+          ],
+          "type": "object"
+        },
+        "MessagesSendExternalParams": {
+          "description": "`messages.send_external`: message an agent the source may reach.",
+          "properties": {
+            "data": {
+              "description": "Optional attached content (at most 32 KiB), shown quoted as\nuntrusted data.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "quiet": {
+              "description": "Store it for the agent's next prompt instead of typing it in\n(Claude agents).",
+              "type": "boolean"
+            },
+            "source": {
+              "description": "The source's `[[messages.sources]]` name.",
+              "type": "string"
+            },
+            "text": {
+              "description": "The message (at most 8 KiB).",
+              "type": "string"
+            },
+            "to": {
+              "description": "One entry of the source's `targets`, exactly as configured.",
+              "type": "string"
+            },
+            "token": {
+              "$ref": "#/schemas/request/$defs/SourceToken",
+              "description": "The contents of the source's token file."
+            }
+          },
+          "required": [
+            "source",
+            "token",
+            "to",
+            "text"
+          ],
+          "type": "object"
+        },
+        "MessagesStatusParams": {
+          "description": "`messages.status`: what became of a message this source sent.",
+          "properties": {
+            "id": {
+              "description": "The id `messages.send_external` answered.",
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            },
+            "token": {
+              "$ref": "#/schemas/request/$defs/SourceToken"
+            }
+          },
+          "required": [
+            "source",
+            "token",
+            "id"
+          ],
+          "type": "object"
+        },
         "NewsHistoryParams": {
           "description": "`news.history`: the editions index, optionally only the last `days` days.",
           "properties": {
@@ -8462,6 +8554,10 @@
             "socket_path"
           ],
           "type": "object"
+        },
+        "SourceToken": {
+          "description": "The source's token, never printed.",
+          "type": "string"
         },
         "SplitDirection": {
           "enum": [
@@ -12273,6 +12369,55 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/BrowserLinkOpenParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Fork (external sources): a program the user registered in\n`[[messages.sources]]` (never a herdr pane) messages an agent its\n`targets` allow, asks what became of it, or shows the user a card\n(App lane, src/app/external_messages.rs). Not client-shell.",
+          "properties": {
+            "method": {
+              "const": "messages.send_external",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/MessagesSendExternalParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "messages.status",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/MessagesStatusParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "messages.notify_external",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/MessagesNotifyExternalParams"
             }
           },
           "required": [
@@ -18893,6 +19038,44 @@
           ],
           "type": "string"
         },
+        "ExternalMessageOutcome": {
+          "description": "What `messages.send_external` did.",
+          "oneOf": [
+            {
+              "enum": [
+                "unknown"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "queued",
+              "description": "Waiting for the agent (busy, its user typing, or being typed in);\nherdr types it in once it is free, within 2 h.",
+              "type": "string"
+            },
+            {
+              "const": "delivered",
+              "description": "Typed in now.",
+              "type": "string"
+            },
+            {
+              "const": "stored",
+              "description": "Stored for the agent's next prompt (quiet, or its tab is in\ndo-not-disturb).",
+              "type": "string"
+            }
+          ]
+        },
+        "ExternalMessageState": {
+          "description": "Where a message stands (`messages.status`).",
+          "enum": [
+            "queued",
+            "stored",
+            "delivered",
+            "expired",
+            "failed",
+            "unknown"
+          ],
+          "type": "string"
+        },
         "InstalledPluginInfo": {
           "properties": {
             "actions": {
@@ -22664,6 +22847,86 @@
                 "outcome",
                 "to_pane",
                 "message_id"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Fork (external sources): `messages.send_external`.",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "outcome": {
+                  "$ref": "#/schemas/success_response/$defs/ExternalMessageOutcome"
+                },
+                "reason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "to_name": {
+                  "default": "",
+                  "type": "string"
+                },
+                "to_pane": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "messages_send_external",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "id",
+                "outcome",
+                "to_pane"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Fork (external sources): `messages.status`. `outcome` is the message\nlog's own word (`queued`, `quiet`, `sent`, `delivered`, `confirmed`,\n`unconfirmed`, `expired`, `dropped` or a refusal code).",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "outcome": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "$ref": "#/schemas/success_response/$defs/ExternalMessageState"
+                },
+                "to_name": {
+                  "default": "",
+                  "type": "string"
+                },
+                "to_pane": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "messages_status",
+                  "type": "string"
+                },
+                "unix": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "type",
+                "id",
+                "state",
+                "outcome",
+                "to_pane",
+                "unix"
               ],
               "type": "object"
             },

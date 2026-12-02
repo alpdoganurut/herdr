@@ -395,6 +395,30 @@ pub enum ResponseResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// Fork (external sources): `messages.send_external`.
+    MessagesSendExternal {
+        id: String,
+        outcome: super::messages::ExternalMessageOutcome,
+        to_pane: String,
+        #[serde(default)]
+        to_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Fork (external sources): `messages.status`. `outcome` is the message
+    /// log's own word (`queued`, `quiet`, `sent`, `delivered`, `confirmed`,
+    /// `unconfirmed`, `expired`, `dropped` or a refusal code).
+    MessagesStatus {
+        id: String,
+        state: super::messages::ExternalMessageState,
+        outcome: String,
+        to_pane: String,
+        #[serde(default)]
+        to_name: String,
+        unix: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// Fork (companion launcher): `browser.companion`'s answer, the state
     /// after the action started; `note` explains a refusal-free no-op (a
     /// companion started by hand is never stopped by herdr).

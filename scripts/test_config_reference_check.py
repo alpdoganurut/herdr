@@ -120,6 +120,23 @@ class CollectKeysTests(unittest.TestCase):
         self.assertNotIn("keys.command", keys)
         self.assertNotIn("keys.command.key", keys)
 
+    def test_listed_array_of_tables_documents_each_entry_field(self) -> None:
+        model = sample_model()
+        parse_file(
+            "pub struct MessagesConfig {\n"
+            "    pub sources: Vec<CommandKeybindConfig>,\n"
+            "}\n",
+            model,
+        )
+        model.structs["Config"].append(
+            StructField(name="messages", rust_type="MessagesConfig", doc="")
+        )
+
+        keys = collect_keys(model)
+
+        self.assertIn("messages.sources.key", keys)
+        self.assertNotIn("messages.sources", keys)
+
     def test_unlisted_vec_of_struct_subtree_is_an_error(self) -> None:
         model = sample_model()
         parse_file(

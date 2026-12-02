@@ -346,6 +346,31 @@ pub fn find_by_id(dir: &Path, id: &str) -> Option<AgentMessage> {
         })
 }
 
+/// Fork (external sources): the latest outcome of message `id` in the log
+/// and the rotated log (its last update line, else its own line's).
+pub fn latest_outcome(dir: &Path, id: &str) -> Option<String> {
+    let mut latest: Option<String> = None;
+    let mut update: Option<String> = None;
+    for path in [rotated_path(dir), messages_path(dir)] {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for line in text
+            .lines()
+            .filter(|line| line.contains(id))
+            .filter_map(|line| serde_json::from_str::<AgentMessage>(line).ok())
+            .filter(|line| line.id.as_deref() == Some(id))
+        {
+            if line.is_update() {
+                update = Some(line.outcome);
+            } else {
+                latest = Some(line.outcome);
+            }
+        }
+    }
+    update.or(latest)
+}
+
 /// Whether a log line reached (or will reach) its target: everything but a
 /// refusal, except the older senders' reply to a busy asker (`busy`,
 /// `logged`), which was delivered through the log. A quiet message a newer

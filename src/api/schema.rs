@@ -15,6 +15,7 @@ pub mod common;
 pub mod coordinator;
 pub mod events;
 pub mod integrations;
+pub mod messages;
 pub mod news;
 pub mod notes;
 pub(crate) mod operations;
@@ -309,6 +310,13 @@ operations::define_operations! {
     /// browser; the connection becomes the link (src/browser/link.rs, on
     /// the connection thread). Not client-shell.
     BrowserLinkOpen(BrowserLinkOpenParams) => "browser.link_open", false, false;
+    /// Fork (external sources): a program the user registered in
+    /// `[[messages.sources]]` (never a herdr pane) messages an agent its
+    /// `targets` allow, asks what became of it, or shows the user a card
+    /// (App lane, src/app/external_messages.rs). Not client-shell.
+    MessagesSendExternal(messages::MessagesSendExternalParams) => "messages.send_external", true, false;
+    MessagesStatus(messages::MessagesStatusParams) => "messages.status", false, false;
+    MessagesNotifyExternal(messages::MessagesNotifyExternalParams) => "messages.notify_external", false, false;
     AgentPrompt(AgentPromptParams) => "agent.prompt", true, false;
     AgentWait(AgentWaitParams) => "agent.wait", false, false;
     PaneSplit(PaneSplitParams) => "pane.split", true, true;

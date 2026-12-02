@@ -31,9 +31,11 @@ mod browser;
 mod browser_host;
 // fork (page API): browser.page_message.
 mod browser_page_message;
+// fork (external sources): messages.send_external / status / notify_external.
 mod closed_sessions;
 mod codex_sessions;
 pub(crate) mod coordinator;
+pub(crate) mod external_messages;
 pub(crate) mod launch_gate;
 pub(crate) mod message_pointer;
 pub(crate) mod message_queue;
@@ -247,6 +249,8 @@ pub struct App {
     pub(crate) quiet: quiet_messages::QuietStore,
     /// `[agents]` as last applied (fork; the Agents settings section).
     pub(crate) agents_config: crate::config::AgentsConfig,
+    /// Fork (external sources): `[[messages.sources]]` and their budgets.
+    pub(crate) external_sources: external_messages::ExternalSources,
     /// Where `agents.settings` / `agents.fix` look and write; `None` = the
     /// server's own environment (tests point it at a temporary home).
     pub(crate) agents_setup_env: Option<crate::browser::setup::SetupEnv>,
@@ -854,6 +858,7 @@ impl App {
                 crate::coordinator::coordinator_dir(),
             ),
             agents_config: config.agents.clone(),
+            external_sources: external_messages::ExternalSources::new(config.messages.clone()),
             agents_setup_env: None,
             team_tombstones: team::TeamTombstones::default(),
             #[cfg(test)]
@@ -910,6 +915,10 @@ impl App {
         app.configure_tab_bar_status(&config.ui.tab_bar_right, &config.ui.tab_bar_right_separator);
         app.configure_window_title(&config.ui.window_title);
         app.install_browser_hub(&config.browser);
+        // Fork (external sources): the queue and the quiet store report the
+        // outcomes of external messages.
+        app.message_queue.outcome_watch = app.external_sources.watch.clone();
+        app.quiet.outcome_watch = app.external_sources.watch.clone();
         // Fork: saved recreated-directory notices wait again (a handoff
         // re-arms them in new_from_handoff, once its panes are there).
         if app.policy.restore_session {
@@ -1246,6 +1255,10 @@ impl App {
             self.agent_notices.set_enabled(config.agents.notices);
             crate::pane::program_status::set_enabled(config.agents.program_status);
             self.agents_config = config.agents.clone();
+        }
+
+        if !invalid_section("messages") {
+            self.external_sources.set_config(config.messages.clone());
         }
 
         let graphics_config_valid = !invalid_section("terminal")

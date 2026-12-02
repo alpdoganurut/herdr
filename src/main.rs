@@ -694,6 +694,17 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # when you ask. Wrapped and team agents get it back after /clear and compaction.
 # enabled = true
 
+# External message sources: local programs (not herdr panes) you allow to
+# message agents as themselves, e.g. a Slack relay run by launchd. Agents see
+# "from <name> (external source)", never you. Create the token with
+# `herdr message token <name>`; the program runs
+# `herdr message send --as <name> --to <target> <text>` outside herdr.
+# [[messages.sources]]
+# name = "slack-relay"                     # a-z, 0-9, . _ -, at most 32
+# targets = ["lead-3", "role:triage"]      # agent names, pane ids, tab labels, role:<role>
+# token_file = "~/.config/herdr/sources/slack-relay.token"   # default
+# rate_per_10m = 30                        # messages and cards per 10 minutes
+
 [remote]
 # Whether herdr manages the ssh config used for `herdr --remote`.
 # When true (default), herdr runs remote ssh through a generated config that

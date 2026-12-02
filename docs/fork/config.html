@@ -716,6 +716,36 @@ footer{max-width:1180px;margin:0 auto;padding:2rem 1.25rem 3rem;border-top:1px s
     </div>
   </div>
 
+  <h4>External message sources · <code>[[messages.sources]]</code></h4>
+  <p class="lede" style="margin-bottom:.9rem">A local program that is not a herdr pane (a Slack relay run by launchd, a cron job) messages agents as itself: <code>herdr message send --as slack-relay --to role:triage "…"</code>, run outside herdr. Agents see <code>from slack-relay (external source)</code>, never you; data is quoted as untrusted content. Typed in when the agent is free, else queued for 2 h; never urgent, never pasted, never a wake-up (a suspended agent answers <code>target_suspended</code>: send a card with <code>herdr message notify</code>). Calls from a herdr pane answer <code>from_pane</code>.</p>
+  <div class="rows">
+    <div class="row head"><span>Feature</span><span>Default</span><span>Where to change</span><span>In Settings?</span></div>
+    <div class="row">
+      <div class="f"><h3>Registered sources</h3><p><code>name</code>: lowercase a-z, 0-9, <code>.</code> <code>_</code> <code>-</code>, at most 32.</p></div>
+      <div class="d"><span class="pill off">none</span></div>
+      <div class="k"><code>[[messages.sources]] name = "slack-relay"</code><small>a bad, duplicate or target-less entry is a warning and answers <code>unknown_source</code></small></div>
+      <div class="s"><span class="badge cfg">config only</span></div>
+    </div>
+    <div class="row">
+      <div class="f"><h3>What it may message</h3><p>Agent names, pane ids, tab labels, <code>role:&lt;role&gt;</code>; <code>--to</code> must be one entry.</p></div>
+      <div class="d"><span class="pill val">required</span></div>
+      <div class="k"><code>targets = ["lead-3", "role:triage"]</code><small>else <code>target_not_allowed</code></small></div>
+      <div class="s"><span class="badge cfg">config only</span></div>
+    </div>
+    <div class="row">
+      <div class="f"><h3>Its token</h3><p><code>herdr message token &lt;name&gt; [--rotate]</code> writes it (600, dir 700) and prints only the path.</p></div>
+      <div class="d"><span class="pill val">&lt;config dir&gt;/sources/&lt;name&gt;.token</span></div>
+      <div class="k"><code>token_file = "~/path"</code><small>missing, short or group-readable: <code>bad_token</code></small></div>
+      <div class="s"><span class="badge cfg">config only</span></div>
+    </div>
+    <div class="row">
+      <div class="f"><h3>Its budget</h3><p>Messages and cards per 10 minutes; the loop guard holds on top.</p></div>
+      <div class="d"><span class="pill val">30</span></div>
+      <div class="k"><code>rate_per_10m = 1..300</code></div>
+      <div class="s"><span class="badge cfg">config only</span></div>
+    </div>
+  </div>
+
   <h4>Handoff and compact · <code>[agents.handoff]</code> · Claude only</h4>
   <p class="lede" style="margin-bottom:.9rem">Before a Claude agent's context is compacted, herdr has it write a handoff, saves the transcript, types <code>/compact</code> and points the new session back at both.</p>
   <div class="rows">

@@ -243,8 +243,13 @@ impl QueuedMessage {
     /// The message on its way in.
     /// Fork (page API): a page message (pointer relation `Page`), which is
     /// never pasted.
+    /// Fork (external sources): so is a message from a registered source.
     fn is_page_message(&self) -> bool {
-        self.outgoing().pointer.relation == crate::agents_model::envelope::PointerRelation::Page
+        matches!(
+            self.outgoing().pointer.relation,
+            crate::agents_model::envelope::PointerRelation::Page
+                | crate::agents_model::envelope::PointerRelation::External
+        )
     }
 
     fn outgoing(&self) -> Outgoing {
@@ -343,6 +348,9 @@ pub(crate) struct MessageQueue {
     /// told so once their agent is up (src/app/missing_cwd.rs; saved in the
     /// queue file by public pane id).
     pub(crate) missing_cwd: super::missing_cwd::MissingCwdNotices,
+    /// Fork (external sources): the outcomes `messages.status` follows
+    /// (shared with the quiet store and App.external_sources).
+    pub(crate) outcome_watch: super::external_messages::OutcomeWatch,
     /// `message_queue.json`; `None` = not persisted (tests, unpersisted sessions).
     pub(super) store: Option<PathBuf>,
     /// The coordinator directory (the message log); `None` = no log lines.
@@ -427,6 +435,8 @@ impl MessageQueue {
     }
 
     fn log(&mut self, line: AgentMessage) {
+        // Fork (external sources): `messages.status` follows its messages.
+        self.outcome_watch.note(&line);
         #[cfg(test)]
         self.written.push(line.clone());
         if let Some(dir) = self.log_dir.clone() {

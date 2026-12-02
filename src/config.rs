@@ -5,6 +5,8 @@ mod browser;
 mod coordinator;
 mod io;
 mod keybinds;
+// fork: [[messages.sources]], the registered external message sources.
+mod messages;
 mod model;
 mod news;
 mod notes;
@@ -32,6 +34,7 @@ pub use self::{
         BindingConfig, CommandKeybindConfig, CustomCommandAction, CustomCommandKeybind,
         IndexedKeybind, KeyCombo, Keybinds, LiveKeybindConfig,
     },
+    messages::{default_token_path, MessageSource, MessagesConfig, SourceTarget},
     model::{
         resolve_tab_agent_glyph_colors, tab_agent_glyph, tab_agent_glyph_color,
         tab_agent_glyph_color_diagnostics, validated_sidebar_bounds, AgentPanelSortConfig, Config,
@@ -53,6 +56,8 @@ pub use self::{
 };
 
 pub(crate) use self::keybinds::parse_key_combo;
+#[cfg(test)]
+pub(crate) use self::messages::MessageSourceConfig;
 pub(crate) use self::write::{format_time_of_day, update_file_at, write_edit, ConfigEdit};
 pub(crate) use self::{
     io::upsert_top_level_bool,
@@ -155,6 +160,7 @@ impl Config {
             .chain(self.ui.render_fps_diagnostic())
             .chain(self.browser.diagnostics())
             .chain(self.agents.autosuspend.diagnostics())
+            .chain(self.messages.diagnostics())
             .collect()
     }
 

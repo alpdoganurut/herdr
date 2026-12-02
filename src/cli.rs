@@ -29,6 +29,8 @@ mod completion;
 mod coordinator;
 mod integration;
 mod machine;
+// fork (external sources): herdr message send|status|notify|token.
+mod message;
 mod news;
 mod notes;
 pub(crate) mod notification;
@@ -378,6 +380,7 @@ pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
         "coordinator" => coordinator::run_coordinator_command(&args[2..])?,
         "team" => team::run_team_command(&args[2..])?,
         "notes" => notes::run_notes_command(&args[2..])?,
+        "message" => message::run(&args[2..])?,
         _ => return Ok(CommandOutcome::NotCli),
     };
 

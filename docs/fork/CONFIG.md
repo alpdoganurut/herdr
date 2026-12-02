@@ -188,6 +188,36 @@ Wrapping changes apply at the next agent launch; running agents keep what they s
 | Program status (OSC 7501 probe; Claude Code 2.1.295+). Screen detection still decides the state. Applied live | on | `[agents] program_status = false` | Yes, agents |
 | Context window per agent (sidebar context %) | from session / model | `[agents] context_window = { claude = 1000000 }` | No, shown read-only |
 
+### External message sources (`[[messages.sources]]`)
+
+A local program that is not a herdr pane (a Slack relay run by launchd, a cron job) may message agents as itself once you register it. Agents see `from <name> (external source)`, never you or a teammate; the text is fenced and `--data` quoted as untrusted content, and the footer says the program cannot read a reply. Delivery is the agents' own: typed in as a pointer line when the agent is free, else queued for up to 2 h; `--quiet` (Claude) and a tab in do not disturb store it for the next prompt. Never urgent, never pasted (an agent without the herdr_agents reader is refused `no_message_reader`), never a wake-up (a suspended agent is refused `target_suspended`: show a card instead).
+
+```toml
+[[messages.sources]]
+name = "slack-relay"                       # lowercase a-z, 0-9, . _ -, at most 32
+targets = ["lead-3", "role:triage", "w11:p1D"]
+# token_file = "~/.config/herdr/sources/slack-relay.token"   # the default
+# rate_per_10m = 30
+```
+
+| Feature | Default | Where to change | In Settings? |
+|---|---|---|---|
+| Registered sources | none | one `[[messages.sources]]` table each; a bad, duplicate or target-less entry is a config warning and answers `unknown_source` | No, config only |
+| What a source may message | required | `targets`: agent names, pane ids, tab ids or tab labels, and `role:<role>` (the one agent with that team role; several answer `target_ambiguous`). `--to` must be one entry exactly, else `target_not_allowed` | No, config only |
+| Its token | `<config dir>/sources/<name>.token` | `token_file = "~/path"`. `herdr message token <name>` creates it (mode 600, directory 700) and prints only the path; `--rotate` replaces the token. A missing, short or group-readable file answers `bad_token` | No, config only |
+| Its budget | 30 messages and cards per 10 minutes | `rate_per_10m = 1..300`; the agents' loop guard (30 to one agent in 10 minutes) holds on top | No, config only |
+
+The program runs, outside herdr (no `HERDR_*` environment needed; the socket is found from `HOME`):
+
+```sh
+herdr message send --as slack-relay --to role:triage --json "deploy failed on main"
+echo "$body" | herdr message send --as slack-relay --to lead-3 --data @thread.json -
+herdr message status --as slack-relay --json m1abc2de3f      # queued | stored | delivered | expired | failed
+herdr message notify --as slack-relay --title "Slack: incident in #ops" "lead-3 is suspended"
+```
+
+A source added or changed in config.toml takes effect when the server reloads its config (`prefix+shift+r`, Settings, or `herdr server reload-config`); until then the running server answers `unknown_source`. The token file comes from `--token-file`, else `HERDR_SOURCE_TOKEN_FILE`, else the source's `token_file`. Calls from inside a herdr pane are refused (`from_pane`): agents use `agents_send_message`. Each error class has its own exit code (`herdr message --help`). Text is capped at 8 KiB and data at 32 KiB (`too_large`). The same methods are on the socket API: `messages.send_external`, `messages.status`, `messages.notify_external`.
+
 ### Handoff and compact (`[agents.handoff]`, Claude only)
 
 Before a Claude agent's context is compacted, herdr has it write a handoff, saves the transcript, types `/compact` and points the new session back at both.

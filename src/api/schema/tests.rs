@@ -1981,6 +1981,9 @@ fn fork_method_constants_match_the_operations_table() {
         super::agent_notices::method::NOTIFY,
         super::agent_notices::method::NOTICES,
         super::agent_notices::method::NOTICE_DISMISS,
+        super::messages::method::SEND_EXTERNAL,
+        super::messages::method::STATUS,
+        super::messages::method::NOTIFY_EXTERNAL,
         super::agent_wrap::method::SETTINGS,
         super::agent_wrap::method::SETTINGS_SET,
         super::agent_wrap::method::FIX,
@@ -2205,4 +2208,44 @@ fn browser_placement_set_is_a_client_shell_method_with_a_frozen_digest() {
         serde_json::to_value(BrowserPlacementSetParams::default()).unwrap(),
         serde_json::json!({})
     );
+}
+
+/// Fork (external sources): the messages.* methods are App-lane socket
+/// methods, never advertised to the client shell (so no digest), and their
+/// token never shows in a Debug print (request logs).
+#[test]
+fn external_source_methods_are_not_client_shell_and_hide_the_token() {
+    for (name, changes_ui) in [
+        ("messages.send_external", true),
+        ("messages.status", false),
+        ("messages.notify_external", false),
+    ] {
+        let operation = Method::OPERATIONS
+            .iter()
+            .find(|operation| operation.name == name)
+            .unwrap_or_else(|| panic!("{name} is a method"));
+        assert!(!operation.client_shell, "{name} is not client-shell");
+        assert_eq!(operation.changes_ui, changes_ui, "{name}");
+        assert!(!super::operations::client_shell_method_names().contains(&name));
+    }
+    let request: Request = serde_json::from_value(serde_json::json!({
+        "id": "x1",
+        "method": "messages.send_external",
+        "params": { "source": "slack-relay", "token": "s3cret-token", "to": "lead", "text": "hi" }
+    }))
+    .expect("parses with the optional fields absent");
+    let Method::MessagesSendExternal(ref params) = request.method else {
+        panic!("send_external");
+    };
+    assert_eq!(params.token.0, "s3cret-token");
+    assert!(!params.quiet);
+    assert_eq!(params.data, None);
+    assert!(!format!("{request:?}").contains("s3cret-token"));
+    let json = serde_json::to_value(&request).unwrap();
+    assert_eq!(json["params"]["token"], "s3cret-token");
+    assert!(json["params"].get("quiet").is_none());
+    assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+    let state: super::messages::ExternalMessageState =
+        serde_json::from_value(serde_json::json!("later")).unwrap();
+    assert_eq!(state, super::messages::ExternalMessageState::Unknown);
 }

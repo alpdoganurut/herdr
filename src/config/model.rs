@@ -5,9 +5,9 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 
 use super::{
     ActionKeybinds, AgentsConfig, BindingConfig, BrowserConfig, CommandKeybindConfig,
-    CoordinatorConfig, IndexedKeybind, Keybinds, NewsConfig, NotesConfig, SidebarConfig,
-    SoundConfig, TabBarRightEntryConfig, ThemeConfig, DEFAULT_MOBILE_WIDTH_THRESHOLD,
-    DEFAULT_MOUSE_SCROLL_LINES, DEFAULT_SCROLLBACK_LIMIT_BYTES,
+    CoordinatorConfig, IndexedKeybind, Keybinds, MessagesConfig, NewsConfig, NotesConfig,
+    SidebarConfig, SoundConfig, TabBarRightEntryConfig, ThemeConfig,
+    DEFAULT_MOBILE_WIDTH_THRESHOLD, DEFAULT_MOUSE_SCROLL_LINES, DEFAULT_SCROLLBACK_LIMIT_BYTES,
 };
 
 pub const MAX_TOAST_DELAY_SECONDS: u64 = 3600;
@@ -456,6 +456,8 @@ pub struct Config {
     pub coordinator: CoordinatorConfig,
     pub agents: AgentsConfig,
     pub notes: NotesConfig,
+    /// Fork: the registered external message sources.
+    pub messages: MessagesConfig,
 }
 
 #[derive(Debug)]

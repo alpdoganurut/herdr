@@ -837,6 +837,12 @@ impl ClientShellState {
         tab_id: Option<String>,
         outcome: &mut ClientShellInput,
     ) {
+        // Fork (external sources): a registered source's card has no pane
+        // to focus: a click dismisses it.
+        if pane_id.is_empty() {
+            self.dismiss_agent_card(endpoint_id, id, outcome);
+            return;
+        }
         if !self.endpoint_is_online(endpoint_id) {
             self.say_machine_unavailable(endpoint_id, outcome);
             return;

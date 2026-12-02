@@ -1743,3 +1743,61 @@ async fn fork_smoke_agents_show_waits_while_the_user_types_in_another_pane() {
     let _ = std::fs::remove_dir_all(dir);
     shutdown_test_runtimes(&mut server);
 }
+
+/// External sources: the socket peer decides. A source's process under a
+/// herdr pane is refused `from_pane` before its token is looked at; the
+/// same call from a process outside every pane is checked as the source.
+#[tokio::test]
+async fn fork_smoke_an_external_source_inside_a_pane_is_refused_by_its_process() {
+    let (mut server, _input, panes) = crew_server();
+    let me = std::process::id();
+    let dir = std::env::temp_dir().join(format!("herdr-source-smoke-{me}-{}", line!()));
+    let path = dir.join("relay.token");
+    crate::app::external_messages::token::write_token(&path, true, None).expect("token");
+    let token = crate::app::external_messages::token::read_token(&path).expect("token");
+    server
+        .app
+        .external_sources
+        .set_config(crate::config::MessagesConfig {
+            sources: vec![crate::config::MessageSourceConfig {
+                name: "relay".into(),
+                targets: vec!["fixer".into()],
+                token_file: Some(path.display().to_string()),
+                rate_per_10m: None,
+            }],
+        });
+    let send = |server: &mut HeadlessServer, peer: Option<u32>, token: &str| {
+        api_from(
+            server,
+            peer,
+            Method::MessagesSendExternal(
+                crate::api::schema::messages::MessagesSendExternalParams {
+                    source: "relay".into(),
+                    token: crate::api::schema::messages::SourceToken(token.into()),
+                    to: "nobody".into(),
+                    text: "hi".into(),
+                    data: None,
+                    quiet: false,
+                },
+            ),
+        )
+    };
+    // No peer (an in-process request): herdr cannot place it.
+    assert_eq!(
+        send(&mut server, None, &token)["error"]["code"],
+        "from_pane"
+    );
+    // The caller's own process runs a pane.
+    set_pane_pid(&mut server, panes[0], me);
+    let refused = send(&mut server, Some(me), "wrong");
+    assert_eq!(refused["error"]["code"], "from_pane", "{refused}");
+    // Outside every pane: the token, then the target, are checked.
+    set_pane_pid(&mut server, panes[0], UNRELATED_PID);
+    assert_eq!(
+        send(&mut server, Some(me), "wrong")["error"]["code"],
+        "bad_token"
+    );
+    let reply = send(&mut server, Some(me), &token);
+    assert_eq!(reply["error"]["code"], "target_not_allowed", "{reply}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

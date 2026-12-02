@@ -203,6 +203,8 @@ enum IoJob {
 #[derive(Default)]
 pub(crate) struct QuietStore {
     pub(crate) entries: Vec<QuietMessage>,
+    /// Fork (external sources): the outcomes `messages.status` follows.
+    pub(crate) outcome_watch: super::external_messages::OutcomeWatch,
     /// `quiet_messages.json`; `None` = not persisted.
     store: Option<PathBuf>,
     /// The coordinator directory (the message log); `None` = no log lines.
@@ -336,6 +338,8 @@ impl QuietStore {
     }
 
     fn log(&mut self, line: AgentMessage) {
+        // Fork (external sources): `messages.status` follows its messages.
+        self.outcome_watch.note(&line);
         #[cfg(test)]
         self.written.push(line.clone());
         if let Some(dir) = self.log_dir.clone() {

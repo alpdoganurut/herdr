@@ -251,6 +251,7 @@ mod tests {
             "browser.placement_action",
             "browser.view_cycle",
             "agents.show",
+            "messages.send_external",
         ]
         .into_iter()
         .collect::<BTreeSet<_>>();

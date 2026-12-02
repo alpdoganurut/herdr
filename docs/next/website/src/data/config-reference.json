@@ -2145,6 +2145,36 @@
       ]
     },
     {
+      "id": "messages",
+      "title": "External message sources",
+      "keys": [
+        {
+          "key": "messages.sources.name",
+          "type": "string",
+          "default": "required",
+          "description": "One `[[messages.sources]]` entry per local program (not a herdr pane) allowed to message agents as itself, e.g. a Slack relay run by launchd. `name` is how agents see the sender (\"from <name> (external source)\"): 1 to 32 lowercase letters, digits, `.`, `_` or `-`, starting with a letter or digit, unique. The program calls `herdr message send --as <name> --to <target> <text>` (or `messages.send_external`) from outside herdr; calls from inside a herdr pane are refused. A bad, duplicate or target-less entry is a config warning and stays unusable (`unknown_source`)."
+        },
+        {
+          "key": "messages.sources.targets",
+          "type": "list of strings",
+          "default": "required",
+          "description": "What the source may message: agent names, pane ids, tab ids or tab labels, and `role:<role>` (the one agent whose team role it is). `--to` must equal one entry exactly; anything else is refused `target_not_allowed`. `group:` entries are not supported."
+        },
+        {
+          "key": "messages.sources.token_file",
+          "type": "string",
+          "default": "\"<config dir>/sources/<name>.token\"",
+          "description": "The token file the source presents (`~` expanded). `herdr message token <name>` creates it (mode 600, directory 700) and prints only its path; `--rotate` replaces the token. A missing, short or group-readable file answers `bad_token`."
+        },
+        {
+          "key": "messages.sources.rate_per_10m",
+          "type": "integer",
+          "default": "30",
+          "description": "Messages and cards the source may send per 10 minutes (1..=300; out of range is a warning and reads as 30). The agents' loop guard (30 messages to one agent in 10 minutes) applies too."
+        }
+      ]
+    },
+    {
       "id": "worktrees",
       "title": "Worktrees",
       "keys": [

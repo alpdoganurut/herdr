@@ -48,6 +48,7 @@ pub(super) fn command() -> Command {
         .subcommand(news_command())
         .subcommand(team_command())
         .subcommand(notes_command())
+        .subcommand(message_command())
         .subcommand(browser_command())
         .subcommand(integration_command())
         .subcommand(plugin_command());
@@ -858,6 +859,74 @@ fn notes_command() -> Command {
             Command::new("hook")
                 .about("Claude's SessionStart notes recall hook (reads the hook JSON on stdin; always exits 0)")
                 .override_usage("herdr notes hook"),
+        )
+}
+
+/// Fork (external sources): `herdr message` for registered programs
+/// (parsed by src/cli/message.rs; the spec gives help and completion).
+fn message_command() -> Command {
+    let source = || {
+        option("as", "SOURCE")
+            .required(true)
+            .help("The [[messages.sources]] name this program is registered as")
+    };
+    let token_file = || {
+        path_option("token-file", "PATH").help(
+            "The source's token file (else HERDR_SOURCE_TOKEN_FILE, else the source's token_file, else <config dir>/sources/<source>.token)",
+        )
+    };
+    let json =
+        || json_flag().help("Print the result, or {code, message} for an error, as JSON on stdout");
+    Command::new("message")
+        .about("Message agents as a registered external source (programs outside herdr)")
+        .long_about(super::message::USAGE)
+        .after_long_help(super::message::EXIT_CODES)
+        .subcommand(
+            Command::new("send")
+                .about("Message one of the source's targets as that source")
+                .override_usage("herdr message send --as <source> --to <target> [--quiet] [--data <text|@file|->] [--text-file <path|->] [--token-file <path>] [--json] [<text>... | -]")
+                .long_about("Messages an agent the source's `targets` list allows (an agent name, pane id, tab label or role:<role>, exactly as configured), labelled as the external source. Typed in when the agent is free, else queued for up to 2 h; --quiet stores it for a Claude agent's next prompt. A suspended agent is refused (target_suspended): show a card with `herdr message notify` instead. The text comes from the arguments, `-` (stdin) or --text-file; --data adds quoted untrusted content (text, @file or - for stdin). Refused inside herdr panes.")
+                .after_long_help(super::message::EXIT_CODES)
+                .arg(source())
+                .arg(option("to", "TARGET").required(true).help("One entry of the source's targets"))
+                .arg(flag("quiet").help("Store it for the agent's next prompt instead of typing it in (Claude agents)"))
+                .arg(option("data", "TEXT|@FILE|-").help("Attached content, shown quoted as untrusted data (at most 32 KiB)"))
+                .arg(path_option("text-file", "PATH|-").help("Read the text from a file, or - for stdin"))
+                .arg(token_file())
+                .arg(json())
+                .arg(Arg::new("text").value_name("TEXT").num_args(0..).help("The message (at most 8 KiB); - reads stdin")),
+        )
+        .subcommand(
+            Command::new("status")
+                .about("Say what became of a message the source sent")
+                .override_usage("herdr message status --as <source> [--token-file <path>] [--json] <id>")
+                .long_about("Answers queued, stored, delivered, expired or failed (with the message log's own outcome and a reason) for a message id `herdr message send` printed, for up to a day.")
+                .after_long_help(super::message::EXIT_CODES)
+                .arg(source())
+                .arg(token_file())
+                .arg(json())
+                .arg(required("id", "ID")),
+        )
+        .subcommand(
+            Command::new("notify")
+                .about("Show the user a card from the source")
+                .override_usage("herdr message notify --as <source> --title <title> [--kind info|question|done|warning] [--token-file <path>] [--json] [<body>...]")
+                .long_about("Shows the user a card labelled with the source until they dismiss it (a click dismisses it too). Counts against the source's budget and the card limits.")
+                .after_long_help(super::message::EXIT_CODES)
+                .arg(source())
+                .arg(option("title", "TITLE").required(true).help("One line, at most 80 characters"))
+                .arg(option("kind", "KIND").value_parser(["info", "question", "done", "warning"]).help("The card's accent (default info)"))
+                .arg(token_file())
+                .arg(json())
+                .arg(Arg::new("body").value_name("BODY").num_args(0..).help("At most 3 lines and 280 characters")),
+        )
+        .subcommand(
+            Command::new("token")
+                .about("Create a source's token file, or rotate its token")
+                .override_usage("herdr message token <source> [--rotate]")
+                .long_about("Creates the token file of a source registered in config.toml (mode 600, its directory 700) and prints only its path; an existing file is kept unless --rotate replaces its token. The token itself is never printed.")
+                .arg(required("source", "SOURCE"))
+                .arg(flag("rotate").help("Replace the existing token")),
         )
 }
 

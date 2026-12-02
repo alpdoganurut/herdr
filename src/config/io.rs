@@ -11,6 +11,7 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "coordinator",
     "experimental",
     "keys",
+    "messages",
     "news",
     "notes",
     "onboarding",
@@ -421,9 +422,18 @@ fn load_live_config_from_str(content: &str) -> Result<LoadedConfig, Vec<String>>
         &mut invalid_sections,
         |section| config.notes = section,
     );
+    load_live_section(
+        table,
+        "messages",
+        "messages config",
+        &mut diagnostics,
+        &mut invalid_sections,
+        |section| config.messages = section,
+    );
     config.resolve_derived();
 
     diagnostics.extend(config.theme.diagnostics());
+    diagnostics.extend(config.messages.diagnostics());
 
     Ok(LoadedConfig {
         config,

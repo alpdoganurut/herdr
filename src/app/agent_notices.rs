@@ -515,6 +515,21 @@ impl App {
             .list()
             .iter()
             .filter_map(|card| {
+                // Fork (external sources): a registered source's card has
+                // no pane (nothing to focus; a click dismisses it).
+                if card.pane_id.is_empty() {
+                    return Some(AgentNoticeInfo {
+                        id: card.id.clone(),
+                        kind: card.kind,
+                        title: card.title.clone(),
+                        body: card.body.clone(),
+                        agent: None,
+                        name: card.name.clone(),
+                        pane_id: String::new(),
+                        unix: card.unix,
+                        ..AgentNoticeInfo::default()
+                    });
+                }
                 let (ws_idx, raw) = self.parse_pane_id(&card.pane_id)?;
                 let ws = self.state.workspaces.get(ws_idx)?;
                 let tab_idx = ws.find_tab_index_for_pane(raw);
@@ -572,6 +587,10 @@ impl App {
             .list()
             .iter()
             .map(|card| {
+                // Fork (external sources): a pane-less card stays.
+                if card.pane_id.is_empty() {
+                    return Some(String::new());
+                }
                 self.parse_pane_id(&card.pane_id)
                     .and_then(|(ws_idx, raw)| self.public_pane_id(ws_idx, raw))
             })
