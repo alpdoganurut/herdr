@@ -1793,7 +1793,7 @@ src/client/shell/tests/coordinator.rs  additive: sidebar filters: the render_sid
 src/client/shell/tests/mod.rs  additive: sidebar filters: `mod sidebar_filter;` directly after `mod sidebar_active;`
 src/client/shell/composition.rs  additive: sidebar filters: ensure_tabs_sidebar_model is pub(super) (Enter in the search field ensures the model); its ModelInputs literal's filter and now last after context; both ShellRenderState literals pass sidebar_filter last after tab_mutes
 src/client/shell/actions.rs  additive: filter nav: ensure_sidebar_filter_model and retain_sidebar_filter_tabs directly after keyboard_tab_list, last in the trailing `impl ClientShellState` block; the four tab-cycling tests (cycle_state, cycled helpers) last in src/client/shell/tests/sidebar_filter.rs
-src/terminal/state.rs  additive: autosuspend: TerminalState.background_tasks directly after active_subagents (struct and new()); report_subagents_with_mutation takes a fork SubagentReport (Record(start, id) | Snapshot(subagent ids, task ids) | Tasks(task ids), defined directly before the impl block that holds it; a snapshot also calls replace_background_tasks, Tasks only that); replace_background_tasks and active_background_task_count (0 while suspended) directly before active_subagents_since; clear_subagents also clears background_tasks
+src/terminal/state.rs  additive: autosuspend: TerminalState.background_tasks directly after active_subagents (struct and new()); report_subagents_with_mutation takes a fork SubagentReport (Record(start, id) | Snapshot(subagent ids, task ids) | Tasks(task ids), defined directly before the impl block that holds it; a snapshot also calls replace_background_tasks, Tasks only that); replace_background_tasks and active_background_task_count (0 while suspended) directly before active_subagents_since; clear_subagents also clears background_tasks; the idle rule for an agent that never sent a snapshot calls clear_subagent_set (directly after clear_subagents), which keeps background_tasks, so a v18 `tasks` report before the first snapshot survives going idle
 src/api/schema/agents.rs  additive: autosuspend: AgentInfo.background_tasks directly after subagents
 src/app/agents.rs  additive: autosuspend: agent_info sets AgentInfo.background_tasks from active_background_task_count directly after subagents
 src/api/schema/panes.rs  additive: autosuspend: PaneReportSubagentParams.background_task_ids last in the struct
@@ -2796,6 +2796,7 @@ tab_closed::
 subagent_snapshot_seen
 replace_subagents
 forget_subagents
+clear_subagent_set
 subagent_ids
 agent_subagents_running
 background_tasks_running

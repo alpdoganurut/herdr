@@ -234,6 +234,27 @@ mod tests {
         assert_eq!(agent_background_tasks(&app), 1);
     }
 
+    // Fork (Claude integration v18): a subagent's `tasks` report before the
+    // main agent's first snapshot is a whole list too: going idle keeps it
+    // (only the subagents fall back to the old rule), so suspend and restart
+    // still refuse.
+    #[test]
+    fn a_tasks_report_before_any_snapshot_survives_going_idle() {
+        let mut app = working_claude();
+        report(&mut app, SubagentEvent::Start, "a1");
+        report(&mut app, SubagentEvent::Stop, "a1");
+        report(&mut app, SubagentEvent::Start, "f1");
+        tasks_report(&mut app, &["s1"]);
+        assert!(!terminal(&mut app).subagent_snapshot_seen());
+        detect(&mut app, Some(Agent::Claude), AgentState::Idle);
+        assert_eq!(agent_subagents(&app), 0, "the old rule for subagents");
+        assert_eq!(agent_background_tasks(&app), 1, "the shell stays counted");
+        // The agent going away still forgets them.
+        detect(&mut app, None, AgentState::Unknown);
+        detect(&mut app, Some(Agent::Claude), AgentState::Idle);
+        assert_eq!(agent_background_tasks(&app), 0);
+    }
+
     fn agent_background_tasks(app: &App) -> u32 {
         let pane = app.state.workspaces[0].tabs[0].root_pane;
         app.agent_info(0, pane)

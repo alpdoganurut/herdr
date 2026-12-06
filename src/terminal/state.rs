@@ -3542,13 +3542,16 @@ impl TerminalState {
         // transient Unknown with the same label. A replaced or gone agent, or
         // another session, has none left. A Claude Code without snapshots
         // keeps the old rule: idle drops them, since nothing else would heal
-        // a missed SubagentStop.
+        // a missed SubagentStop. Fork: the background task set is always a
+        // whole list from Claude (a Stop snapshot or a subagent's `tasks`
+        // report, Claude integration v18), so it is not dropped there: a
+        // `tasks` report before the first snapshot keeps its count.
         if previous_agent_label != agent_label {
             self.forget_subagents();
             // The old agent's turn hooks describe nothing that runs here now.
             self.turn.clear_hook_marks();
         } else if detected_state == AgentState::Idle && !self.subagent_snapshot_seen {
-            self.clear_subagents();
+            self.clear_subagent_set();
         } else if !self.active_subagents.is_empty() {
             let session = self.current_session_identity_for_persistence();
             if self.subagent_session.is_some()
@@ -3770,13 +3773,19 @@ impl TerminalState {
     }
 
     fn clear_subagents(&mut self) {
+        self.clear_subagent_set();
+        if !self.background_tasks.is_empty() {
+            self.background_tasks.clear();
+            self.revision = self.revision.saturating_add(1);
+        }
+    }
+
+    /// Fork: drop the running subagent set only (the background task set
+    /// stays).
+    fn clear_subagent_set(&mut self) {
         self.subagents_since = None;
         if !self.active_subagents.is_empty() {
             self.active_subagents.clear();
-            self.revision = self.revision.saturating_add(1);
-        }
-        if !self.background_tasks.is_empty() {
-            self.background_tasks.clear();
             self.revision = self.revision.saturating_add(1);
         }
     }
