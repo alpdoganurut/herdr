@@ -7671,7 +7671,7 @@
               "type": "string"
             },
             "background_task_ids": {
-              "description": "Fork: `snapshot`: every other in-flight background task (a shell, a\nmonitor, a workflow, a session cron as `cron:<id>`); replaces the\npane's set. Absent from hooks before Claude integration v16.",
+              "description": "Fork: `snapshot` and `tasks`: every other in-flight background task\n(a shell, a monitor, a workflow, a session cron as `cron:<id>`);\nreplaces the pane's set. Absent from hooks before Claude integration\nv16.",
               "items": {
                 "type": "string"
               },
@@ -8578,6 +8578,11 @@
             {
               "const": "snapshot",
               "description": "The authoritative running set, sent at every main turn end.",
+              "type": "string"
+            },
+            {
+              "const": "tasks",
+              "description": "Fork: only the other in-flight background tasks\n(`background_task_ids`), replacing that set; sent when a subagent\nends its turn (Claude integration v18).",
               "type": "string"
             }
           ]

@@ -3586,29 +3586,42 @@ impl TerminalState {
     }
 }
 
+/// Fork: what a subagent report (`pane.report_subagent`) changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubagentReport<'a> {
+    /// One subagent started (`true`) or stopped (`false`).
+    Record(bool, &'a str),
+    /// The running set and the background task set, both replaced (the
+    /// main agent's Stop).
+    Snapshot(Vec<&'a str>, Vec<&'a str>),
+    /// Only the background task set, replaced (a subagent's SubagentStop,
+    /// Claude integration v18).
+    Tasks(Vec<&'a str>),
+}
+
 impl TerminalState {
-    /// Apply a subagent report through the effective state (the set itself
-    /// never changes the status): `start` / `stop` one (`Some(start)`), or
-    /// replace the set with a snapshot (`None`).
-    /// Fork (autosuspend): a snapshot also replaces the background task set
-    /// with `tasks`.
-    pub fn report_subagents_with_mutation<'a>(
+    /// Apply a subagent report through the effective state (the sets never
+    /// change the status): record one subagent starting or stopping, replace
+    /// the running set and the background task set with a snapshot, or
+    /// replace only the background task set.
+    pub fn report_subagents_with_mutation(
         &mut self,
-        event: Option<(bool, &str)>,
-        snapshot: impl IntoIterator<Item = &'a str>,
-        tasks: impl IntoIterator<Item = &'a str>,
+        report: SubagentReport<'_>,
     ) -> Option<TerminalStateMutation> {
         let now = Instant::now();
         let previous_agent_label = self.effective_agent_label().map(str::to_string);
         let previous_known_agent = self.effective_known_agent();
         let previous_state = self.state;
         let previous_presentation = self.effective_presentation_for_state_at(previous_state, now);
-        match event {
-            Some((start, subagent_id)) => {
+        match report {
+            SubagentReport::Record(start, subagent_id) => {
                 self.record_subagent(start, subagent_id);
             }
-            None => {
+            SubagentReport::Snapshot(snapshot, tasks) => {
                 self.replace_subagents(snapshot);
+                self.replace_background_tasks(tasks);
+            }
+            SubagentReport::Tasks(tasks) => {
                 self.replace_background_tasks(tasks);
             }
         }

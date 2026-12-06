@@ -743,6 +743,183 @@ async fn claude_subagent_hooks_reach_the_client_shell_snapshot() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A subagent resumed with SendMessage starts a background shell and ends
+/// its turn waiting on it (captured from Claude Code 2.1.337, ids
+/// shortened; the session cron is synthetic): its SubagentStop carries the
+/// session's `background_tasks`, and the asset sends `stop` for it, then
+/// `tasks`, which replaces only the background task set, so the new shell
+/// counts before any main Stop and a sibling subagent Claude does not list
+/// (a foreground one) keeps its count (Claude integration v18). A helper
+/// agent's SubagentStop (no agent_type) still sends nothing, and one without
+/// `background_tasks` (an older Claude Code) still sends just `stop`.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_subagent_stop_counts_the_shells_a_resumed_subagent_leaves_running() {
+    use crate::api::schema::SubagentEvent;
+
+    let dir = std::env::temp_dir().join(format!("hfs-subagent-stop-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let (mut server, _rx) = server_with_claude(Some(SESSION_ID));
+    let terminal_id = root_terminal_id(&server);
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .set_detected_state(Some(Agent::Claude), AgentState::Working);
+    let pane_id = server
+        .app
+        .public_pane_id(0, root_pane(&server))
+        .expect("public pane id");
+    let counts = |server: &HeadlessServer| {
+        let terminal = server.app.state.terminals.get(&terminal_id).unwrap();
+        (
+            terminal.active_subagent_count(),
+            terminal.active_background_task_count(),
+        )
+    };
+    let subagent = serde_json::json!({
+        "id": "a4ec5b24", "type": "subagent", "status": "running",
+        "description": "sleeper", "agent_type": "general-purpose",
+    });
+    let shell = |id: &str, command: &str| {
+        serde_json::json!({
+            "id": id, "type": "shell", "status": "running",
+            "description": command, "command": command,
+        })
+    };
+    let start = |id: &str| {
+        serde_json::json!({
+            "hook_event_name": "SubagentStart",
+            "agent_id": id,
+            "agent_type": "general-purpose",
+        })
+    };
+
+    // The main turn that resumed it ends: the subagent and its first shell.
+    for request in claude_hook_asset_requests(
+        &dir,
+        &pane_id,
+        "stop",
+        serde_json::json!({
+            "hook_event_name": "Stop",
+            "session_id": SESSION_ID,
+            "background_tasks": [subagent.clone(), shell("bfswbes6b", "sleep 300")],
+            "session_crons": [],
+        }),
+    ) {
+        api(&mut server, request.method);
+    }
+    assert_eq!(counts(&server), (1, 1));
+    // A sibling Claude does not list in background_tasks (a foreground one).
+    api(
+        &mut server,
+        run_claude_hook_asset(&dir, &pane_id, "subagent", start("f00d")).method,
+    );
+    assert_eq!(counts(&server), (2, 1));
+
+    // The resumed subagent starts a second shell and ends its turn.
+    let requests = claude_hook_asset_requests(
+        &dir,
+        &pane_id,
+        "subagent",
+        serde_json::json!({
+            "hook_event_name": "SubagentStop",
+            "session_id": SESSION_ID,
+            "stop_hook_active": false,
+            "agent_id": "a4ec5b24",
+            "agent_type": "general-purpose",
+            "background_tasks": [
+                subagent.clone(),
+                shell("bfswbes6b", "sleep 300"),
+                shell("bz9rq9e6t", "sleep 200"),
+            ],
+            "session_crons": [{"id": "c1", "schedule": "*/5 * * * *", "recurring": true}],
+        }),
+    );
+    assert_eq!(requests.len(), 2, "the stop, then the tasks: {requests:?}");
+    let Method::PaneReportSubagent(stop) = &requests[0].method else {
+        panic!("unexpected hook request: {:?}", requests[0]);
+    };
+    assert_eq!(stop.event, SubagentEvent::Stop);
+    assert_eq!(stop.subagent_id, "a4ec5b24");
+    let Method::PaneReportSubagent(tasks) = &requests[1].method else {
+        panic!("unexpected hook request: {:?}", requests[1]);
+    };
+    assert_eq!(tasks.event, SubagentEvent::Tasks);
+    assert!(tasks.subagent_ids.is_empty(), "{tasks:?}");
+    assert_eq!(
+        tasks.background_task_ids,
+        ["bfswbes6b", "bz9rq9e6t", "cron:c1"]
+    );
+    for request in requests {
+        let response = api(&mut server, request.method);
+        assert!(response.get("error").is_none(), "{response}");
+    }
+    assert_eq!(
+        counts(&server),
+        (1, 3),
+        "the sibling stays; its shells and the cron count"
+    );
+
+    // Its first shell ends, it wakes and ends its turn again: no main Stop
+    // follows, and the finished shell drops out.
+    let requests = claude_hook_asset_requests(
+        &dir,
+        &pane_id,
+        "subagent",
+        serde_json::json!({
+            "hook_event_name": "SubagentStop",
+            "agent_id": "a4ec5b24",
+            "agent_type": "general-purpose",
+            "background_tasks": [subagent.clone(), shell("bz9rq9e6t", "sleep 200")],
+        }),
+    );
+    for request in requests {
+        api(&mut server, request.method);
+    }
+    assert_eq!(counts(&server), (1, 1));
+
+    // Claude's helper agents (no agent_type) send nothing.
+    assert!(claude_hook_asset_request(
+        &dir,
+        &pane_id,
+        "subagent",
+        serde_json::json!({
+            "hook_event_name": "SubagentStop",
+            "agent_id": "aa868ee9",
+            "agent_type": "",
+            "background_tasks": [],
+        }),
+    )
+    .is_none());
+    assert_eq!(counts(&server), (1, 1));
+
+    // An older Claude Code (no background_tasks): just the stop.
+    let requests = claude_hook_asset_requests(
+        &dir,
+        &pane_id,
+        "subagent",
+        serde_json::json!({
+            "hook_event_name": "SubagentStop",
+            "agent_id": "f00d",
+            "agent_type": "general-purpose",
+        }),
+    );
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let Method::PaneReportSubagent(params) = &requests[0].method else {
+        panic!("unexpected hook request: {:?}", requests[0]);
+    };
+    assert_eq!(params.event, SubagentEvent::Stop);
+    api(&mut server, requests[0].method.clone());
+    assert_eq!(counts(&server), (0, 1));
+
+    shutdown_test_runtimes(&mut server);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Closing a tab that hosts a Claude Code agent records its session, the
 /// record reaches `session.closed_list`, and `session.closed_reopen` opens a
 /// tab in the same space with the same label that types the native resume

@@ -764,9 +764,10 @@ pub struct PaneReportSubagentParams {
     /// hook); replaces the pane's set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagent_ids: Vec<String>,
-    /// Fork: `snapshot`: every other in-flight background task (a shell, a
-    /// monitor, a workflow, a session cron as `cron:<id>`); replaces the
-    /// pane's set. Absent from hooks before Claude integration v16.
+    /// Fork: `snapshot` and `tasks`: every other in-flight background task
+    /// (a shell, a monitor, a workflow, a session cron as `cron:<id>`);
+    /// replaces the pane's set. Absent from hooks before Claude integration
+    /// v16.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_task_ids: Vec<String>,
 }
@@ -778,6 +779,10 @@ pub enum SubagentEvent {
     Stop,
     /// The authoritative running set, sent at every main turn end.
     Snapshot,
+    /// Fork: only the other in-flight background tasks
+    /// (`background_task_ids`), replacing that set; sent when a subagent
+    /// ends its turn (Claude integration v18).
+    Tasks,
 }
 
 /// A turn of the pane's agent starting or ending (`pane.report_turn`, sent by

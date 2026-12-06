@@ -2,7 +2,10 @@
 //! reported by the Claude hook asset: `start` (SubagentStart) adds one,
 //! `stop` (SubagentStop) removes one, and `snapshot` (the main agent's Stop,
 //! from its `background_tasks`) replaces the set with every subagent still
-//! running, background ones included.
+//! running, background ones included. Since Claude integration v18 a
+//! SubagentStop that carries `background_tasks` also sends `tasks`, which
+//! replaces only the background task set, so the shells a subagent leaves
+//! running count before the main agent's next Stop.
 //!
 //! The set is a runtime fact on the pane's terminal
 //! (`TerminalState::record_subagent`, `replace_subagents`), never persisted.
@@ -17,6 +20,7 @@
 //! background subagents run.
 
 use crate::api::schema::{PaneReportSubagentParams, ResponseResult, SubagentEvent};
+use crate::terminal::state::SubagentReport;
 
 use super::api::responses::{encode_error, encode_success};
 use super::App;
@@ -40,7 +44,8 @@ impl App {
         let valid =
             |subagent_id: &str| !subagent_id.is_empty() && subagent_id.len() <= MAX_SUBAGENT_ID_LEN;
         let subagent_id = params.subagent_id.trim();
-        if params.event != SubagentEvent::Snapshot && !valid(subagent_id) {
+        let records_one = matches!(params.event, SubagentEvent::Start | SubagentEvent::Stop);
+        if records_one && !valid(subagent_id) {
             return encode_error(
                 id,
                 "invalid_subagent_id",
@@ -85,17 +90,18 @@ impl App {
         // The count never changes the agent's status: background subagents
         // are not a turn.
         let previous_toast = self.state.toast.clone();
-        let event = match params.event {
-            SubagentEvent::Start => Some((true, subagent_id)),
-            SubagentEvent::Stop => Some((false, subagent_id)),
-            SubagentEvent::Snapshot => None,
+        let report = match params.event {
+            SubagentEvent::Start => SubagentReport::Record(true, subagent_id),
+            SubagentEvent::Stop => SubagentReport::Record(false, subagent_id),
+            SubagentEvent::Snapshot => SubagentReport::Snapshot(snapshot_ids, task_ids),
+            SubagentEvent::Tasks => SubagentReport::Tasks(task_ids),
         };
         let update = self.state.update_terminal_state(pane_id, |terminal| {
             // A late report from an agent the pane no longer runs is dropped.
             if terminal.effective_known_agent() != Some(agent) {
                 return None;
             }
-            terminal.report_subagents_with_mutation(event, snapshot_ids, task_ids)
+            terminal.report_subagents_with_mutation(report)
         });
         if let Some(update) = update {
             self.refresh_new_herdr_toast_context_for_update(&update, &previous_toast);
@@ -186,6 +192,46 @@ mod tests {
                 background_task_ids: tasks.iter().map(|id| id.to_string()).collect(),
             }),
         })
+    }
+
+    fn tasks_report(app: &mut App, tasks: &[&str]) -> String {
+        let pane = app.state.workspaces[0].tabs[0].root_pane;
+        let pane_id = app.public_pane_id(0, pane).unwrap();
+        app.handle_api_request(Request {
+            id: "req".into(),
+            method: Method::PaneReportSubagent(PaneReportSubagentParams {
+                pane_id,
+                agent: "claude".into(),
+                event: SubagentEvent::Tasks,
+                subagent_id: String::new(),
+                subagent_ids: Vec::new(),
+                background_task_ids: tasks.iter().map(|id| id.to_string()).collect(),
+            }),
+        })
+    }
+
+    // Fork (Claude integration v18): a subagent's SubagentStop replaces the
+    // background tasks only; the running set stays as the starts and stops
+    // left it.
+    #[test]
+    fn a_tasks_report_replaces_only_the_background_tasks() {
+        let mut app = working_claude();
+        task_snapshot(&mut app, &["a1"], &["s1"]);
+        report(&mut app, SubagentEvent::Start, "f1");
+        report(&mut app, SubagentEvent::Stop, "a1");
+        let response = tasks_report(&mut app, &["s1", "s2", "cron:c1"]);
+        assert!(!response.contains("error"), "{response}");
+        assert_eq!(agent_subagents(&app), 1, "the sibling stays");
+        assert_eq!(agent_background_tasks(&app), 3);
+        // An empty one clears them; the subagents stay.
+        tasks_report(&mut app, &[]);
+        assert_eq!(agent_background_tasks(&app), 0);
+        assert_eq!(agent_subagents(&app), 1);
+        // A bad id is refused and changes nothing.
+        tasks_report(&mut app, &["s1"]);
+        let response = tasks_report(&mut app, &[""]);
+        assert!(response.contains("invalid_subagent_id"), "{response}");
+        assert_eq!(agent_background_tasks(&app), 1);
     }
 
     fn agent_background_tasks(app: &App) -> u32 {
@@ -520,7 +566,8 @@ mod tests {
         // transition and no second completion.
         let pane_id = root_pane(&app);
         let update = app.state.update_terminal_state(pane_id, |terminal| {
-            terminal.report_subagents_with_mutation(None, [], [])
+            terminal
+                .report_subagents_with_mutation(SubagentReport::Snapshot(Vec::new(), Vec::new()))
         });
         assert!(update.is_none(), "{update:?}");
         assert_eq!(terminal(&mut app).active_subagent_count(), 0);

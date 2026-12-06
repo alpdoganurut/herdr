@@ -417,6 +417,20 @@ fn pane_report_subagent_request_round_trips() {
     assert_eq!(params.background_task_ids, ["b1", "cron:c1"]);
     let json = serde_json::to_value(&snapshot).unwrap();
     assert_eq!(json["params"]["background_task_ids"][1], "cron:c1");
+    // Fork (Claude integration v18): `tasks` carries only the task set.
+    let tasks: Request = serde_json::from_str(
+        r#"{"id":"s","method":"pane.report_subagent","params":{"pane_id":"p_1","agent":"claude","event":"tasks","background_task_ids":["s1"]}}"#,
+    )
+    .unwrap();
+    let Method::PaneReportSubagent(params) = &tasks.method else {
+        panic!("{tasks:?}");
+    };
+    assert_eq!(params.event, SubagentEvent::Tasks);
+    assert_eq!(params.background_task_ids, ["s1"]);
+    assert_eq!(
+        serde_json::to_value(&tasks).unwrap()["params"]["event"],
+        "tasks"
+    );
 }
 
 #[test]

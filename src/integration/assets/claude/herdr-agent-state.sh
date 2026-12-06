@@ -3,7 +3,7 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=claude
-# HERDR_INTEGRATION_VERSION=17
+# HERDR_INTEGRATION_VERSION=18
 
 set -eu
 
@@ -425,8 +425,68 @@ if action == "precompact":
         report_compact("pre")
     raise SystemExit(0)
 
+# Claude's in-flight background work from a Stop or SubagentStop hook input
+# (`background_tasks`, `session_crons`; the whole session's either way):
+# the subagent ids (entries of type "subagent" with an agent_type) and
+# every other entry and session cron as background task ids (`cron:<id>`
+# for a cron). None without `background_tasks` (an older Claude Code).
+# Claude lists only backgrounded work: a subagent waiting on its own
+# background work is not listed (Claude marks it completed), its shells,
+# monitors and workflows are.
+def background_work():
+    background_tasks = hook_input.get("background_tasks")
+    if not isinstance(background_tasks, list):
+        return None
+    subagent_ids = []
+    background_task_ids = []
+    for task in background_tasks:
+        if not isinstance(task, dict):
+            continue
+        task_id = task.get("id")
+        if not isinstance(task_id, str) or not task_id:
+            continue
+        if task.get("type") != "subagent":
+            if len(background_task_ids) < 64:
+                background_task_ids.append(task_id[:128])
+            continue
+        agent_type = task.get("agent_type")
+        if isinstance(agent_type, str) and agent_type and len(subagent_ids) < 64:
+            subagent_ids.append(task_id)
+    session_crons = hook_input.get("session_crons")
+    if isinstance(session_crons, list):
+        for cron in session_crons:
+            cron_id = cron.get("id") if isinstance(cron, dict) else None
+            if isinstance(cron_id, str) and cron_id and len(background_task_ids) < 64:
+                background_task_ids.append(("cron:" + cron_id)[:128])
+    return subagent_ids, background_task_ids
+
+
+def send_snapshot(subagent_ids, background_task_ids, event="snapshot"):
+    params = {
+        "pane_id": pane_id,
+        "agent": "claude",
+        "event": event,
+    }
+    if event == "snapshot":
+        params["subagent_ids"] = subagent_ids
+    if background_task_ids:
+        params["background_task_ids"] = background_task_ids
+    send({
+        "id": request_id,
+        "method": "pane.report_subagent",
+        "params": params,
+    })
+
+
 # Subagents running under the pane's agent (pane.report_subagent). A server
 # without the method answers with an error, which is ignored.
+# A SubagentStop with `background_tasks` then also sends `tasks`, which
+# replaces only the pane's background task set (never the subagent set:
+# Claude leaves foreground subagents out of the list), so the shells a
+# subagent leaves running when it ends its turn (one waiting on its own
+# shell, or one resumed by SendMessage that starts one) count at once
+# rather than at the main agent's next Stop, and finished ones drop out.
+# Claude integration v18; an older server rejects `tasks`, which is ignored.
 if action == "subagent":
     subagent_events = {"SubagentStart": "start", "SubagentStop": "stop"}
     subagent_id = hook_input.get("agent_id")
@@ -447,6 +507,10 @@ if action == "subagent":
             "subagent_id": subagent_id,
         },
     })
+    if hook_event_name == "SubagentStop":
+        work = background_work()
+        if work is not None:
+            send_snapshot(*work, event="tasks")
     raise SystemExit(0)
 
 # A turn of the main agent started (UserPromptSubmit: a typed prompt, a task
@@ -476,53 +540,19 @@ if action == "turn":
 
 # The main agent's turn ended (Stop): report every subagent still running
 # from Claude's background_tasks, background ones included, which replaces
-# the pane's set. A Claude Code without the field reports nothing. Never
-# from SubagentStop, where the subagent's own entry is still running.
-# Every other in-flight entry (a shell, a monitor, a workflow, any type)
-# and every session cron (CronCreate, ScheduleWakeup, /loop; `cron:<id>`)
-# goes in background_task_ids: exiting would stop them, so herdr does not
-# suspend the agent while any is listed.
+# the pane's set (see background_work). A Claude Code without the field
+# reports nothing. Every other in-flight entry (a shell, a monitor, a
+# workflow, any type) and every session cron (CronCreate, ScheduleWakeup,
+# /loop; `cron:<id>`) goes in background_task_ids: exiting would stop them,
+# so herdr does not suspend the agent while any is listed.
 if action == "stop":
     if hook_event_name != "Stop" or hook_input.get("agent_id"):
         raise SystemExit(0)
     report_turn("end")
-    background_tasks = hook_input.get("background_tasks")
-    if not isinstance(background_tasks, list):
+    work = background_work()
+    if work is None:
         raise SystemExit(0)
-    subagent_ids = []
-    background_task_ids = []
-    for task in background_tasks:
-        if not isinstance(task, dict):
-            continue
-        task_id = task.get("id")
-        if not isinstance(task_id, str) or not task_id:
-            continue
-        if task.get("type") != "subagent":
-            if len(background_task_ids) < 64:
-                background_task_ids.append(task_id[:128])
-            continue
-        agent_type = task.get("agent_type")
-        if isinstance(agent_type, str) and agent_type and len(subagent_ids) < 64:
-            subagent_ids.append(task_id)
-    session_crons = hook_input.get("session_crons")
-    if isinstance(session_crons, list):
-        for cron in session_crons:
-            cron_id = cron.get("id") if isinstance(cron, dict) else None
-            if isinstance(cron_id, str) and cron_id and len(background_task_ids) < 64:
-                background_task_ids.append(("cron:" + cron_id)[:128])
-    params = {
-        "pane_id": pane_id,
-        "agent": "claude",
-        "event": "snapshot",
-        "subagent_ids": subagent_ids,
-    }
-    if background_task_ids:
-        params["background_task_ids"] = background_task_ids
-    send({
-        "id": request_id,
-        "method": "pane.report_subagent",
-        "params": params,
-    })
+    send_snapshot(*work)
     raise SystemExit(0)
 
 if hook_event_name != "SessionStart":

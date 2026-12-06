@@ -1125,7 +1125,7 @@ fn install_claude_over_v16_adds_the_browser_steering_hook_once() {
     fs::write(
         &installed.hook_path,
         CLAUDE_HOOK_ASSET.replace(
-            "HERDR_INTEGRATION_VERSION=17",
+            &format!("HERDR_INTEGRATION_VERSION={CLAUDE_INTEGRATION_VERSION}"),
             "HERDR_INTEGRATION_VERSION=16",
         ),
     )
@@ -1152,7 +1152,9 @@ fn install_claude_over_v16_adds_the_browser_steering_hook_once() {
     }
     assert!(fs::read_to_string(&installed.hook_path)
         .unwrap()
-        .contains("HERDR_INTEGRATION_VERSION=17"));
+        .contains(&format!(
+            "HERDR_INTEGRATION_VERSION={CLAUDE_INTEGRATION_VERSION}"
+        )));
 
     install_claude().unwrap();
     assert_eq!(
@@ -1290,7 +1292,7 @@ fn claude_v9_integration_status_is_outdated_until_reinstalled() {
 
     assert_eq!(claude.path, hook_path);
     assert_eq!(claude.installed_version, Some(9));
-    assert_eq!(claude.expected_version, 17);
+    assert_eq!(claude.expected_version, 18);
     assert_eq!(claude.state, IntegrationStatusKind::Outdated);
 
     install_claude().unwrap();
@@ -1299,7 +1301,7 @@ fn claude_v9_integration_status_is_outdated_until_reinstalled() {
         hook_path,
         CLAUDE_INTEGRATION_VERSION,
     );
-    assert_eq!(status.installed_version, Some(17));
+    assert_eq!(status.installed_version, Some(18));
     assert_eq!(status.state, IntegrationStatusKind::Current);
 
     std::env::remove_var("HOME");
@@ -1329,7 +1331,7 @@ fn claude_v2_integration_status_is_outdated() {
 
     assert_eq!(claude.path, hook_path);
     assert_eq!(claude.installed_version, Some(2));
-    assert_eq!(claude.expected_version, 17);
+    assert_eq!(claude.expected_version, 18);
     assert_eq!(claude.state, IntegrationStatusKind::Outdated);
 
     std::env::remove_var("HOME");
