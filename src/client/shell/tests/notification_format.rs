@@ -314,11 +314,11 @@ fn grouped_tab_without_a_role_names_only_the_group() {
 
 #[test]
 fn grouped_tab_names_the_team_as_agent_cards_do() {
-    // The team's purpose names it, as on agent cards.
+    // The group label names it, as on agent cards; the purpose stays out.
     let mut state = grouped_state(Some(team(Some("ship v3"), Some("lead"))));
     assert_eq!(
         delivered(&mut state, grouped_event()).1,
-        Some("ship v3 · lead".to_string())
+        Some("Marla · lead".to_string())
     );
 }
 

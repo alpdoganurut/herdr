@@ -13,7 +13,8 @@
 //! Fork (sidebar v3): the rule-header-entries frame, the header, the entry
 //! line and the hover tracking here are shared with the Pinned
 //! (`tab_sidebar_pins.rs`) and Scheduled (`tab_sidebar_scheduled.rs`)
-//! blocks. An entry in a team group names the team (`◆` and its purpose).
+//! blocks. An entry in a team group names the team (`◆` and its group
+//! label).
 //!
 //! Durations come from the `endpoint.agent-times.v1` push
 //! (`agent_times.rs`); without it the time column is left out and the order
@@ -613,8 +614,8 @@ pub(super) fn render_entry(
 }
 
 /// A tab's group after its name in `room` cells (nothing under 3): a team
-/// group as `◆` (accent) and its purpose (overlay1; the label before it has
-/// one), a plain group as its label (overlay0), nothing when ungrouped.
+/// group as `◆` (accent) and its label (overlay1), a plain group as its
+/// label (overlay0), nothing when ungrouped.
 #[allow(clippy::too_many_arguments)] // a cell run's inputs; a struct would only rename them
 pub(super) fn put_group_text(
     buffer: &mut Buffer,
@@ -637,8 +638,7 @@ pub(super) fn put_group_text(
         return;
     };
     match teams.and_then(|teams| teams.team(&workspace.workspace_id)) {
-        Some(team) => {
-            let (name, _) = super::teams::header_label(team, &workspace.label);
+        Some(_) => {
             put_text(
                 buffer,
                 x,
@@ -652,7 +652,7 @@ pub(super) fn put_group_text(
                 x + 2,
                 y,
                 room - 2,
-                name,
+                &workspace.label,
                 Style::default().fg(palette.overlay1),
             );
         }

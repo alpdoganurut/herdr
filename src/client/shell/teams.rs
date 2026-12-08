@@ -60,27 +60,13 @@ impl ClientTeamsState {
     }
 }
 
-/// The group header's label for a team: the purpose, or the group label
-/// while there is none (`true` = drawn dim).
-pub(crate) fn header_label<'a>(team: &'a TeamInfo, group_label: &'a str) -> (&'a str, bool) {
-    match team
-        .purpose
-        .as_deref()
-        .map(str::trim)
-        .filter(|purpose| !purpose.is_empty())
-    {
-        Some(purpose) => (purpose, false),
-        None => (group_label, true),
-    }
-}
-
 /// The name of the group holding `workspace_id`, as the sidebar's group
-/// header and the toasts name it: the team's purpose, else the group label
-/// (trimmed). `None` for the first, ungrouped space, an unknown space or an
-/// empty name. Borrowed: no allocation.
+/// header, the session header and the toasts name it: the group label
+/// (trimmed), for a team too (its purpose shows in Team info). `None` for
+/// the first, ungrouped space, an unknown space or an empty label. Borrowed:
+/// no allocation.
 pub(crate) fn group_name<'a>(
     snapshot: &'a ClientShellSnapshot,
-    teams: Option<&'a ClientTeamsState>,
     workspace_id: &str,
 ) -> Option<&'a str> {
     let (index, workspace) = snapshot
@@ -91,11 +77,7 @@ pub(crate) fn group_name<'a>(
     if !super::tab_sidebar::is_group_index(index) {
         return None;
     }
-    let name = match teams.and_then(|teams| teams.team(workspace_id)) {
-        Some(team) => header_label(team, &workspace.label).0,
-        None => workspace.label.as_str(),
-    }
-    .trim();
+    let name = workspace.label.trim();
     (!name.is_empty()).then_some(name)
 }
 

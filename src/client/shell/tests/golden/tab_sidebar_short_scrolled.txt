@@ -19,7 +19,7 @@
    28-28 -/sidebar_bg
    29-29 surface_dim/sidebar_bg
    30-30 surface1/sidebar_bg
-02| ▾ ◆ Search It           3 ● ▕│|
+02| ▾ ◆ search-it           3 ● ▕│|
    00-00 -/sidebar_bg
    01-01 subtext0/sidebar_bg
    02-02 -/sidebar_bg

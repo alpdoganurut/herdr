@@ -1197,7 +1197,7 @@ fn a_narrow_row_shortens_the_group_then_drops_it_and_keeps_the_name() {
 }
 
 #[test]
-fn the_header_names_the_focused_tabs_group_and_its_team_purpose() {
+fn the_header_names_the_focused_tabs_group_by_its_label_for_a_team_too() {
     let config = Config::default();
     let mut state = header_state(&config);
     // the first space is no group
@@ -1216,7 +1216,8 @@ fn the_header_names_the_focused_tabs_group_and_its_team_purpose() {
     state.set_snapshot(Box::new(snapshot));
     let view = state.session_header_view().expect("header");
     assert_eq!((view.group, view.name), (Some("Marla"), "restart screen"));
-    // a team names the group by its purpose, as the sidebar header does
+    // a team keeps the group label, as the sidebar header does; the purpose
+    // stays in Team info
     let team = crate::api::schema::team::TeamInfo {
         workspace_id: "ws_2".into(),
         workspace_label: "Marla".into(),
@@ -1238,10 +1239,11 @@ fn the_header_names_the_focused_tabs_group_and_its_team_purpose() {
         ),
     );
     let view = state.session_header_view().expect("header");
-    assert_eq!(view.group, Some("Search It"));
+    assert_eq!(view.group, Some("Marla"));
     let frame = state.compose(COLS, ROWS).expect("frame").frame;
     let row = super::tab_sidebar_golden::sidebar_lines(&frame, COLS, ROWS - 1, ROWS).remove(0);
-    assert!(row.contains("Search It · restart screen"), "{row}");
+    assert!(row.contains("Marla · restart screen"), "{row}");
+    assert!(!row.contains("Search It"), "{row}");
 }
 
 #[test]

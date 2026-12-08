@@ -665,15 +665,23 @@ async fn fork_smoke_agent_notice_carries_the_senders_team() {
     let shown = notify(&mut server, &pane, "Build is green");
     assert_eq!(shown["result"]["outcome"], "shown", "{shown}");
     let notices = listed(&mut server);
-    assert_eq!(notices[0]["team"], "fix sync", "{notices}");
+    // The team is named by its group label, not its purpose.
+    let group_label = notices[0]["workspace_label"]
+        .as_str()
+        .expect("group label")
+        .to_owned();
+    assert_eq!(notices[0]["team"], group_label.as_str(), "{notices}");
     assert_eq!(notices[0]["role"], "fixer", "{notices}");
     server.render_and_stream();
     let payloads = notice_payloads(&control);
     assert_eq!(payloads.len(), 1);
-    assert_eq!(payloads[0].notices[0].team.as_deref(), Some("fix sync"));
+    assert_eq!(
+        payloads[0].notices[0].team.as_deref(),
+        Some(group_label.as_str())
+    );
     assert_eq!(payloads[0].notices[0].role.as_deref(), Some("fixer"));
 
-    // A new purpose re-sends the list once, with the new team.
+    // A new purpose re-sends the list once; the team keeps its label.
     let purpose = public_api(
         &mut server,
         Method::TeamSetPurpose(TeamSetPurposeParams {
@@ -687,7 +695,10 @@ async fn fork_smoke_agent_notice_carries_the_senders_team() {
     let payloads = notice_payloads(&control);
     assert_eq!(payloads.len(), 1, "one push for the team change");
     assert!(!payloads[0].initial);
-    assert_eq!(payloads[0].notices[0].team.as_deref(), Some("ship it"));
+    assert_eq!(
+        payloads[0].notices[0].team.as_deref(),
+        Some(group_label.as_str())
+    );
     server.render_and_stream();
     assert!(notice_payloads(&control).is_empty());
     shutdown_test_runtimes(&mut server);

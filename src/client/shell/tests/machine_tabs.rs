@@ -519,7 +519,14 @@ fn pushes_stay_with_their_machine() {
             [pinned],
             "{endpoint_id:?}"
         );
-        assert!(text.contains(boot), "{text}");
+        assert!(text.contains('◆'), "{text}");
+        assert_eq!(
+            state
+                .active_team("ws_2")
+                .and_then(|team| team.purpose.as_deref()),
+            Some(boot),
+            "{endpoint_id:?}"
+        );
         assert!(state.active_tab_dnd(pinned));
         assert!(!state.active_tab_dnd(if pinned == "tab_1" { "tab_2" } else { "tab_1" }));
     }

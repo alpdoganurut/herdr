@@ -165,7 +165,9 @@ fn a_team_group_entry_names_the_team() {
     let frame = state.compose(COLS, ROWS).expect("composed frame");
     let row = row_of(&state.hits.sidebar_pins_rows, "t_done");
     let done = row_text(&frame, row);
-    assert!(done.contains("\u{25C6} ship it"), "{done:?}");
+    // The group label names it; the purpose stays in Team info.
+    assert!(done.contains("\u{25C6} Beta"), "{done:?}");
+    assert!(!done.contains("ship it"), "{done:?}");
     let mark_x = (row.x..row.right())
         .find(|x| cell(&frame, *x, row.y).symbol == "\u{25C6}")
         .expect("the team mark");

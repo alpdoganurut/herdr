@@ -9,9 +9,9 @@
 //! layout keeps the server's text. Idle reminders build the same body with
 //! `agent_notification_body`.
 //!
-//! Fork: a tab in a group names its team instead: body "<group> · <role>"
-//! (the group as agent cards name the team: the team's purpose, else the
-//! group label), or just "<group>" while the agent has no team role. Only a
+//! Fork: a tab in a group names its group instead: body "<group> · <role>"
+//! (the group label, as agent cards name the team), or just "<group>" while
+//! the agent has no team role. Only a
 //! tab in no group (the first, ungrouped space) keeps "<agent> · <directory>".
 
 use super::*;
@@ -28,16 +28,16 @@ fn directory_name(path: &str) -> Option<&str> {
 }
 
 /// Fork: "<group> · <role>" (or "<group>") when the tab's space is a group
-/// (not the first, ungrouped space); `None` otherwise. The group is named as
-/// agent cards name the team: its purpose, else the group label; the role is
-/// the pane's team role, when set.
+/// (not the first, ungrouped space); `None` otherwise. The group is its
+/// label, as agent cards name the team; the role is the pane's team role,
+/// when set.
 fn group_notification_body(
     snapshot: &ClientShellSnapshot,
     teams: Option<&super::teams::ClientTeamsState>,
     pane_id: Option<&str>,
     workspace_id: &str,
 ) -> Option<String> {
-    let group = super::teams::group_name(snapshot, teams, workspace_id)?;
+    let group = super::teams::group_name(snapshot, workspace_id)?;
     let role = teams
         .and_then(|teams| teams.team(workspace_id))
         .zip(pane_id)

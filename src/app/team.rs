@@ -2408,19 +2408,20 @@ mod tests {
                 .find(|info| info.title == title)
                 .expect("card")
         };
+        // the team is named by its group label, never its purpose
         let card = by_title(&app, "a");
-        assert_eq!(card.team.as_deref(), Some("fix sync"));
+        assert_eq!(card.team.as_deref(), Some("demo"));
+        assert_eq!(card.team.as_deref(), card.workspace_label.as_deref());
         assert_eq!(card.role.as_deref(), Some("fixer"));
         // a member without a role: the team alone
         let card = by_title(&app, "b");
-        assert_eq!((card.team.as_deref(), card.role), (Some("fix sync"), None));
+        assert_eq!((card.team.as_deref(), card.role), (Some("demo"), None));
         // a sender outside any team
         let card = by_title(&app, "outside");
         assert_eq!((card.team, card.role), (None, None));
-        // without a purpose the team is named by its group label
+        // without a purpose: the same group label
         set_purpose(&mut app, None);
         let card = by_title(&app, "a");
-        assert_eq!(card.team.as_deref(), card.workspace_label.as_deref());
         assert_eq!(card.team.as_deref(), Some("demo"));
         assert_eq!(card.role.as_deref(), Some("fixer"));
     }
@@ -2440,7 +2441,7 @@ mod tests {
         set_purpose(&mut app, Some("third"));
         assert!(
             app.agent_notices.revision() > revision,
-            "the card's team changed"
+            "a team change re-sends the cards"
         );
         let revision = app.agent_notices.revision();
         set_role(&mut app, a, Some("lead"));
@@ -2451,7 +2452,7 @@ mod tests {
         let card = &app.agent_notice_infos()[0];
         assert_eq!(
             (card.team.as_deref(), card.role.as_deref()),
-            (Some("third"), Some("lead"))
+            (Some("demo"), Some("lead"))
         );
     }
 }

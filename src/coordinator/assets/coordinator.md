@@ -3,7 +3,7 @@
 herdr+ is a terminal runtime for coding agents. The sidebar has a top space, whose tabs are ungrouped, and
 then groups (the later spaces); each group usually holds the agents of one project. Every tab is part of
 herdr+ — agent tabs and shell tabs — and every agent sees every tab. A pane may carry a role (lead, fixer,
-reviewer, ...) and a one-line note. A group can be a *team* (its header shows ◆ and the team's purpose):
+reviewer, ...) and a one-line note. A group can be a *team* (its header shows ◆ before the group label; the team has a purpose):
 its agents are members, named by their roles.
 
 What agents may do, as herdr enforces it (a refusal names the reason):

@@ -37,9 +37,9 @@
 //! managed mark.
 //!
 //! Fork, teams (`teams.rs`): a team group's header shows `◆` in its icon
-//! slot and its purpose as the name (the mark in accent), or the group label
-//! dim before a purpose exists. Member rows carry no mark. Both are O(1)
-//! lookups in the client's team maps.
+//! slot (accent) before its group label; the purpose shows in Team info.
+//! Member rows carry no mark. Both are O(1) lookups in the client's team
+//! maps.
 //!
 //! Fork, sidebar v2 (the rows). Columns, from the content's left edge: the
 //! hover bar `▎` at 0; a header's fold marker at 1, its icon slot (team `◆`)
@@ -483,7 +483,8 @@ pub(super) fn render_tab_sidebar_with(
                 let dragged = state.dragged_workspace_id == Some(workspace.workspace_id.as_str());
                 let team = coordinator
                     .teams
-                    .and_then(|teams| teams.team(&workspace.workspace_id));
+                    .and_then(|teams| teams.team(&workspace.workspace_id))
+                    .is_some();
                 render_group_header(
                     buffer,
                     rect,
@@ -1384,15 +1385,14 @@ struct HeaderLook {
 /// A group header: ` ▾ ◆ <name> … <count> <status> `. No band (only a
 /// surface1 one while dragged); the hovered header has the bar. The name is
 /// bold: `text` for the focused or hovered group, `overlay1` folded,
-/// `subtext0` otherwise; a team shows `◆` in the icon slot and its purpose
-/// (or its label in overlay0 before it has one). The name is the only part
-/// that truncates.
+/// `subtext0` otherwise; a team shows `◆` (accent) in the icon slot before
+/// its label. The name is the only part that truncates.
 fn render_group_header(
     buffer: &mut Buffer,
     rect: Rect,
     workspace: &crate::protocol::ClientShellWorkspace,
     look: HeaderLook,
-    team: Option<&crate::api::schema::team::TeamInfo>,
+    team: bool,
     config: &ClientShellConfig,
 ) {
     const MARKER_X: u16 = 1;
@@ -1433,33 +1433,17 @@ fn render_group_header(
     } else {
         palette.subtext0
     };
-    let (name, name_color) = match team {
-        Some(team) => {
-            let (name, placeholder) = super::teams::header_label(team, &workspace.label);
-            let mark_color = if placeholder {
-                palette.overlay0
-            } else {
-                palette.accent
-            };
-            put_text(
-                buffer,
-                x.saturating_add(MARK_X),
-                y,
-                width.saturating_sub(MARK_X).min(1),
-                super::teams::TEAM_MARK,
-                Style::default().fg(mark_color),
-            );
-            (
-                name,
-                if placeholder {
-                    palette.overlay0
-                } else {
-                    name_color
-                },
-            )
-        }
-        None => (workspace.label.as_str(), name_color),
-    };
+    if team {
+        put_text(
+            buffer,
+            x.saturating_add(MARK_X),
+            y,
+            width.saturating_sub(MARK_X).min(1),
+            super::teams::TEAM_MARK,
+            Style::default().fg(palette.accent),
+        );
+    }
+    let name = workspace.label.as_str();
     let mut count = StackStr::<8>::new();
     let _ = write!(count, "{}", look.members);
     let count_width = display_width(count.as_str());

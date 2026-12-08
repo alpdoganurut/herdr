@@ -536,15 +536,8 @@ impl App {
                 let workspace_label =
                     ws.display_name_from(&self.state.terminals, &self.terminal_runtimes);
                 // Fork (cards v3): the team as its group header names it
-                // (the purpose, else the group label) and the sender's role.
-                let team = ws.team.as_ref().map(|team| {
-                    team.purpose
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|purpose| !purpose.is_empty())
-                        .unwrap_or(&workspace_label)
-                        .to_owned()
-                });
+                // (the group label) and the sender's role.
+                let team = ws.team.as_ref().map(|_| workspace_label.trim().to_owned());
                 let role = ws
                     .team
                     .as_ref()

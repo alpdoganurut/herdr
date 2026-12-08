@@ -7,9 +7,8 @@
 //! row, directly above the header, and toasts stack above it.
 //!
 //! Left: the focused tab's status as an icon only (its state colour), the
-//! tab's group when it is in one (`overlay1`, then ` · `; named as the
-//! sidebar's group header names it: the team's purpose, else the group
-//! label), the tab's name (bold), then its context use from 75 % (the tab row's rule),
+//! tab's group when it is in one (`overlay1`, then ` · `; its group label,
+//! as the sidebar's group header names it, for a team too), the tab's name (bold), then its context use from 75 % (the tab row's rule),
 //! `⚭N` running subagents and `✉N` quiet messages waiting, each only when
 //! there is something to say. Right: the view tabs `Terminal` / `Browser`
 //! and the browser dock toggle `◨` (while the companion browser docks
@@ -582,7 +581,7 @@ impl ClientShellState {
         Some(SessionHeader {
             icon: status_glyph(status, resuming, self.config.status_indicators),
             icon_color: status_glyph_color(status, resuming, palette),
-            group: super::teams::group_name(snapshot, self.active_teams(), &tab.workspace_id),
+            group: super::teams::group_name(snapshot, &tab.workspace_id),
             name: &tab.label,
             name_color: super::tab_color::tab_label_fg(tab.color, palette).unwrap_or(palette.text),
             context: usage.and_then(|usage| {

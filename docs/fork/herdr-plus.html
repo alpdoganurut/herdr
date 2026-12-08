@@ -270,7 +270,7 @@ footer{max-width:1180px;margin:0 auto;padding:2rem 1.25rem 3rem;border-top:1px s
   <p class="lede">A group of tabs becomes a team with a purpose and roles. Members know each other from their first turn.</p>
   <div class="two">
     <div class="grid" style="grid-template-columns:1fr">
-      <div class="card"><h3><span class="g">◆</span>Make team from a group</h3><p>Use <em>Make team…</em> on the group menu, <code>herdr team make &lt;group&gt; --purpose "&lt;text&gt;"</code>, or ask the coordinator. The group header then shows <code>◆ &lt;purpose&gt;</code>.</p></div>
+      <div class="card"><h3><span class="g">◆</span>Make team from a group</h3><p>Use <em>Make team…</em> on the group menu, <code>herdr team make &lt;group&gt; --purpose "&lt;text&gt;"</code>, or ask the coordinator. The group header then shows <code>◆ &lt;group label&gt;</code>; the purpose shows in Team info.</p></div>
       <div class="card"><h3><span class="g">@</span>Roles name the members</h3><p>Every Claude Code or Codex agent started in the group joins, named after its role: <code>fixer</code>, <code>reviewer</code>, <code>reviewer-2</code>. Agents message a member by its role.</p></div>
       <div class="card"><h3><span class="g">≣</span>Members know the team</h3><p>Every member knows the roster, roles and purpose from its first turn, and hears about changes on its next step.</p></div>
       <div class="card"><h3><span class="g">↩</span>Report-back rule</h3><p>A member that finishes, gets stuck on, or drops work it was given sends whoever gave it the work one short report: what is done, where the details are, what is next.</p></div>
@@ -280,7 +280,7 @@ footer{max-width:1180px;margin:0 auto;padding:2rem 1.25rem 3rem;border-top:1px s
         <div class="bar">Team info · group menu</div>
         <div class="sb" style="padding:.4rem 0">
           <div class="r"><span><span class="ac">◆</span> <span class="t b">api rewrite</span></span><span class="o0">✎</span></div>
-          <div class="r"><span class="o1">purpose: api rewrite</span><span></span></div>
+          <div class="r"><span class="o1">purpose: move the public API to v2</span><span></span></div>
           <div class="r"><span> </span><span></span></div>
           <div class="r"><span><span class="ye">●</span> <span class="t">lead</span>      <span class="o1">lead</span></span><span class="o1">8m  ✎ ×</span></div>
           <div class="r"><span><span class="re">●</span> <span class="t">planner</span>   <span class="o1">planner</span></span><span class="re">3m  <span class="o1">✎ ×</span></span></div>
@@ -376,7 +376,7 @@ footer{max-width:1180px;margin:0 auto;padding:2rem 1.25rem 3rem;border-top:1px s
         <tr><td class="m re">★</td><td>Important: reminds you while the agent waits on you</td></tr>
         <tr><td class="m o0">◷ ◑ ☼</td><td>Scheduled reminder: minutes, hours, daily</td></tr>
         <tr><td class="m"><span class="o0">◎</span> <span class="ac">◎</span> <span class="ye">◉</span></td><td>Browser pages: dim, the tab has pages; lit, its agent used the browser in the last 2 min; <span class="m ye">◉</span> a page needs you</td></tr>
-        <tr><td class="m ac">◆</td><td>Team: on the group header, with its purpose (Active entries and agent notifications name it too)</td></tr>
+        <tr><td class="m ac">◆</td><td>Team: on the group header, before the group label (Active entries and agent notifications name the team by its label too; the purpose is in Team info)</td></tr>
         <tr><td class="m"><span class="cl gl">⧆</span> <span class="cx gl">⧇</span></td><td>Agent icon (Claude Code / Codex), on the focused row, pulsing while it works</td></tr>
         <tr><td class="m re"><svg class="ic" viewBox="0 0 16 16"><path d="M8 1.5a2.3 2.3 0 0 0-2.3 2.3v3.9a2.3 2.3 0 0 0 4.6 0V3.8A2.3 2.3 0 0 0 8 1.5zM4.2 7.4a3.8 3.8 0 0 0 7.6 0M8 11.3v2.6M5.6 13.9h4.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></td><td>Voice mode: red mic live, dim mic muted (Codex)</td></tr>
         <tr><td class="m o0"><svg class="ic" viewBox="0 0 16 16"><path d="M6 2h4l-.6 4 2.1 2.2H4.5L6.6 6zM8 8.2V14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></td><td>Pinned tab, in the left gutter</td></tr>

@@ -256,13 +256,15 @@ async fn fork_smoke_a_machine_not_shown_still_pushes_and_stays_apart() {
                 (&local_id, "alpha", "beta"),
             ] {
                 let text = shown(&mut shell, endpoint_id);
-                assert!(text.contains(&format!("{name} purpose")), "{text}");
+                // The machine's own team push: its group header carries the
+                // team mark before the group label (the purpose is in Team info).
+                assert!(text.contains(&format!("◆ {name}")), "{text}");
                 assert!(!text.contains(other), "{text}");
                 assert!(text.contains("Pinned"), "{text}");
             }
         } else {
             let text = shown(&mut shell, &remote_id);
-            assert!(text.contains("beta purpose"), "{text}");
+            assert!(text.contains("◆ beta"), "{text}");
         }
     }
     // Shown, then left again: later changes still arrive.

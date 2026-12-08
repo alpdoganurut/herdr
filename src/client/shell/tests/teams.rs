@@ -1,5 +1,5 @@
 //! Teams on the client (fork): the `endpoint.teams.v1` state, the group
-//! header's mark and purpose, the member rows' dim mark, and the team items
+//! header's mark and group label, the member rows' dim mark, and the team items
 //! of the group and tab menus (gated on `team.get`).
 
 use super::*;
@@ -262,34 +262,29 @@ fn team_methods() -> Vec<String> {
 }
 
 #[test]
-fn the_header_shows_the_mark_and_the_purpose() {
-    let mut state = team_state(Some("fix sync"));
-    let (text, rect, frame) = header(&mut state);
-    assert!(text.contains("▾ ◆ fix sync"), "{text:?}");
-    assert!(
-        !text.contains("search-it"),
-        "the purpose replaces the label"
-    );
-    assert!(text.contains('3'), "the member count stays: {text:?}");
-    let buffer = frame.to_ratatui_buffer().expect("buffer");
-    let mark_x = rect.x + 3;
-    assert_eq!(buffer[(mark_x, rect.y)].symbol(), "◆");
-    assert_eq!(buffer[(mark_x, rect.y)].fg, state.config.palette.accent);
-    assert_ne!(
-        buffer[(mark_x + 2, rect.y)].fg,
-        state.config.palette.overlay0
-    );
-}
-
-#[test]
-fn the_header_shows_the_group_label_dim_until_there_is_a_purpose() {
-    let mut state = team_state(None);
-    let (text, rect, frame) = header(&mut state);
-    assert!(text.contains("▾ ◆ search-it"), "{text:?}");
-    let buffer = frame.to_ratatui_buffer().expect("buffer");
-    let palette = &state.config.palette;
-    assert_eq!(buffer[(rect.x + 3, rect.y)].fg, palette.overlay0);
-    assert_eq!(buffer[(rect.x + 5, rect.y)].fg, palette.overlay0);
+fn the_header_shows_the_mark_and_the_group_label() {
+    // With or without a purpose: the group label names the team, never the
+    // purpose (it shows in Team info), the mark in accent, the name bright.
+    for purpose in [Some("keep other games' names out of our game repos"), None] {
+        let mut state = team_state(purpose);
+        let (text, rect, frame) = header(&mut state);
+        assert!(text.contains("▾ ◆ search-it"), "{text:?}");
+        assert!(
+            !text.contains("keep other"),
+            "the purpose stays out: {text:?}"
+        );
+        assert!(text.contains('3'), "the member count stays: {text:?}");
+        let buffer = frame.to_ratatui_buffer().expect("buffer");
+        let palette = &state.config.palette;
+        let mark_x = rect.x + 3;
+        assert_eq!(buffer[(mark_x, rect.y)].symbol(), "◆");
+        assert_eq!(buffer[(mark_x, rect.y)].fg, palette.accent, "{purpose:?}");
+        assert_ne!(
+            buffer[(mark_x + 2, rect.y)].fg,
+            palette.overlay0,
+            "{purpose:?}"
+        );
+    }
 }
 
 #[test]
@@ -318,7 +313,7 @@ fn team_mark_only_on_the_header() {
         );
     }
     let (text, _, _) = header(&mut state);
-    assert!(text.contains("▾ ◆ ship it"), "{text:?}");
+    assert!(text.contains("▾ ◆ search-it"), "{text:?}");
 }
 
 #[test]

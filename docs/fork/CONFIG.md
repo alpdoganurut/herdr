@@ -70,7 +70,7 @@ One row at the bottom of the session area, the window's last row right of the si
 | Part | What it shows or does | Shown when |
 |---|---|---|
 | Status icon (first cell) | `●` working (yellow), `○` idle (green), `◉` blocked (red), `●` done (teal), `◌` suspended, `↻` restarting or waking (yellow); `ui.status_indicators = "symbols"` uses the sidebar's symbol set | Always |
-| Group, then ` · ` | The tab's group, dim (`overlay1`), named as the sidebar's group header names it (the team's purpose, else the group label). It only takes the cells the whole name leaves: it shortens with `…` and drops once fewer than 4 of its cells fit | While the tab is in a group |
+| Group, then ` · ` | The tab's group, dim (`overlay1`), named as the sidebar's group header names it: the group label, for a team too (the team's purpose shows in Team info). It only takes the cells the whole name leaves: it shortens with `…` and drops once fewer than 4 of its cells fit | While the tab is in a group |
 | Tab name | Bold, in its colour tag; truncates first when the row is narrow | Always |
 | `NN%` | The fullest context use of the tab's agents, as on the tab row (yellow, red from 90 %) | From 75 %, while `[ui] sidebar_context_usage` is on |
 | `⚭N` | Running subagents | When not zero |

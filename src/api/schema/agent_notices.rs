@@ -143,7 +143,7 @@ pub struct AgentNoticeInfo {
     /// since the Unix epoch.
     pub unix: u64,
     /// Fork (cards v3): the sender's team when its group is a team: the
-    /// purpose, else the group label.
+    /// group label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<String>,
     /// Fork (cards v3): the sender's role in that team, when set.

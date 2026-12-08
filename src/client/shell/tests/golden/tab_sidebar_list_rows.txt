@@ -51,7 +51,7 @@
 07|                              │|
    00-29 -/sidebar_bg
    30-30 surface1/sidebar_bg
-08| ▾ ◆ Search It            3 ● │|
+08| ▾ ◆ search-it            3 ● │|
    00-00 -/sidebar_bg
    01-01 subtext0/sidebar_bg
    02-02 -/sidebar_bg
