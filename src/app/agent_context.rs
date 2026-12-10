@@ -69,13 +69,35 @@ pub(crate) struct ProbeRequest {
     session: ContextSession,
 }
 
-/// One read: the pane, the session it was read for (agent and id) and the
-/// usage found, if any.
-pub(crate) type ProbeResult = (
-    TerminalId,
-    (ContextAgent, String),
-    Option<crate::agent_context::TranscriptUsage>,
-);
+/// One read: the pane, the session it was read for (agent and id), the
+/// later session it was read from instead, if any, and the usage found.
+pub(crate) struct ProbeResult {
+    terminal_id: TerminalId,
+    session: (ContextAgent, String),
+    /// Fork (session chains): the newest session of a Claude conversation
+    /// that went on in another one (backgrounded into Claude's background
+    /// host, forked): the pane follows it when the result is applied.
+    followed: Option<crate::agent_resume::PersistedAgentSession>,
+    usage: Option<crate::agent_context::TranscriptUsage>,
+}
+
+impl ProbeResult {
+    /// A read of the session the pane tracks, for tests.
+    #[cfg(test)]
+    pub(crate) fn read(
+        terminal_id: &TerminalId,
+        agent: ContextAgent,
+        id: &str,
+        usage: Option<crate::agent_context::TranscriptUsage>,
+    ) -> Self {
+        Self {
+            terminal_id: terminal_id.clone(),
+            session: (agent, id.into()),
+            followed: None,
+            usage,
+        }
+    }
+}
 
 pub(crate) struct ProbeOutcome {
     cache: ContextCache,
@@ -245,7 +267,35 @@ impl App {
         let mut changed = false;
         // Fork (agent handoff): the stored reads, for the automatic trigger.
         let mut stored: Vec<TerminalId> = Vec::new();
-        for (terminal_id, (agent, session_id), usage) in results {
+        for ProbeResult {
+            terminal_id,
+            session: (agent, session_id),
+            followed,
+            usage,
+        } in results
+        {
+            // Fork (session chains): the conversation went on in another
+            // session: the pane follows it first (refused when another
+            // pane records that session; the value is then dropped).
+            let session_id = match followed {
+                Some(next) => {
+                    let next_id = next.session_ref.value.clone();
+                    if !self.follow_continued_agent_session(&terminal_id, &session_id, next) {
+                        continue;
+                    }
+                    // The read was of the session the pane runs now.
+                    if let Some(mark) = self
+                        .agent_context
+                        .marks
+                        .get_mut(&terminal_id)
+                        .filter(|mark| mark.session.0 == agent && mark.session.1 == session_id)
+                    {
+                        mark.session.1 = next_id.clone();
+                    }
+                    next_id
+                }
+                None => session_id,
+            };
             let value = usage.as_ref().and_then(|usage| {
                 crate::agent_context::resolve_usage(
                     agent,
@@ -353,18 +403,36 @@ fn run_agent_context_probe(
     let results = requests
         .into_iter()
         .map(|request| {
-            let usage = cache.usage(&request.session, |session| {
+            // Fork (session chains): a Claude conversation that went on in
+            // another session is read there (its transcript's
+            // `continued-in` record, cached by the chain reader).
+            let followed = match (request.session.agent, home.as_deref()) {
+                (ContextAgent::Claude, Some(home)) => {
+                    crate::agent_session_chain::advance_for_read_in(&request.session.session, home)
+                }
+                _ => None,
+            };
+            let read = match &followed {
+                Some(next) => ContextSession {
+                    agent: request.session.agent,
+                    id: next.session_ref.value.clone(),
+                    session: next.clone(),
+                },
+                None => request.session.clone(),
+            };
+            let usage = cache.usage(&read, |session| {
                 crate::agent_context::locate_session_file(
                     session,
                     home.as_deref(),
                     codex_root.as_deref(),
                 )
             });
-            (
-                request.terminal_id,
-                (request.session.agent, request.session.id),
+            ProbeResult {
+                terminal_id: request.terminal_id,
+                session: (request.session.agent, request.session.id),
+                followed,
                 usage,
-            )
+            }
         })
         .collect();
     ProbeOutcome { cache, results }
@@ -405,6 +473,15 @@ mod tests {
             session_ref: crate::agent_resume::AgentSessionRef::id(session_id).unwrap(),
             transcript_path: None,
         });
+    }
+
+    fn read(
+        terminal_id: &TerminalId,
+        agent: ContextAgent,
+        id: &str,
+        usage: Option<TranscriptUsage>,
+    ) -> ProbeResult {
+        ProbeResult::read(terminal_id, agent, id, usage)
     }
 
     fn usage(used: u64) -> Option<TranscriptUsage> {
@@ -461,9 +538,10 @@ mod tests {
         let (mut app, terminal_id) = app_with_pane();
         run_claude(&mut app, &terminal_id, "s-1");
         assert_eq!(app.state.agent_context_view_rev, 0);
-        assert!(app.apply_agent_context_results(vec![(
-            terminal_id.clone(),
-            (ContextAgent::Claude, "s-1".into()),
+        assert!(app.apply_agent_context_results(vec![read(
+            &terminal_id,
+            ContextAgent::Claude,
+            "s-1",
             usage(164_000)
         )]));
         let rev = app.state.agent_context_view_rev;
@@ -496,22 +574,25 @@ mod tests {
             (164_000, 200_000, 82)
         );
         // The same value again: no push.
-        assert!(!app.apply_agent_context_results(vec![(
-            terminal_id.clone(),
-            (ContextAgent::Claude, "s-1".into()),
+        assert!(!app.apply_agent_context_results(vec![read(
+            &terminal_id,
+            ContextAgent::Claude,
+            "s-1",
             usage(164_000)
         )]));
         assert_eq!(app.state.agent_context_view_rev, rev);
         // A result for an agent or a session the pane no longer runs is
         // dropped.
-        assert!(!app.apply_agent_context_results(vec![(
-            terminal_id.clone(),
-            (ContextAgent::Claude, "s-0".into()),
+        assert!(!app.apply_agent_context_results(vec![read(
+            &terminal_id,
+            ContextAgent::Claude,
+            "s-0",
             usage(1)
         )]));
-        assert!(!app.apply_agent_context_results(vec![(
-            terminal_id.clone(),
-            (ContextAgent::Codex, "s-1".into()),
+        assert!(!app.apply_agent_context_results(vec![read(
+            &terminal_id,
+            ContextAgent::Codex,
+            "s-1",
             usage(1)
         )]));
         // Moves re-send; other events do not.
@@ -528,9 +609,10 @@ mod tests {
         app.agents_config
             .context_window
             .insert("claude".into(), 1_000_000);
-        app.apply_agent_context_results(vec![(
-            terminal_id.clone(),
-            (ContextAgent::Claude, "s-1".into()),
+        app.apply_agent_context_results(vec![read(
+            &terminal_id,
+            ContextAgent::Claude,
+            "s-1",
             usage(164_000),
         )]);
         assert_eq!(
@@ -562,6 +644,61 @@ mod tests {
         assert_eq!(app.state.terminals[&terminal_id].agent_context, None);
         assert_eq!(app.state.agent_context_view_rev, rev + 1);
         assert!(app.agent_context_panes().is_empty());
+    }
+
+    /// Fork (session chains): a conversation backgrounded or forked into
+    /// another session is read where it went on, and the pane follows it.
+    #[test]
+    fn a_continued_claude_conversation_is_read_and_followed_where_it_went_on() {
+        use crate::agent_session_chain::test_support::{entry, record, Project};
+        const OLD: &str = "a1111111-1111-4111-8111-111111111111";
+        const NEW: &str = "b2222222-2222-4222-8222-222222222222";
+        let used = |tokens: u64| {
+            format!(
+                "{{\"type\":\"assistant\",\"message\":{{\"model\":\"claude-opus-5-5\",\"usage\":{{\"input_tokens\":1,\"cache_read_input_tokens\":{tokens},\"output_tokens\":0}}}}}}"
+            )
+        };
+        let project = Project::new("context-follow");
+        project.write(OLD, &[entry(OLD), used(97_999), record(OLD, NEW)]);
+        project.write(NEW, &[entry(NEW), used(185_999)]);
+        let (mut app, terminal_id) = app_with_pane();
+        let terminal = app.state.terminals.get_mut(&terminal_id).expect("terminal");
+        terminal.set_detected_agent_process_at(crate::detect::Agent::Claude, Instant::now());
+        terminal.set_persisted_agent_session(project.session(OLD));
+
+        let now = Instant::now();
+        let (requests, _) = app.agent_context_requests(now);
+        assert_eq!(requests[0].session.id, OLD);
+        // As the tick marks a read it starts.
+        app.agent_context.marks.insert(
+            terminal_id.clone(),
+            ReadMark {
+                session: (ContextAgent::Claude, OLD.into()),
+                state_change_seq: app.state.terminals[&terminal_id].last_agent_state_change_seq,
+                at: now,
+            },
+        );
+        let outcome = run_agent_context_probe(
+            requests,
+            ContextCache::default(),
+            Some(project.dir.clone()),
+            None,
+        );
+        assert!(app.apply_agent_context_results(outcome.results));
+        let terminal = &app.state.terminals[&terminal_id];
+        assert_eq!(
+            terminal.agent_context.map(ContextUsage::percent),
+            Some(93),
+            "read from the session it went on in"
+        );
+        let session = terminal.persistable_agent_session().expect("a session");
+        assert_eq!(session.session_ref.value, NEW, "the pane follows it");
+        app.state.assert_invariants_for_test();
+        assert_eq!(session.transcript_path, Some(project.file(NEW)));
+        assert!(
+            app.agent_context_requests(now).0.is_empty(),
+            "the read counts for the followed session"
+        );
     }
 
     #[test]

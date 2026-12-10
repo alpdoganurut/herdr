@@ -440,6 +440,15 @@ crate::cli::projection::cli_params! {
         /// first element must be a plain command name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub resume_argv: Option<Vec<String>> => Field::new(None).input(binding::resume()),
+        /// Fork: the kind of agent session that reported (Claude Code's
+        /// `CLAUDE_CODE_SESSION_KIND`; `bg` is its background host, whose
+        /// reports never rebind a pane to another conversation).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_kind: Option<String> => Field::new(None::<String>),
+        /// Fork: what started a background session (Claude Code's
+        /// `CLAUDE_BG_SOURCE`), for the log.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub bg_source: Option<String> => Field::new(None::<String>),
     }
 }
 

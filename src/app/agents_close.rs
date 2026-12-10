@@ -344,7 +344,8 @@ impl App {
                     }
                     NotSuspendableReason::NoSession
                     | NotSuspendableReason::NoResumePlan
-                    | NotSuspendableReason::Remote => {
+                    | NotSuspendableReason::Remote
+                    | NotSuspendableReason::BackgroundHost => {
                         plan.unresumable.push(AgentsUnresumableInfo {
                             name,
                             agent,

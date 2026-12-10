@@ -441,6 +441,8 @@ mod tests {
                     agent_session_path: None,
                     session_start_source: Some(source.into()),
                     resume_argv: None,
+                    session_kind: None,
+                    bg_source: None,
                 }),
             })
         };

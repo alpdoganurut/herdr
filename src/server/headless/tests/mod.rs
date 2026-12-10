@@ -8031,6 +8031,8 @@ fn api_report_agent_stores_valid_resume_argv_and_rejects_invalid() {
                     agent_session_path: None,
                     session_start_source: None,
                     resume_argv: Some(vec!["intruder".into()]),
+                    session_kind: None,
+                    bg_source: None,
                 },
             ),
         },
@@ -8075,6 +8077,8 @@ fn api_resume_argv_is_ignored_when_its_session_report_is_refused() {
             agent_session_path: None,
             session_start_source: None,
             resume_argv: Some(vec!["claude".into(), "--resume".into(), session.into()]),
+            session_kind: None,
+            bg_source: None,
         })
     };
 
@@ -8215,6 +8219,8 @@ fn completion_guard_api_session_replacement_does_not_notify_finished() {
                     agent_session_id: None,
                     agent_session_path: Some(new_session.clone()),
                     resume_argv: None,
+                    session_kind: None,
+                    bg_source: None,
                     session_start_source: Some(reason.into()),
                 }),
             );

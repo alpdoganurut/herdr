@@ -1742,6 +1742,26 @@ impl App {
             session_ref.as_ref(),
             params.agent_session_path.as_deref(),
         );
+        // Fork (session chains): Claude's background host and processes
+        // outside the pane never move it to another conversation; a fork
+        // made in the pane, or the session its transcript says it went on
+        // in, does.
+        let Some(session_start_source) = self.screen_claude_session_report(
+            ws_idx,
+            pane_id,
+            crate::app::agents_model::ClaudeSessionReport {
+                source: &params.source,
+                agent_label: &agent_label,
+                session_ref: session_ref.as_ref(),
+                start_source: crate::agent_resume::normalize_session_start_source(
+                    params.session_start_source,
+                ),
+                session_kind: params.session_kind.as_deref(),
+                bg_source: params.bg_source.as_deref(),
+            },
+        ) else {
+            return encode_success(id, ResponseResult::Ok {});
+        };
         self.handle_internal_event(crate::events::AppEvent::AgentSessionReported {
             pane_id,
             session_ref: session_ref.clone(),
@@ -1749,9 +1769,7 @@ impl App {
             source: params.source.clone(),
             agent_label: agent_label.clone(),
             seq: params.seq,
-            session_start_source: crate::agent_resume::normalize_session_start_source(
-                params.session_start_source,
-            ),
+            session_start_source,
         });
         let applied =
             report_is_newer && self.session_report_applied(ws_idx, pane_id, session_ref.as_ref());

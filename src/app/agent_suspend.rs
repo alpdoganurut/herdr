@@ -102,6 +102,22 @@ pub(crate) enum NotSuspendableReason {
     /// Fork: the agent runs on another machine behind a remote-shell client
     /// (src/detect/remote.rs); the local process is the client.
     Remote,
+    /// Fork (session chains): the agent's conversation runs in Claude's
+    /// background host (src/agent_session_chain.rs); a relaunch would run
+    /// it twice.
+    BackgroundHost,
+}
+
+/// Fork (session chains): why a conversation Claude's background host runs
+/// is not suspended, restarted or resumed by herdr.
+pub(super) fn background_host_reason(
+    worker: &crate::agent_session_chain::BackgroundWorker,
+) -> String {
+    format!(
+        "its conversation {id} runs in Claude's background host (pid {pid}); attach with `claude attach {id}` or end it with `claude stop {id}` first",
+        id = worker.session_id,
+        pid = worker.pid,
+    )
 }
 
 /// What a suspend needs once every check passed.
@@ -133,6 +149,13 @@ pub(super) enum AgentActivateError {
     TerminalUnavailable {
         target: String,
         reason: String,
+    },
+    /// Fork (session chains): the parked conversation runs in Claude's
+    /// background host now; resuming it would run it twice.
+    BackgroundHost {
+        target: String,
+        session_id: String,
+        pid: u32,
     },
     /// Fork (suspended release): the released pane's directory is gone and
     /// could not be recreated; the agent stays suspended.
@@ -444,6 +467,19 @@ impl App {
             session,
             exit_input,
         } = self.suspend_checks(target, resolved, force)?;
+        // Fork (session chains): the conversation went on in a later
+        // session: the pane, its queued and quiet messages follow it before
+        // the record is parked on it.
+        if let Some(tracked) = self
+            .state
+            .terminals
+            .get(&terminal_id)
+            .and_then(crate::terminal::TerminalState::suspendable_agent_session)
+            .map(|tracked| tracked.session_ref.value)
+            .filter(|tracked| *tracked != session.session_ref.value)
+        {
+            self.follow_continued_agent_session(&terminal_id, &tracked, session.clone());
+        }
         // Fork (agent change dir): the agent's own directory, when it moved
         // away from its shell's (a `/cd`, also one typed by hand), is where
         // the relaunch runs.
@@ -638,6 +674,17 @@ impl App {
                 kind: NotSuspendableReason::NoSession,
             });
         };
+        // Fork (session chains): the conversation as it went on, and never
+        // one Claude's background host runs (a relaunch would resume it
+        // twice).
+        let session = self.resolve_suspend_session(&terminal_id, session);
+        if let Some(worker) = Self::background_host_refusal(&session) {
+            return Err(AgentSuspendError::NotSuspendable {
+                target: target.to_string(),
+                reason: background_host_reason(&worker),
+                kind: NotSuspendableReason::BackgroundHost,
+            });
+        }
         if crate::agent_resume::plan(&session.source, &session.agent, &session.session_ref)
             .is_none()
         {
@@ -1033,6 +1080,21 @@ impl App {
             .cloned()
             .ok_or_else(not_found)?;
         self.advance_suspended_agent_session(&terminal_id);
+        // Fork (session chains): never resume a conversation Claude's
+        // background host runs now.
+        if let Some(worker) = self
+            .state
+            .terminals
+            .get(&terminal_id)
+            .and_then(|terminal| terminal.suspended_agent.as_ref())
+            .and_then(|record| Self::background_host_refusal(&record.session))
+        {
+            return Err(AgentActivateError::BackgroundHost {
+                target: target.to_string(),
+                session_id: worker.session_id,
+                pid: worker.pid,
+            });
+        }
         // Fork (agent change dir): a kept shell elsewhere than the session's
         // directory is replaced by one started there.
         self.relocate_kept_shell_for_agent_dir(&terminal_id, resolved);
@@ -1254,6 +1316,105 @@ impl App {
             record.session = next;
             self.state.mark_session_dirty();
         }
+    }
+
+    /// Fork (session chains): a live Claude pane whose conversation `from`
+    /// went on in `next` (backgrounded into Claude's background host, or
+    /// forked) follows it: its session records, queued and quiet messages
+    /// name `next` and the session file is saved with it. Refused when
+    /// another pane already records `next`. The context reader calls it off
+    /// the render path. True when the pane moved.
+    pub(crate) fn follow_continued_agent_session(
+        &mut self,
+        terminal_id: &TerminalId,
+        from: &str,
+        next: crate::agent_resume::PersistedAgentSession,
+    ) -> bool {
+        let to = next.session_ref.value.clone();
+        if self.session_recorded_elsewhere(Some(terminal_id), &to) {
+            tracing::debug!(
+                terminal = %terminal_id,
+                from,
+                to = %to,
+                "another pane records the session a conversation went on in; not following it"
+            );
+            return false;
+        }
+        let Some(terminal) = self.state.terminals.get_mut(terminal_id) else {
+            return false;
+        };
+        if !terminal.follow_continued_agent_session(from, next) {
+            return false;
+        }
+        tracing::info!(
+            terminal = %terminal_id,
+            from,
+            to = %to,
+            "the pane's Claude conversation went on in another session; following it"
+        );
+        self.follow_queued_session(from, &to);
+        self.state.mark_session_dirty();
+        true
+    }
+
+    /// Fork (session chains): the session a suspend or restart of `session`
+    /// (the pane's tracked one) acts on: the newest session of its chain
+    /// (the conversation went on there), cross-checked with the agent's
+    /// command line. A tracked id is trusted over the command line, which
+    /// names only the launch session (`/clear` and `/resume` move on from
+    /// it); a mismatch the chain does not explain is logged.
+    fn resolve_suspend_session(
+        &self,
+        terminal_id: &TerminalId,
+        session: crate::agent_resume::PersistedAgentSession,
+    ) -> crate::agent_resume::PersistedAgentSession {
+        let resolved = match crate::agent_session_chain::advance(&session) {
+            Some(next)
+                if !self.session_recorded_elsewhere(Some(terminal_id), &next.session_ref.value) =>
+            {
+                next
+            }
+            _ => session,
+        };
+        let agent = self
+            .state
+            .terminals
+            .get(terminal_id)
+            .and_then(crate::terminal::TerminalState::effective_known_agent);
+        let argv = agent
+            .filter(|agent| *agent == crate::detect::Agent::Claude)
+            .and_then(|agent| {
+                self.agent_process_argvs(terminal_id, false)
+                    .0?
+                    .iter()
+                    .find_map(|argv| {
+                        crate::agent_resume::persisted_session_from_process_argv(agent, argv)
+                    })
+            });
+        if let Some(argv) = argv.filter(|argv| {
+            argv.session_ref.value != resolved.session_ref.value
+                && !crate::agent_session_chain::continues_in(argv, &resolved.session_ref.value)
+        }) {
+            tracing::debug!(
+                terminal = %terminal_id,
+                tracked = %resolved.session_ref.value,
+                argv = %argv.session_ref.value,
+                "the agent's tracked session is not its command line's or a later one (a /clear or /resume in the pane); keeping the tracked one"
+            );
+        }
+        resolved
+    }
+
+    /// Fork (session chains): whether `session` (or the session it went on
+    /// in) runs in Claude's background host now; relaunching it with
+    /// `--resume` would run one conversation twice.
+    fn background_host_refusal(
+        session: &crate::agent_resume::PersistedAgentSession,
+    ) -> Option<crate::agent_session_chain::BackgroundWorker> {
+        if (session.source.as_str(), session.agent.as_str()) != ("herdr:claude", "claude") {
+            return None;
+        }
+        crate::agent_session_chain::background_worker(&session.session_ref.value)
     }
 
     /// Fork (session chains): whether a terminal other than `except`
@@ -1694,6 +1855,21 @@ impl App {
                     ),
                 }
             }
+            // Fork (session chains).
+            AgentActivateError::BackgroundHost {
+                target,
+                session_id,
+                pid,
+            } => crate::api::schema::ErrorBody {
+                code: "agent_in_background_host".into(),
+                message: format!(
+                    "suspended agent {target} cannot be resumed: {}",
+                    background_host_reason(&crate::agent_session_chain::BackgroundWorker {
+                        session_id,
+                        pid
+                    })
+                ),
+            },
             AgentActivateError::CwdUnavailable { target, cwd } => crate::api::schema::ErrorBody {
                 code: "cwd_unavailable".into(),
                 message: format!(
@@ -3382,6 +3558,138 @@ mod tests {
         let app = activate_parked(project.session(ID));
         let terminal = &app.state.terminals[&root_terminal_id(&app)];
         assert_eq!(terminal.persisted_agent_session, Some(project.session(ID)));
+    }
+
+    // ----- fork (session chains): forked and backgrounded conversations ---
+
+    const CHAIN_OLD: &str = "a1111111-1111-4111-8111-111111111111";
+    const CHAIN_NEW: &str = "b2222222-2222-4222-8222-222222222222";
+
+    /// A live, idle Claude agent `reviewer` tracking `session`, with a
+    /// runtime that records its input.
+    fn host_claude_tracking(
+        app: &mut App,
+        session: crate::agent_resume::PersistedAgentSession,
+    ) -> tokio::sync::mpsc::Receiver<bytes::Bytes> {
+        let terminal_id = root_terminal_id(app);
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+        terminal.set_persisted_agent_session(session);
+        terminal.set_agent_name("reviewer".into());
+        let (runtime, rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.terminal_runtimes.insert(terminal_id, runtime);
+        rx
+    }
+
+    #[tokio::test]
+    async fn restart_relaunches_the_session_a_conversation_went_on_in() {
+        let project = crate::agent_session_chain::test_support::Project::new("restart-chain");
+        project.session_file(CHAIN_OLD, Some(CHAIN_NEW));
+        project.session_file(CHAIN_NEW, None);
+        let mut app = test_app();
+        let mut rx = host_claude_tracking(&mut app, project.session(CHAIN_OLD));
+        let terminal_id = root_terminal_id(&app);
+        // A message queued for the conversation under its old id.
+        let queued: super::super::message_queue::QueuedMessage =
+            serde_json::from_value(serde_json::json!({
+                "message": {"unix": 1, "to_pane": "w1:p1", "text": "hi", "outcome": "queued"},
+                "envelope": "hi",
+                "terminal_id": terminal_id.to_string(),
+                "session": CHAIN_OLD,
+                "expires_unix": u64::from(u32::MAX),
+            }))
+            .expect("a queued message");
+        app.message_queue.entries.push(queued);
+
+        let response = restart(&mut app, "reviewer");
+        assert_eq!(response["result"]["type"], "agent_restarted", "{response}");
+        let record = app.state.terminals[&terminal_id]
+            .suspended_agent
+            .as_ref()
+            .expect("parked");
+        assert_eq!(record.session.session_ref.value, CHAIN_NEW);
+        assert_eq!(
+            app.message_queue.entries[0].session.as_deref(),
+            Some(CHAIN_NEW),
+            "the queued message follows the conversation"
+        );
+        app.state.assert_invariants_for_test();
+        assert_eq!(
+            next_input(&mut rx).await,
+            bytes::Bytes::from_static(b"/exit")
+        );
+        assert_eq!(next_input(&mut rx).await, bytes::Bytes::from_static(b"\r"));
+        observe_exit(&mut app);
+        assert!(app.start_pending_agent_restarts(Instant::now()));
+        let sent = String::from_utf8(next_input(&mut rx).await.to_vec()).unwrap();
+        assert!(sent.contains(CHAIN_NEW), "resumes the newest: {sent:?}");
+        assert!(!sent.contains(CHAIN_OLD), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn suspend_and_restart_refuse_a_conversation_in_claudes_background_host() {
+        let project = crate::agent_session_chain::test_support::Project::new("restart-bg-host");
+        project.session_file(CHAIN_OLD, Some(CHAIN_NEW));
+        project.session_file(CHAIN_NEW, None);
+        let me = std::process::id();
+        crate::agent_session_chain::test_support::write_roster(&project, &[(CHAIN_NEW, me)]);
+        let mut app = test_app();
+        let mut rx = host_claude_tracking(&mut app, project.session(CHAIN_OLD));
+
+        for response in [restart(&mut app, "reviewer"), suspend(&mut app, "reviewer")] {
+            assert_eq!(
+                response["error"]["code"], "agent_not_suspendable",
+                "{response}"
+            );
+            let message = response["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("background host"), "{message}");
+            assert!(message.contains(&format!("pid {me}")), "{message}");
+            assert!(
+                message.contains(&format!("claude attach {CHAIN_NEW}")),
+                "{message}"
+            );
+        }
+        assert!(rx.try_recv().is_err(), "nothing was typed");
+        assert_ne!(agent_status(&mut app, "reviewer"), AgentStatus::Suspended);
+        app.state.assert_invariants_for_test();
+
+        // The host gone (a dead pid stays in the roster): restarts again.
+        crate::agent_session_chain::test_support::write_roster(
+            &project,
+            &[(CHAIN_NEW, 0x7fff_fff0)],
+        );
+        let response = restart(&mut app, "reviewer");
+        assert_eq!(response["result"]["type"], "agent_restarted", "{response}");
+        crate::agent_session_chain::test_support::use_roster(None);
+    }
+
+    #[tokio::test]
+    async fn activation_refuses_a_parked_conversation_in_claudes_background_host() {
+        let project = crate::agent_session_chain::test_support::Project::new("activate-bg-host");
+        project.session_file(CHAIN_OLD, None);
+        let me = std::process::id();
+        crate::agent_session_chain::test_support::write_roster(&project, &[(CHAIN_OLD, me)]);
+        let mut app = test_app();
+        let terminal_id = root_terminal_id(&app);
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .restore_suspended_agent(
+                "claude".into(),
+                Some("reviewer".into()),
+                project.session(CHAIN_OLD),
+            );
+        let response = activate(&mut app, "reviewer");
+        assert_eq!(
+            response["error"]["code"], "agent_in_background_host",
+            "{response}"
+        );
+        assert!(response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("claude attach")));
+        assert!(app.state.terminals[&terminal_id].suspended_agent.is_some());
+        crate::agent_session_chain::test_support::use_roster(None);
     }
 
     // ----- fork (force suspend) ---------------------------------------------

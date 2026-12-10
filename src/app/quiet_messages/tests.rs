@@ -1111,6 +1111,8 @@ fn report_session(app: &mut App, fixer: &str, session: &str, seq: u64, start: &s
             agent_session_path: None,
             session_start_source: Some(start.into()),
             resume_argv: None,
+            session_kind: None,
+            bg_source: None,
         }),
     );
     assert!(reply.get("error").is_none(), "{reply}");

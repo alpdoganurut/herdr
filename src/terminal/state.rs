@@ -756,6 +756,66 @@ impl TerminalState {
         self.process_agent_session.is_some()
     }
 
+    /// Fork (session chains): the pane's Claude conversation `from` went on
+    /// in `next` (its transcript's `continued-in` record names it; the App
+    /// reads that off the render path). Every live record of `from` (the
+    /// hook authority's, the persisted and launch sessions, the argv one)
+    /// now names `next`, and `next`'s transcript path is remembered. A
+    /// parked agent is left to its activation. True when a record moved.
+    pub fn follow_continued_agent_session(
+        &mut self,
+        from: &str,
+        next: crate::agent_resume::PersistedAgentSession,
+    ) -> bool {
+        use crate::agent_resume::{AgentSessionRef, AgentSessionRefKind};
+        if self.suspended_agent.is_some()
+            || (next.source.as_str(), next.agent.as_str()) != ("herdr:claude", "claude")
+            || next.session_ref.kind != AgentSessionRefKind::Id
+        {
+            return false;
+        }
+        let names_from = |source: &str, agent: &str, session_ref: &AgentSessionRef| {
+            (source, agent) == ("herdr:claude", "claude")
+                && session_ref.kind == AgentSessionRefKind::Id
+                && session_ref.value == from
+        };
+        let mut moved = false;
+        if let Some(authority) = self.hook_authority.as_mut() {
+            if authority.session_ref.as_ref().is_some_and(|session_ref| {
+                names_from(&authority.source, &authority.agent_label, session_ref)
+            }) {
+                authority.session_ref = Some(next.session_ref.clone());
+                moved = true;
+            }
+        }
+        for slot in [
+            &mut self.persisted_agent_session,
+            &mut self.managed_agent_launch_session,
+            &mut self.process_agent_session,
+        ] {
+            if let Some(session) = slot.as_mut() {
+                if names_from(&session.source, &session.agent, &session.session_ref) {
+                    *session = crate::agent_resume::PersistedAgentSession {
+                        transcript_path: None,
+                        ..next.clone()
+                    };
+                    moved = true;
+                }
+            }
+        }
+        if moved {
+            if let Some(path) = next.transcript_path {
+                self.remember_agent_transcript_path(
+                    &next.source,
+                    &next.agent,
+                    &next.session_ref,
+                    path,
+                );
+            }
+        }
+        moved
+    }
+
     /// Fork: record where the agent a process probe just identified runs
     /// (`None` = a local process). Every identification overwrites it.
     pub fn set_agent_remote(
@@ -6200,6 +6260,87 @@ mod tests {
                 "{session_start_source} should store the replacement session"
             );
         }
+    }
+
+    /// Fork (session chains), characterization: the state layer never
+    /// takes a Claude `fork` report by itself; the App decides whether a
+    /// fork continues the pane's conversation and reports it as a resume.
+    #[test]
+    fn claude_fork_session_ref_does_not_replace_the_session_by_itself() {
+        let mut terminal = test_terminal();
+        terminal
+            .set_agent_session_ref(
+                "herdr:claude".into(),
+                "claude".into(),
+                crate::agent_resume::AgentSessionRef::id("claude-session"),
+                Some(20),
+            )
+            .expect("initial session should be accepted");
+        let mutation = terminal.set_agent_session_ref_for_session_start(
+            "herdr:claude".into(),
+            "claude".into(),
+            crate::agent_resume::AgentSessionRef::id("fork-session"),
+            Some(21),
+            Some("fork".into()),
+        );
+        assert!(mutation.is_none());
+        assert_eq!(
+            terminal
+                .persisted_agent_session
+                .as_ref()
+                .map(|session| session.session_ref.value.as_str()),
+            Some("claude-session")
+        );
+    }
+
+    /// Fork (session chains): a continued conversation moves every live
+    /// record of the old id, and only those.
+    #[test]
+    fn a_continued_claude_session_moves_every_record_of_the_old_id() {
+        let claude = |id: &str| crate::agent_resume::PersistedAgentSession {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id(id).unwrap(),
+            transcript_path: None,
+        };
+        let mut terminal = test_terminal();
+        terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+        terminal
+            .set_agent_session_ref(
+                "herdr:claude".into(),
+                "claude".into(),
+                crate::agent_resume::AgentSessionRef::id("old"),
+                Some(20),
+            )
+            .expect("initial session should be accepted");
+        terminal.set_process_agent_session(Some(claude("old")));
+        let next = crate::agent_resume::PersistedAgentSession {
+            transcript_path: Some(PathBuf::from("/tmp/p/new.jsonl")),
+            ..claude("new")
+        };
+
+        assert!(!terminal.follow_continued_agent_session("other", next.clone()));
+        assert!(terminal.follow_continued_agent_session("old", next.clone()));
+        let current = terminal.persistable_agent_session().unwrap();
+        assert_eq!(current.session_ref.value, "new");
+        assert_eq!(
+            current.transcript_path,
+            Some(PathBuf::from("/tmp/p/new.jsonl"))
+        );
+        assert_eq!(
+            terminal.process_agent_session().unwrap().session_ref.value,
+            "new"
+        );
+        assert!(
+            !terminal.follow_continued_agent_session("old", next.clone()),
+            "nothing names the old id any more"
+        );
+        let codex = crate::agent_resume::PersistedAgentSession {
+            source: "herdr:codex".into(),
+            agent: "codex".into(),
+            ..claude("codex")
+        };
+        assert!(!terminal.follow_continued_agent_session("new", codex));
     }
 
     #[test]

@@ -7500,6 +7500,13 @@
                 "null"
               ]
             },
+            "bg_source": {
+              "description": "Fork: what started a background session (Claude Code's\n`CLAUDE_BG_SOURCE`), for the log.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "pane_id": {
               "type": "string"
             },
@@ -7518,6 +7525,13 @@
               "minimum": 0,
               "type": [
                 "integer",
+                "null"
+              ]
+            },
+            "session_kind": {
+              "description": "Fork: the kind of agent session that reported (Claude Code's\n`CLAUDE_CODE_SESSION_KIND`; `bg` is its background host, whose\nreports never rebind a pane to another conversation).",
+              "type": [
+                "string",
                 "null"
               ]
             },

@@ -190,10 +190,15 @@ fn newest_session_in(dir: &Path, id: &str) -> String {
 
 /// The Claude project directory a session's transcript lives in.
 fn project_dir(session: &PersistedAgentSession) -> Option<PathBuf> {
+    project_dir_in(session, &crate::integration::home_dir().ok()?)
+}
+
+/// [`project_dir`] with the transcript looked up under `home`.
+fn project_dir_in(session: &PersistedAgentSession, home: &Path) -> Option<PathBuf> {
     if !is_claude_id(session) {
         return None;
     }
-    let file = crate::agent_resume::native_transcript_locations(session)?.file;
+    let file = crate::agent_resume::native_transcript_locations_in(session, home)?.file;
     file.parent().map(Path::to_path_buf)
 }
 
@@ -236,22 +241,199 @@ pub fn advance_for_read(session: &PersistedAgentSession) -> Option<PersistedAgen
     Some(next)
 }
 
+/// Whether Claude session `id` is a later session of `session`'s chain:
+/// the conversation `session` names went on in it (a backgrounded or
+/// forked conversation). Reads transcripts (cached); event paths only.
+pub fn continues_in(session: &PersistedAgentSession, id: &str) -> bool {
+    session_chain(session).iter().any(|later| later == id)
+}
+
+/// Fork (session chains): [`advance_for_read`] with the transcript looked
+/// up under `home` (the context reader's worker thread).
+pub fn advance_for_read_in(
+    session: &PersistedAgentSession,
+    home: &Path,
+) -> Option<PersistedAgentSession> {
+    newest_link_in(session, &project_dir_in(session, home)?)
+}
+
 fn newest_link(session: &PersistedAgentSession) -> Option<PersistedAgentSession> {
-    let dir = project_dir(session)?;
-    let newest = chain_in(&dir, &session.session_ref.value).pop()?;
+    newest_link_in(session, &project_dir(session)?)
+}
+
+fn newest_link_in(session: &PersistedAgentSession, dir: &Path) -> Option<PersistedAgentSession> {
+    let newest = chain_in(dir, &session.session_ref.value).pop()?;
     let session_ref = AgentSessionRef::id(newest.clone())?;
     Some(PersistedAgentSession {
         source: session.source.clone(),
         agent: session.agent.clone(),
         session_ref,
-        transcript_path: Some(transcript_file(&dir, &newest)),
+        transcript_path: Some(transcript_file(dir, &newest)),
     })
+}
+
+// ----- Claude's background host -------------------------------------------
+//
+// Claude Code's background host (`/background`, its spare workers) runs
+// conversations outside every pane: a `--bg-pty-host` process re-parented
+// to launchd, whose worker carries the environment of whichever Claude
+// started the daemon (its `HERDR_PANE_ID` too) plus
+// `CLAUDE_CODE_SESSION_KIND=bg`. Its roster,
+// `<claude config dir>/daemon/roster.json`, lists each live worker:
+//
+// ```text
+// {"proto":1,"supervisorPid":…,"workers":{"<short>":{"sessionId":"<id>","pid":<host>,"replPid":<worker>,…}}}
+// ```
+//
+// Only `sessionId`, `pid` and `replPid` are read; every other field (some
+// are socket credentials) is skipped unparsed. A roster entry counts only
+// while its process is alive (a crashed host leaves its entry behind).
+
+/// A conversation Claude's background host runs now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundWorker {
+    pub session_id: String,
+    /// The host process (`--bg-pty-host`), else the worker's.
+    pub pid: u32,
+}
+
+#[derive(serde::Deserialize)]
+struct Roster {
+    #[serde(default)]
+    workers: HashMap<String, RosterWorker>,
+}
+
+#[derive(serde::Deserialize)]
+struct RosterWorker {
+    #[serde(default, rename = "sessionId")]
+    session_id: Option<String>,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default, rename = "replPid")]
+    repl_pid: Option<u32>,
+}
+
+/// A roster worker: session id, host pid, worker pid.
+type RosterEntry = (String, Option<u32>, Option<u32>);
+
+/// The roster's workers, parsed once per (path, modification time, length).
+type RosterCache = Option<(PathBuf, Stamp, Vec<RosterEntry>)>;
+
+fn roster_cache() -> &'static Mutex<RosterCache> {
+    static CACHE: OnceLock<Mutex<RosterCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// The roster file: `<claude config dir>/daemon/roster.json`. Tests never
+/// read the user's: a test sets its own with [`test_support::use_roster`].
+fn roster_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        test_support::ROSTER.with(|roster| roster.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        crate::integration::claude_dir()
+            .ok()
+            .map(|dir| dir.join("daemon").join("roster.json"))
+    }
+}
+
+/// The background worker running Claude session `id`, when the roster
+/// lists it and its process is alive. A missing or unreadable roster, or a
+/// dead process, is no worker. Reads one small file (cached by stamp) and
+/// probes a pid: identity and resume events only, never render paths.
+pub fn background_worker(id: &str) -> Option<BackgroundWorker> {
+    background_worker_in(&roster_path()?, id, crate::platform::process_exists)
+}
+
+fn background_worker_in(
+    path: &Path,
+    id: &str,
+    alive: impl Fn(u32) -> bool,
+) -> Option<BackgroundWorker> {
+    if !valid_id(id) {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
+    let stamp = Stamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    };
+    let mut cache = roster_cache().lock().ok()?;
+    let fresh = cache
+        .as_ref()
+        .is_some_and(|(cached, cached_stamp, _)| cached == path && *cached_stamp == stamp);
+    if !fresh {
+        let workers = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Roster>(&bytes).ok())
+            .map(|roster| {
+                roster
+                    .workers
+                    .into_values()
+                    .filter_map(|worker| Some((worker.session_id?, worker.pid, worker.repl_pid)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        *cache = Some((path.to_path_buf(), stamp, workers));
+    }
+    let (_, _, workers) = cache.as_ref()?;
+    workers
+        .iter()
+        .filter(|(session_id, _, _)| session_id == id)
+        .find_map(|(session_id, pid, repl_pid)| {
+            [*pid, *repl_pid]
+                .into_iter()
+                .flatten()
+                .find(|pid| *pid > 1 && alive(*pid))
+                .map(|pid| BackgroundWorker {
+                    session_id: session_id.clone(),
+                    pid,
+                })
+        })
 }
 
 /// Claude-shaped project directories for tests (here and in the app).
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::cell::RefCell;
     use std::path::PathBuf;
+
+    thread_local! {
+        /// The roster file this test thread reads (none: no worker).
+        pub(super) static ROSTER: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// Point this thread's roster reads at `path` (`None`: no roster).
+    pub(crate) fn use_roster(path: Option<PathBuf>) {
+        ROSTER.with(|roster| *roster.borrow_mut() = path);
+    }
+
+    /// A roster listing session `id` run by host process `pid`, written
+    /// next to the project (`<root>/daemon/roster.json`), in this thread.
+    pub(crate) fn write_roster(project: &Project, workers: &[(&str, u32)]) -> PathBuf {
+        let workers: serde_json::Map<String, serde_json::Value> = workers
+            .iter()
+            .map(|(id, pid)| {
+                (
+                    id.chars().take(8).collect(),
+                    serde_json::json!({
+                        "pid": pid,
+                        "sessionId": id,
+                        "rvAuth": "not-read",
+                        "dispatch": {"env": {"HERDR_PANE_ID": "w1:p1"}},
+                    }),
+                )
+            })
+            .collect();
+        let path = project.root.join("daemon").join("roster.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let roster = serde_json::json!({"proto": 1, "supervisorPid": 1, "workers": workers});
+        std::fs::write(&path, roster.to_string()).unwrap();
+        use_roster(Some(path.clone()));
+        path
+    }
 
     use crate::agent_resume::{AgentSessionRef, PersistedAgentSession};
 
@@ -447,5 +629,43 @@ mod tests {
             ..session
         };
         assert!(advance(&codex).is_none(), "only Claude sessions chain");
+    }
+
+    #[test]
+    fn a_later_session_of_the_chain_continues_it() {
+        let dir = Project::new("continues");
+        dir.write(A, &[entry(A), record(A, B)]);
+        dir.write(B, &[entry(B), record(B, C)]);
+        dir.write(C, &[entry(C)]);
+        let session = dir.session(A);
+        assert!(continues_in(&session, B));
+        assert!(continues_in(&session, C));
+        assert!(!continues_in(&session, A), "not a later session");
+        assert!(!continues_in(&dir.session(C), A), "never backwards");
+    }
+
+    #[test]
+    fn a_roster_worker_counts_only_while_its_process_lives() {
+        let dir = Project::new("roster");
+        let me = std::process::id();
+        let path = test_support::write_roster(&dir, &[(A, me), (B, 0x7fff_fff0)]);
+        assert_eq!(
+            background_worker(A),
+            Some(BackgroundWorker {
+                session_id: A.into(),
+                pid: me
+            })
+        );
+        assert_eq!(background_worker(B), None, "a dead host");
+        assert_eq!(background_worker(C), None, "not listed");
+        assert_eq!(
+            background_worker_in(&path, A, |_| false),
+            None,
+            "no live process"
+        );
+        std::fs::write(&path, "{not json").unwrap();
+        assert_eq!(background_worker(A), None, "an unreadable roster");
+        test_support::use_roster(None);
+        assert_eq!(background_worker(A), None, "no roster");
     }
 }

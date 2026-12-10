@@ -3068,10 +3068,10 @@ fn no_pane_error(session: Option<&str>, why: Option<&str>) -> ApiError {
         "this herdr coordinator mcp server is not running inside a herdr pane (no HERDR_PANE_ID)";
     let mut message = match session {
         Some(session) => format!(
-            "{head}: this Claude Code session was likely backgrounded out of its herdr pane; resume it in that pane with `claude --resume {session}`"
+            "{head}: this Claude Code session was likely backgrounded out of its herdr pane; open it in that pane with `claude attach {session}` (a `claude --resume` there would run it twice while Claude's background host still runs it)"
         ),
         None => format!(
-            "{head}: a Claude Code session backgrounded out of its herdr pane runs outside it; resume it in that pane with `claude --resume <session id>`"
+            "{head}: a Claude Code session backgrounded out of its herdr pane runs outside it; open it in that pane with `claude attach <session id>`"
         ),
     };
     if let Some(why) = why.map(str::trim).filter(|why| !why.is_empty()) {
@@ -5648,7 +5648,7 @@ mod tests {
             out.text
         );
         assert!(
-            out.text.contains("`claude --resume lost-session`"),
+            out.text.contains("`claude attach lost-session`"),
             "{}",
             out.text
         );
@@ -5669,7 +5669,7 @@ mod tests {
         let out = call(&mut s, "agents_whoami", json!({}));
         assert!(out.text.contains("caller unresolved"), "{}", out.text);
         assert!(
-            out.text.contains("claude --resume lost-session"),
+            out.text.contains("claude attach lost-session"),
             "{}",
             out.text
         );
@@ -5678,7 +5678,7 @@ mod tests {
         let out = call(&mut bare, "agents_list", json!({}));
         assert!(out.is_error && out.text.contains("no_pane"), "{}", out.text);
         assert!(
-            out.text.contains("`claude --resume <session id>`"),
+            out.text.contains("`claude attach <session id>`"),
             "{}",
             out.text
         );

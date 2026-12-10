@@ -959,6 +959,8 @@ fn report_session(
             agent_session_path: None,
             session_start_source: Some("resume".into()),
             resume_argv: None,
+            session_kind: None,
+            bg_source: None,
         }),
     )
 }
@@ -1802,4 +1804,205 @@ async fn fork_smoke_an_external_source_inside_a_pane_is_refused_by_its_process()
     let reply = send(&mut server, Some(me), &token);
     assert_eq!(reply["error"]["code"], "target_not_allowed", "{reply}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ----- forked and backgrounded Claude conversations -------------------------
+
+const FORK_OLD: &str = "a1111111-1111-4111-8111-111111111111";
+const FORK_NEW: &str = "b2222222-2222-4222-8222-222222222222";
+
+/// A Claude `SessionStart` report of `id` for `pane_id` from `peer`, with
+/// the hook's optional fields in `extra` (an older hook sends none).
+fn report_claude_session(
+    server: &mut HeadlessServer,
+    peer: Option<u32>,
+    pane_id: &str,
+    id: &str,
+    start_source: &str,
+    extra: serde_json::Value,
+) -> serde_json::Value {
+    let mut params = serde_json::json!({
+        "pane_id": pane_id,
+        "source": "herdr:claude",
+        "agent": "claude",
+        "seq": crate::codex_sessions::now_unix_ms(),
+        "agent_session_id": id,
+        "session_start_source": start_source,
+    });
+    if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+        params.extend(extra.clone());
+    }
+    let params = serde_json::from_value(params).expect("session report params");
+    api_from(server, peer, Method::PaneReportAgentSession(params))
+}
+
+/// The fixer pane tracks Claude session `FORK_OLD` of `project`.
+fn fixer_tracking_old(
+    project: &crate::agent_session_chain::test_support::Project,
+) -> (HeadlessServer, Vec<crate::layout::PaneId>, String) {
+    let (mut server, _input, panes) = crew_server();
+    terminal(&mut server, panes[1]).set_persisted_agent_session(project.session(FORK_OLD));
+    let fixer = public(&server, panes[1]);
+    (server, panes, fixer)
+}
+
+/// Characterization (before the fork fix): what a session report from the
+/// pane's own process, or with no socket peer, does to a tracked session.
+#[tokio::test]
+async fn fork_smoke_agents_claude_session_reports_from_the_pane_rebind_it() {
+    let project = crate::agent_session_chain::test_support::Project::new("smoke-own-report");
+    project.session_file(FORK_OLD, None);
+    project.session_file(FORK_NEW, None);
+    let me = std::process::id();
+    for (peer, start) in [(Some(me), "resume"), (Some(me), "clear"), (None, "resume")] {
+        let (mut server, panes, fixer) = fixer_tracking_old(&project);
+        set_pane_pid(&mut server, panes[1], me);
+        let landed = report_claude_session(
+            &mut server,
+            peer,
+            &fixer,
+            FORK_NEW,
+            start,
+            Default::default(),
+        );
+        assert_eq!(landed["result"]["type"], "ok", "{landed}");
+        assert_eq!(
+            reported_session(&mut server, panes[1]).as_deref(),
+            Some(FORK_NEW),
+            "{start} from {peer:?} rebinds the pane"
+        );
+    }
+}
+
+/// A `fork` is followed only when the pane's own process made it; a report
+/// from a process outside the pane never moves it to another conversation
+/// (before the fix a fork was always ignored and a foreign `resume` moved
+/// the pane).
+#[tokio::test]
+async fn fork_smoke_agents_claude_fork_is_followed_only_from_the_pane() {
+    let project = crate::agent_session_chain::test_support::Project::new("smoke-fork-own");
+    project.session_file(FORK_OLD, None);
+    project.session_file(FORK_NEW, None);
+    let me = std::process::id();
+
+    let (mut server, panes, fixer) = fixer_tracking_old(&project);
+    set_pane_pid(&mut server, panes[1], me);
+    let landed = report_claude_session(
+        &mut server,
+        Some(me),
+        &fixer,
+        FORK_NEW,
+        "fork",
+        Default::default(),
+    );
+    assert_eq!(landed["result"]["type"], "ok", "{landed}");
+    assert_eq!(
+        reported_session(&mut server, panes[1]).as_deref(),
+        Some(FORK_NEW),
+        "a fork the pane's own process made is followed"
+    );
+
+    for start in ["fork", "resume", "clear"] {
+        let (mut server, panes, fixer) = fixer_tracking_old(&project);
+        set_pane_pid(&mut server, panes[1], UNRELATED_PID);
+        let ignored = report_claude_session(
+            &mut server,
+            Some(me),
+            &fixer,
+            FORK_NEW,
+            start,
+            Default::default(),
+        );
+        assert_eq!(ignored["result"]["type"], "ok", "{ignored}");
+        assert_eq!(
+            reported_session(&mut server, panes[1]).as_deref(),
+            Some(FORK_OLD),
+            "a {start} from outside the pane is ignored"
+        );
+    }
+
+    // A fork herdr cannot place (no socket peer) is not followed either.
+    let (mut server, panes, fixer) = fixer_tracking_old(&project);
+    set_pane_pid(&mut server, panes[1], me);
+    report_claude_session(
+        &mut server,
+        None,
+        &fixer,
+        FORK_NEW,
+        "fork",
+        Default::default(),
+    );
+    assert_eq!(
+        reported_session(&mut server, panes[1]).as_deref(),
+        Some(FORK_OLD)
+    );
+}
+
+/// Claude's background host reports as whichever pane started its daemon:
+/// its reports never move a pane, even from inside it, unless the pane's
+/// own transcript says its conversation went on in that session.
+#[tokio::test]
+async fn fork_smoke_agents_claude_background_host_report_never_moves_the_pane() {
+    let project = crate::agent_session_chain::test_support::Project::new("smoke-bg-report");
+    project.session_file(FORK_OLD, None);
+    project.session_file(FORK_NEW, None);
+    let me = std::process::id();
+    let background = serde_json::json!({"session_kind": "bg", "bg_source": "spare"});
+    for (pane_pid, start) in [(me, "resume"), (me, "fork"), (UNRELATED_PID, "resume")] {
+        let (mut server, panes, fixer) = fixer_tracking_old(&project);
+        set_pane_pid(&mut server, panes[1], pane_pid);
+        let ignored = report_claude_session(
+            &mut server,
+            Some(me),
+            &fixer,
+            FORK_NEW,
+            start,
+            background.clone(),
+        );
+        assert_eq!(ignored["result"]["type"], "ok", "{ignored}");
+        assert_eq!(
+            reported_session(&mut server, panes[1]).as_deref(),
+            Some(FORK_OLD),
+            "a background {start} keeps the pane's conversation"
+        );
+    }
+    // A pane with no conversation yet is not given one either.
+    let (mut server, _input, panes) = crew_server();
+    set_pane_pid(&mut server, panes[1], me);
+    let fixer = public(&server, panes[1]);
+    report_claude_session(
+        &mut server,
+        Some(me),
+        &fixer,
+        FORK_NEW,
+        "resume",
+        background,
+    );
+    assert_eq!(reported_session(&mut server, panes[1]), None);
+}
+
+/// The pane's conversation was backgrounded (its transcript ends on a
+/// `continued-in` record): the background host's report of the new
+/// session is followed, from wherever it came.
+#[tokio::test]
+async fn fork_smoke_agents_claude_report_of_the_session_a_conversation_went_on_in_is_followed() {
+    let project = crate::agent_session_chain::test_support::Project::new("smoke-bg-continued");
+    project.session_file(FORK_OLD, Some(FORK_NEW));
+    project.session_file(FORK_NEW, None);
+    let me = std::process::id();
+    let (mut server, panes, fixer) = fixer_tracking_old(&project);
+    set_pane_pid(&mut server, panes[1], UNRELATED_PID);
+    let landed = report_claude_session(
+        &mut server,
+        Some(me),
+        &fixer,
+        FORK_NEW,
+        "fork",
+        serde_json::json!({"session_kind": "bg", "bg_source": "slash"}),
+    );
+    assert_eq!(landed["result"]["type"], "ok", "{landed}");
+    assert_eq!(
+        reported_session(&mut server, panes[1]).as_deref(),
+        Some(FORK_NEW)
+    );
 }

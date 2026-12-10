@@ -458,6 +458,8 @@ async fn claude_hook_asset_reports_the_transcript_path_the_backup_store_uses() {
         .env("HERDR_SOCKET_PATH", &socket_path)
         .env("HERDR_PANE_ID", &pane_id)
         .env_remove("CURSOR_VERSION")
+        .env_remove("CLAUDE_CODE_SESSION_KIND")
+        .env_remove("CLAUDE_BG_SOURCE")
         .stdin(std::process::Stdio::piped())
         .spawn()
         .expect("run the claude hook asset");
@@ -569,6 +571,8 @@ fn claude_hook_asset_requests(
         .env("HERDR_SOCKET_PATH", &socket_path)
         .env("HERDR_PANE_ID", pane_id)
         .env_remove("CURSOR_VERSION")
+        .env_remove("CLAUDE_CODE_SESSION_KIND")
+        .env_remove("CLAUDE_BG_SOURCE")
         .stdin(std::process::Stdio::piped())
         .spawn()
         .expect("run the claude hook asset");
@@ -2552,14 +2556,14 @@ async fn fork_smoke_agent_context_push_reaches_the_client_shell() {
         model: Some("claude-opus-5-5".into()),
         window: None,
     };
-    assert!(server.app.apply_agent_context_results(vec![(
-        terminal_id.clone(),
-        (
+    assert!(server.app.apply_agent_context_results(vec![
+        crate::app::agent_context::ProbeResult::read(
+            &terminal_id,
             crate::agent_context::ContextAgent::Claude,
-            SESSION_ID.into()
-        ),
-        Some(usage.clone()),
-    )]));
+            SESSION_ID,
+            Some(usage.clone()),
+        )
+    ]));
     server.render_and_stream();
     let snapshot = crate::server::client_shell::snapshot(&server.app, "fork-smoke", 1, None, None);
     let payloads = agent_context_payloads(&control);
@@ -2582,14 +2586,14 @@ async fn fork_smoke_agent_context_push_reaches_the_client_shell() {
     assert_eq!(context["percent"], 82, "{list}");
 
     // The same value again: no payload.
-    server.app.apply_agent_context_results(vec![(
-        terminal_id,
-        (
+    server
+        .app
+        .apply_agent_context_results(vec![crate::app::agent_context::ProbeResult::read(
+            &terminal_id,
             crate::agent_context::ContextAgent::Claude,
-            SESSION_ID.into(),
-        ),
-        Some(usage),
-    )]);
+            SESSION_ID,
+            Some(usage),
+        )]);
     server.render_and_stream();
     assert!(agent_context_payloads(&control).is_empty());
 
@@ -2613,6 +2617,20 @@ fn run_claude_hook_asset_live(
     action: &str,
     input: serde_json::Value,
 ) -> (Vec<Request>, String) {
+    run_claude_hook_asset_live_with_env(server, dir, pane_id, action, input, &[])
+}
+
+/// [`run_claude_hook_asset_live`] with extra environment variables (Claude's
+/// own, which the hook reads; none of the caller's leak in).
+#[cfg(unix)]
+fn run_claude_hook_asset_live_with_env(
+    server: &mut HeadlessServer,
+    dir: &std::path::Path,
+    pane_id: &str,
+    action: &str,
+    input: serde_json::Value,
+    env: &[(&str, &str)],
+) -> (Vec<Request>, String) {
     use std::io::{BufRead as _, Read as _, Write as _};
 
     let asset = dir.join("herdr-agent-state.sh");
@@ -2632,6 +2650,9 @@ fn run_claude_hook_asset_live(
         .env("HERDR_SOCKET_PATH", &socket_path)
         .env("HERDR_PANE_ID", pane_id)
         .env_remove("CURSOR_VERSION")
+        .env_remove("CLAUDE_CODE_SESSION_KIND")
+        .env_remove("CLAUDE_BG_SOURCE")
+        .envs(env.iter().copied())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -2681,6 +2702,56 @@ fn run_claude_hook_asset_live(
         .read_to_string(&mut out)
         .unwrap();
     (requests, out)
+}
+
+/// Fork (session chains): the hook names Claude's background host
+/// (`CLAUDE_CODE_SESSION_KIND`, `CLAUDE_BG_SOURCE`) in its session report,
+/// and an interactive session's report carries neither.
+#[cfg(unix)]
+#[tokio::test]
+async fn fork_smoke_claude_hook_names_the_background_host_in_its_session_report() {
+    let dir = std::env::temp_dir().join(format!("hfs-bg-kind-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let (mut server, _rx) = server_with_claude(None);
+    let pane_id = server
+        .app
+        .public_pane_id(0, root_pane(&server))
+        .expect("public pane id");
+    let input = serde_json::json!({
+        "hook_event_name": "SessionStart",
+        "session_id": SESSION_ID,
+        "source": "fork",
+    });
+    let kinds = |requests: &[Request]| {
+        requests
+            .iter()
+            .find_map(|request| match &request.method {
+                Method::PaneReportAgentSession(params) => {
+                    Some((params.session_kind.clone(), params.bg_source.clone()))
+                }
+                _ => None,
+            })
+            .expect("a session report")
+    };
+    let (requests, _) = run_claude_hook_asset_live_with_env(
+        &mut server,
+        &dir,
+        &pane_id,
+        "session",
+        input.clone(),
+        &[
+            ("CLAUDE_CODE_SESSION_KIND", "bg"),
+            ("CLAUDE_BG_SOURCE", "slash"),
+        ],
+    );
+    assert_eq!(
+        kinds(&requests),
+        (Some("bg".to_string()), Some("slash".to_string()))
+    );
+    let (requests, _) = run_claude_hook_asset_live(&mut server, &dir, &pane_id, "session", input);
+    assert_eq!(kinds(&requests), (None, None));
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Everything typed into the pane so far, its chunks joined.
@@ -2754,18 +2825,18 @@ async fn fork_smoke_handoff_then_compact_runs_through_the_claude_hooks() {
     // The context read crosses 80 %: a run starts (once).
     let terminal_id = root_terminal_id(&server);
     let read = |server: &mut HeadlessServer, used: u64| {
-        server.app.apply_agent_context_results(vec![(
-            terminal_id.clone(),
-            (
+        server
+            .app
+            .apply_agent_context_results(vec![crate::app::agent_context::ProbeResult::read(
+                &terminal_id,
                 crate::agent_context::ContextAgent::Claude,
-                SESSION_ID.into(),
-            ),
-            Some(crate::agent_context::TranscriptUsage {
-                used,
-                model: Some("claude-opus-5-5".into()),
-                window: None,
-            }),
-        )]);
+                SESSION_ID,
+                Some(crate::agent_context::TranscriptUsage {
+                    used,
+                    model: Some("claude-opus-5-5".into()),
+                    window: None,
+                }),
+            )]);
     };
     read(&mut server, 170_000);
     let run = server.app.agent_handoff.runs[&terminal_id].clone();

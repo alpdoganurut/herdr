@@ -580,6 +580,15 @@ if agent_session_id:
         params["agent_session_path"] = agent_session_path
     if session_start_source:
         params["session_start_source"] = session_start_source
+    # Claude's background host (`/background`, its spare workers) runs
+    # conversations outside every pane, with the environment of whichever
+    # Claude started its daemon: herdr never moves a pane to another
+    # conversation on such a report (Claude integration v18; an older
+    # server ignores the fields).
+    for key, env_name in (("session_kind", "CLAUDE_CODE_SESSION_KIND"), ("bg_source", "CLAUDE_BG_SOURCE")):
+        value = os.environ.get(env_name)
+        if value:
+            params[key] = value[:64]
     request = {
         "id": request_id,
         "method": "pane.report_agent_session",

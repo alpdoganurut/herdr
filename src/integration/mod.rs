@@ -20,6 +20,10 @@ mod version;
 pub(crate) use actions::{
     install_experimental_letta, install_target, uninstall_experimental_letta, uninstall_target,
 };
+/// Fork (forked conversations): Claude's background host roster; tests
+/// never read the user's (src/agent_session_chain.rs).
+#[cfg(not(test))]
+pub(crate) use env::claude_dir;
 #[cfg(test)]
 pub(crate) use env::integration_env_lock;
 pub(crate) use env::{
