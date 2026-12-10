@@ -196,6 +196,12 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
         "CLAUDE_CODE_CHILD_SESSION",
         "CLAUDE_CODE_SESSION_ID",
         "CLAUDE_CODE_MESSAGING_TOKEN",
+        // Fork (forked conversations): a pane is never Claude's background
+        // host (a server started from a backgrounded session inherits them).
+        "CLAUDE_CODE_SESSION_KIND",
+        "CLAUDE_BG_SOURCE",
+        "CLAUDE_BG_ISOLATION",
+        "CLAUDE_JOB_DIR",
     ] {
         cmd.env_remove(key);
     }
@@ -4738,6 +4744,10 @@ mod tests {
             "CLAUDE_CODE_CHILD_SESSION",
             "CLAUDE_CODE_SESSION_ID",
             "CLAUDE_CODE_MESSAGING_TOKEN",
+            "CLAUDE_CODE_SESSION_KIND",
+            "CLAUDE_BG_SOURCE",
+            "CLAUDE_BG_ISOLATION",
+            "CLAUDE_JOB_DIR",
         ];
         let mut cmd = CommandBuilder::new("shell");
         for key in keys {

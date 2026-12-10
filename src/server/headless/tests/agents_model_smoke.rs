@@ -1874,10 +1874,9 @@ async fn fork_smoke_agents_claude_session_reports_from_the_pane_rebind_it() {
     }
 }
 
-/// A `fork` is followed only when the pane's own process made it; a report
-/// from a process outside the pane never moves it to another conversation
-/// (before the fix a fork was always ignored and a foreign `resume` moved
-/// the pane).
+/// A `fork` is followed only when the pane's own process made it (before
+/// the fix a fork was always ignored); other reports from outside the pane
+/// apply as before.
 #[tokio::test]
 async fn fork_smoke_agents_claude_fork_is_followed_only_from_the_pane() {
     let project = crate::agent_session_chain::test_support::Project::new("smoke-fork-own");
@@ -1902,10 +1901,29 @@ async fn fork_smoke_agents_claude_fork_is_followed_only_from_the_pane() {
         "a fork the pane's own process made is followed"
     );
 
-    for start in ["fork", "resume", "clear"] {
+    let (mut server, panes, fixer) = fixer_tracking_old(&project);
+    set_pane_pid(&mut server, panes[1], UNRELATED_PID);
+    let ignored = report_claude_session(
+        &mut server,
+        Some(me),
+        &fixer,
+        FORK_NEW,
+        "fork",
+        Default::default(),
+    );
+    assert_eq!(ignored["result"]["type"], "ok", "{ignored}");
+    assert_eq!(
+        reported_session(&mut server, panes[1]).as_deref(),
+        Some(FORK_OLD),
+        "a fork from outside the pane is ignored"
+    );
+
+    // Other reports from outside the pane keep today's rules (a Claude in
+    // tmux or screen runs outside the pane's process tree).
+    for start in ["resume", "clear"] {
         let (mut server, panes, fixer) = fixer_tracking_old(&project);
         set_pane_pid(&mut server, panes[1], UNRELATED_PID);
-        let ignored = report_claude_session(
+        report_claude_session(
             &mut server,
             Some(me),
             &fixer,
@@ -1913,11 +1931,10 @@ async fn fork_smoke_agents_claude_fork_is_followed_only_from_the_pane() {
             start,
             Default::default(),
         );
-        assert_eq!(ignored["result"]["type"], "ok", "{ignored}");
         assert_eq!(
             reported_session(&mut server, panes[1]).as_deref(),
-            Some(FORK_OLD),
-            "a {start} from outside the pane is ignored"
+            Some(FORK_NEW),
+            "a {start} from outside the pane applies as before"
         );
     }
 
@@ -2005,4 +2022,45 @@ async fn fork_smoke_agents_claude_report_of_the_session_a_conversation_went_on_i
         reported_session(&mut server, panes[1]).as_deref(),
         Some(FORK_NEW)
     );
+}
+
+/// A continuation another pane already records is not taken (two panes
+/// recording one session make session lookups ambiguous), on the report
+/// path and the context reader's alike.
+#[tokio::test]
+async fn fork_smoke_agents_claude_continuation_another_pane_records_is_refused() {
+    let project = crate::agent_session_chain::test_support::Project::new("smoke-dup-follow");
+    project.session_file(FORK_OLD, Some(FORK_NEW));
+    project.session_file(FORK_NEW, None);
+    let me = std::process::id();
+    let (mut server, panes, fixer) = fixer_tracking_old(&project);
+    terminal(&mut server, panes[0]).set_persisted_agent_session(project.session(FORK_NEW));
+    set_pane_pid(&mut server, panes[1], me);
+    report_claude_session(
+        &mut server,
+        Some(me),
+        &fixer,
+        FORK_NEW,
+        "fork",
+        serde_json::json!({"session_kind": "bg"}),
+    );
+    assert_eq!(
+        reported_session(&mut server, panes[1]).as_deref(),
+        Some(FORK_OLD)
+    );
+    let terminal_id = server.app.state.workspaces[1]
+        .pane_state(panes[1])
+        .unwrap()
+        .attached_terminal_id
+        .clone();
+    assert!(!server.app.follow_continued_agent_session(
+        &terminal_id,
+        FORK_OLD,
+        project.session(FORK_NEW)
+    ));
+    assert_eq!(
+        reported_session(&mut server, panes[1]).as_deref(),
+        Some(FORK_OLD)
+    );
+    server.app.state.assert_invariants_for_test();
 }

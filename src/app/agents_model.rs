@@ -86,6 +86,9 @@ pub(crate) struct AgentsModelRuntime {
     /// instead of the terminal's foreground job.
     #[cfg(test)]
     pub(crate) test_process_argvs: HashMap<TerminalId, Vec<Vec<String>>>,
+    /// Fork (session chains): the session each terminal's Claude last
+    /// reported starting (`pane.report_agent_session`) and when (unix ms).
+    pub(crate) claude_session_starts: HashMap<TerminalId, (String, u64)>,
 }
 
 impl AgentsModelRuntime {
@@ -180,6 +183,20 @@ pub(crate) struct ClaudeSessionReport<'a> {
     pub(crate) session_kind: Option<&'a str>,
     /// `CLAUDE_BG_SOURCE`, for the log.
     pub(crate) bg_source: Option<&'a str>,
+}
+
+/// Fork (session chains): what [`App::screen_claude_session_report`]
+/// makes of a report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionReportScreen {
+    /// Applied with this `SessionStart` source.
+    Apply(Option<String>),
+    /// The pane's conversation `from` went on in the reported session: its
+    /// queued and quiet messages follow it, then the report applies as a
+    /// `resume`.
+    Follow { from: String },
+    /// Not the pane's conversation: answered, never applied.
+    Ignore,
 }
 
 pub(crate) fn now_unix() -> u64 {
@@ -572,31 +589,32 @@ impl App {
     }
 
     /// Fork (session chains): how a Claude `SessionStart` report may change
-    /// the pane's conversation; `None` ignores the report. A pane's
-    /// `HERDR_PANE_ID` is not proof of whose report it is: Claude's
-    /// background host carries the environment of whichever Claude started
-    /// its daemon, so its workers (a backgrounded conversation, a claimed
-    /// spare running another one) report as that pane.
+    /// the pane's conversation. A pane's `HERDR_PANE_ID` is not proof of
+    /// whose report it is: Claude's background host carries the
+    /// environment of whichever Claude started its daemon, so its workers
+    /// (a backgrounded conversation, a claimed spare running another one)
+    /// report as that pane.
     ///
     /// - The report's session is the pane's own, or the report is not a
     ///   Claude one: applied as reported.
     /// - The pane's conversation went on in the reported session (its
-    ///   transcript's `continued-in` chain names it): followed, whoever
-    ///   reported it (applied as a `resume`).
-    /// - Otherwise a background-host report (`session_kind` `bg`) never
-    ///   moves the pane.
-    /// - A `fork` is taken (as a `resume`) only from a process inside the
-    ///   pane; one herdr cannot place is ignored.
-    /// - Any other report that would move a pane with a session to another
-    ///   conversation is ignored when it came from a process outside the
-    ///   pane; unknown placement keeps the report (an older hook, an
-    ///   in-process request, a reporter gone before the walk).
+    ///   transcript's `continued-in` chain names it), or the pane's own
+    ///   process forked it (a `fork` from inside the pane, not from the
+    ///   background host): followed ([`SessionReportScreen::Follow`]),
+    ///   unless another pane already records that session.
+    /// - Otherwise a background-host report (`session_kind` `bg`) and a
+    ///   `fork` from outside the pane (or one herdr cannot place) are
+    ///   ignored. Other reports keep today's rules whoever sent them (a
+    ///   Claude inside tmux or screen runs outside the pane's process tree).
+    ///
+    /// A Claude report that is applied or followed is remembered with its
+    /// time ([`App::note_claude_session_start`]).
     pub(crate) fn screen_claude_session_report(
-        &self,
+        &mut self,
         ws_idx: usize,
         pane_id: PaneId,
         report: ClaudeSessionReport<'_>,
-    ) -> Option<Option<String>> {
+    ) -> SessionReportScreen {
         let ClaudeSessionReport {
             source,
             agent_label,
@@ -609,7 +627,16 @@ impl App {
             .filter(|_| (source, agent_label) == ("herdr:claude", "claude"))
             .filter(|session_ref| session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id)
         else {
-            return Some(start_source);
+            return SessionReportScreen::Apply(start_source);
+        };
+        let Some(terminal_id) = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|ws| ws.pane_state(pane_id))
+            .map(|state| state.attached_terminal_id.clone())
+        else {
+            return SessionReportScreen::Apply(start_source);
         };
         let current = self
             .model_terminal(ws_idx, pane_id)
@@ -618,72 +645,77 @@ impl App {
                 (current.source.as_str(), current.agent.as_str()) == ("herdr:claude", "claude")
                     && current.session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
             });
-        if current
-            .as_ref()
-            .is_some_and(|current| current.session_ref.value == reported.value)
-        {
-            return Some(start_source);
-        }
-        let pane = self.public_pane_id(ws_idx, pane_id).unwrap_or_default();
         let current_id = current
             .as_ref()
-            .map(|current| current.session_ref.value.as_str())
-            .unwrap_or("");
-        if current.as_ref().is_some_and(|current| {
-            crate::agent_session_chain::continues_in(current, &reported.value)
-        }) {
-            tracing::info!(
-                pane,
-                from = current_id,
-                to = %reported.value,
-                start_source = start_source.as_deref().unwrap_or(""),
-                session_kind = session_kind.unwrap_or(""),
-                "the pane's Claude conversation went on in the reported session; following it"
-            );
-            return Some(Some("resume".into()));
+            .map(|current| current.session_ref.value.clone())
+            .unwrap_or_default();
+        if current_id == reported.value {
+            self.note_claude_session_start(&terminal_id, &reported.value);
+            return SessionReportScreen::Apply(start_source);
         }
-        if session_kind == Some("bg") {
-            tracing::info!(
-                pane,
-                current = current_id,
-                reported = %reported.value,
-                start_source = start_source.as_deref().unwrap_or(""),
-                bg_source = bg_source.unwrap_or(""),
-                "a session report from Claude's background host is not the pane's conversation; ignored"
-            );
-            return None;
-        }
-        let in_pane = self.reporter_in_pane(ws_idx, pane_id);
-        if start_source.as_deref() == Some("fork") {
-            if in_pane == Some(true) {
+        let pane = self.public_pane_id(ws_idx, pane_id).unwrap_or_default();
+        let background = session_kind == Some("bg");
+        let fork = start_source.as_deref() == Some("fork");
+        let continued = current.as_ref().is_some_and(|current| {
+            crate::agent_session_chain::is_later_in_chain(current, &reported.value)
+        });
+        let own_fork = fork && !background && self.reporter_in_pane(ws_idx, pane_id) == Some(true);
+        if continued || own_fork {
+            if self.session_recorded_elsewhere(Some(&terminal_id), &reported.value) {
                 tracing::info!(
                     pane,
-                    from = current_id,
+                    from = %current_id,
                     to = %reported.value,
-                    "the pane's Claude agent forked its conversation; following the fork"
+                    "another pane records the session this pane's Claude conversation went on in; ignored"
                 );
-                return Some(Some("resume".into()));
+                return SessionReportScreen::Ignore;
             }
             tracing::info!(
                 pane,
-                current = current_id,
-                reported = %reported.value,
-                in_pane = ?in_pane,
-                "a Claude fork reported from outside the pane; ignored"
+                from = %current_id,
+                to = %reported.value,
+                start_source = start_source.as_deref().unwrap_or(""),
+                session_kind = session_kind.unwrap_or(""),
+                continued,
+                "the pane's Claude conversation went on in the reported session; following it"
             );
-            return None;
+            self.note_claude_session_start(&terminal_id, &reported.value);
+            return if current.is_some() {
+                SessionReportScreen::Follow { from: current_id }
+            } else {
+                SessionReportScreen::Apply(start_source)
+            };
         }
-        if current.is_some() && in_pane == Some(false) {
+        if background || fork {
             tracing::info!(
                 pane,
-                current = current_id,
+                current = %current_id,
                 reported = %reported.value,
                 start_source = start_source.as_deref().unwrap_or(""),
-                "a Claude session report from a process outside the pane would move it to another conversation; ignored"
+                session_kind = session_kind.unwrap_or(""),
+                bg_source = bg_source.unwrap_or(""),
+                "a Claude background-host report, or a fork from outside the pane, is not the pane's conversation; ignored"
             );
-            return None;
+            return SessionReportScreen::Ignore;
         }
-        Some(start_source)
+        self.note_claude_session_start(&terminal_id, &reported.value);
+        SessionReportScreen::Apply(start_source)
+    }
+
+    /// Fork (session chains): the pane's Claude reported a session start
+    /// naming `session` now (runtime only). A `continued-in` record older
+    /// than a later start of its own session is stale: the old session was
+    /// resumed in place (`claude --resume <old>`), so the context reader
+    /// does not follow it.
+    pub(crate) fn note_claude_session_start(&mut self, terminal_id: &TerminalId, session: &str) {
+        let terminals = &self.state.terminals;
+        self.agents_model
+            .claude_session_starts
+            .retain(|id, _| terminals.contains_key(id));
+        self.agents_model.claude_session_starts.insert(
+            terminal_id.clone(),
+            (session.to_string(), crate::codex_sessions::now_unix_ms()),
+        );
     }
 
     /// A stale public pane id (`<group>:p<n>`) that names no pane now names

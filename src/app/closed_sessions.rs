@@ -290,6 +290,11 @@ impl App {
             }
             _ => session,
         };
+        // Fork (session chains): never a conversation Claude's background
+        // host runs now (a `--resume` would run it twice).
+        if let Some(worker) = Self::running_background_worker(&session) {
+            return not_resumable(id, &super::agent_suspend::background_host_reason(&worker));
+        }
         let Some(plan) =
             crate::agent_resume::plan(&session.source, &session.agent, &session.session_ref)
         else {
@@ -1119,6 +1124,35 @@ mod tests {
             "{\"type\":\"user\"}\n"
         );
         super::super::api::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    /// Fork (session chains): a closed conversation that Claude's
+    /// background host runs now is not reopened with a second `--resume`.
+    #[test]
+    fn reopen_refuses_a_conversation_claudes_background_host_runs() {
+        const ID: &str = "a1111111-1111-4111-8111-111111111111";
+        let sandbox = Sandbox::new("bg-host");
+        let mut app = app(&sandbox.project());
+        let project = crate::agent_session_chain::test_support::Project::new("reopen-bg-host");
+        project.session_file(ID, None);
+        crate::agent_session_chain::test_support::write_roster(
+            &project,
+            &[(ID, std::process::id())],
+        );
+        terminal_mut(&mut app, 1, 0).set_persisted_agent_session(project.session(ID));
+        let entries = app.closed_session_entries_for_tab(1, 0);
+        app.record_closed_sessions(entries.clone());
+
+        let response = reopen(&mut app, &entries[0].id);
+        assert_eq!(
+            response["error"]["code"], "closed_session_not_resumable",
+            "{response}"
+        );
+        assert!(response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("claude attach")));
+        assert_eq!(sandbox.entries().len(), 1, "it stays listed");
+        crate::agent_session_chain::test_support::use_roster(None);
     }
 
     #[test]

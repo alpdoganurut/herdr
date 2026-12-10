@@ -733,7 +733,7 @@ Both methods accept an optional `resume_argv` array with the command that resume
 }
 ```
 
-`pane.report_agent_session` also accepts optional `session_kind` and `bg_source` strings: the Claude integration sends Claude Code's `CLAUDE_CODE_SESSION_KIND` and `CLAUDE_BG_SOURCE`. A Claude report with `session_kind` `bg` comes from Claude's background host, which runs conversations outside every pane, so it never moves a pane to another conversation unless the pane's own transcript says its conversation went on in the reported session (a `continued-in` record). Herdr likewise ignores a Claude report that would move a pane with a conversation when the reporting process runs outside that pane, and takes a Claude `fork` only from a process inside the pane. Older Herdr versions ignore both fields.
+`pane.report_agent_session` also accepts optional `session_kind` and `bg_source` strings: the Claude integration sends Claude Code's `CLAUDE_CODE_SESSION_KIND` and `CLAUDE_BG_SOURCE`. A Claude report with `session_kind` `bg` comes from Claude's background host, which runs conversations outside every pane, so it never moves a pane to another conversation unless the pane's own transcript says its conversation went on in the reported session (a `continued-in` record). Herdr takes a Claude `fork` only from a process inside the pane, and never moves a pane onto a session another pane records. The Claude hook sends these fields from integration version 18; reinstall it (`herdr integration install claude`) after updating. Older Herdr versions ignore both fields.
 
 `pane.get`, `pane.list`, `agent.get`, and `agent.list` expose a read-only `agent_session` object when Herdr has a stored native session reference:
 

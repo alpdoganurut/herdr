@@ -678,7 +678,7 @@ impl App {
         // one Claude's background host runs (a relaunch would resume it
         // twice).
         let session = self.resolve_suspend_session(&terminal_id, session);
-        if let Some(worker) = Self::background_host_refusal(&session) {
+        if let Some(worker) = Self::running_background_worker(&session) {
             return Err(AgentSuspendError::NotSuspendable {
                 target: target.to_string(),
                 reason: background_host_reason(&worker),
@@ -1087,7 +1087,7 @@ impl App {
             .terminals
             .get(&terminal_id)
             .and_then(|terminal| terminal.suspended_agent.as_ref())
-            .and_then(|record| Self::background_host_refusal(&record.session))
+            .and_then(|record| Self::running_background_worker(&record.session))
         {
             return Err(AgentActivateError::BackgroundHost {
                 target: target.to_string(),
@@ -1331,6 +1331,17 @@ impl App {
         next: crate::agent_resume::PersistedAgentSession,
     ) -> bool {
         let to = next.session_ref.value.clone();
+        // The pane must still run `from` (a /clear or a resume may have
+        // moved it on while the context reader read).
+        let current = self
+            .state
+            .terminals
+            .get(terminal_id)
+            .and_then(crate::terminal::TerminalState::persistable_agent_session)
+            .map(|session| session.session_ref.value);
+        if current.as_deref() != Some(from) {
+            return false;
+        }
         if self.session_recorded_elsewhere(Some(terminal_id), &to) {
             tracing::debug!(
                 terminal = %terminal_id,
@@ -1359,62 +1370,32 @@ impl App {
 
     /// Fork (session chains): the session a suspend or restart of `session`
     /// (the pane's tracked one) acts on: the newest session of its chain
-    /// (the conversation went on there), cross-checked with the agent's
-    /// command line. A tracked id is trusted over the command line, which
-    /// names only the launch session (`/clear` and `/resume` move on from
-    /// it); a mismatch the chain does not explain is logged.
+    /// (the conversation went on there), unless another pane records it.
+    /// The agent's command line is not consulted: it names only the launch
+    /// session, which `/clear` and `/resume` in the pane move on from.
+    /// Logged at debug only: the close plan and autosuspend ask too.
     fn resolve_suspend_session(
         &self,
         terminal_id: &TerminalId,
         session: crate::agent_resume::PersistedAgentSession,
     ) -> crate::agent_resume::PersistedAgentSession {
-        let resolved = match crate::agent_session_chain::advance(&session) {
+        match crate::agent_session_chain::advance_for_read(&session) {
             Some(next)
                 if !self.session_recorded_elsewhere(Some(terminal_id), &next.session_ref.value) =>
             {
                 next
             }
             _ => session,
-        };
-        let agent = self
-            .state
-            .terminals
-            .get(terminal_id)
-            .and_then(crate::terminal::TerminalState::effective_known_agent);
-        let argv = agent
-            .filter(|agent| *agent == crate::detect::Agent::Claude)
-            .and_then(|agent| {
-                self.agent_process_argvs(terminal_id, false)
-                    .0?
-                    .iter()
-                    .find_map(|argv| {
-                        crate::agent_resume::persisted_session_from_process_argv(agent, argv)
-                    })
-            });
-        if let Some(argv) = argv.filter(|argv| {
-            argv.session_ref.value != resolved.session_ref.value
-                && !crate::agent_session_chain::continues_in(argv, &resolved.session_ref.value)
-        }) {
-            tracing::debug!(
-                terminal = %terminal_id,
-                tracked = %resolved.session_ref.value,
-                argv = %argv.session_ref.value,
-                "the agent's tracked session is not its command line's or a later one (a /clear or /resume in the pane); keeping the tracked one"
-            );
         }
-        resolved
     }
 
-    /// Fork (session chains): whether `session` (or the session it went on
-    /// in) runs in Claude's background host now; relaunching it with
-    /// `--resume` would run one conversation twice.
-    fn background_host_refusal(
+    /// Fork (session chains): the worker of Claude's background host that
+    /// runs `session` now, if any; relaunching it with `--resume` would run
+    /// one conversation twice.
+    pub(crate) fn running_background_worker(
         session: &crate::agent_resume::PersistedAgentSession,
     ) -> Option<crate::agent_session_chain::BackgroundWorker> {
-        if (session.source.as_str(), session.agent.as_str()) != ("herdr:claude", "claude") {
-            return None;
-        }
-        crate::agent_session_chain::background_worker(&session.session_ref.value)
+        crate::agent_session_chain::running_background_worker(session)
     }
 
     /// Fork (session chains): whether a terminal other than `except`
@@ -3660,6 +3641,37 @@ mod tests {
         );
         let response = restart(&mut app, "reviewer");
         assert_eq!(response["result"]["type"], "agent_restarted", "{response}");
+        crate::agent_session_chain::test_support::use_roster(None);
+    }
+
+    /// The close plan (check_suspend) and autosuspend see the refusal as
+    /// BackgroundHost and write nothing.
+    #[tokio::test]
+    async fn close_plan_and_autosuspend_see_a_conversation_in_claudes_background_host() {
+        let project = crate::agent_session_chain::test_support::Project::new("close-bg-host");
+        project.session_file(CHAIN_OLD, None);
+        crate::agent_session_chain::test_support::write_roster(
+            &project,
+            &[(CHAIN_OLD, std::process::id())],
+        );
+        let mut app = test_app();
+        let mut rx = host_claude_tracking(&mut app, project.session(CHAIN_OLD));
+        assert!(matches!(
+            app.check_suspend("reviewer"),
+            Err(AgentSuspendError::NotSuspendable {
+                kind: NotSuspendableReason::BackgroundHost,
+                ..
+            })
+        ));
+        assert!(matches!(
+            app.suspend_agent_auto("reviewer"),
+            Err(AgentSuspendError::NotSuspendable {
+                kind: NotSuspendableReason::BackgroundHost,
+                ..
+            })
+        ));
+        assert!(rx.try_recv().is_err(), "nothing was typed");
+        assert_ne!(agent_status(&mut app, "reviewer"), AgentStatus::Suspended);
         crate::agent_session_chain::test_support::use_roster(None);
     }
 

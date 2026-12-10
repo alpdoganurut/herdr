@@ -78,6 +78,9 @@ pub(crate) struct ProbeResult {
     /// that went on in another one (backgrounded into Claude's background
     /// host, forked): the pane follows it when the result is applied.
     followed: Option<crate::agent_resume::PersistedAgentSession>,
+    /// When the tracked session's transcript says it went on in another
+    /// one (unix ms), with `followed`.
+    continued_at: Option<u64>,
     usage: Option<crate::agent_context::TranscriptUsage>,
 }
 
@@ -94,6 +97,7 @@ impl ProbeResult {
             terminal_id: terminal_id.clone(),
             session: (agent, id.into()),
             followed: None,
+            continued_at: None,
             usage,
         }
     }
@@ -271,9 +275,30 @@ impl App {
             terminal_id,
             session: (agent, session_id),
             followed,
+            continued_at,
             usage,
         } in results
         {
+            // Fork (session chains): a `continued-in` record older than the
+            // pane's own later start of that session is stale (the old
+            // session was resumed in place): not followed, not stored.
+            if followed.is_some()
+                && continued_at.is_some_and(|at| {
+                    self.agents_model
+                        .claude_session_starts
+                        .get(&terminal_id)
+                        .is_some_and(|(started, started_ms)| {
+                            *started == session_id && *started_ms > at
+                        })
+                })
+            {
+                tracing::debug!(
+                    terminal = %terminal_id,
+                    session = %session_id,
+                    "the pane resumed its Claude session after it was continued elsewhere; not following the old link"
+                );
+                continue;
+            }
             // Fork (session chains): the conversation went on in another
             // session: the pane follows it first (refused when another
             // pane records that session; the value is then dropped).
@@ -406,11 +431,23 @@ fn run_agent_context_probe(
             // Fork (session chains): a Claude conversation that went on in
             // another session is read there (its transcript's
             // `continued-in` record, cached by the chain reader).
-            let followed = match (request.session.agent, home.as_deref()) {
+            let (followed, continued_at) = match (request.session.agent, home.as_deref()) {
                 (ContextAgent::Claude, Some(home)) => {
-                    crate::agent_session_chain::advance_for_read_in(&request.session.session, home)
+                    match crate::agent_session_chain::advance_for_read_in(
+                        &request.session.session,
+                        home,
+                    ) {
+                        Some(next) => (
+                            Some(next),
+                            crate::agent_session_chain::continued_at_in(
+                                &request.session.session,
+                                home,
+                            ),
+                        ),
+                        None => (None, None),
+                    }
                 }
-                _ => None,
+                _ => (None, None),
             };
             let read = match &followed {
                 Some(next) => ContextSession {
@@ -431,6 +468,7 @@ fn run_agent_context_probe(
                 terminal_id: request.terminal_id,
                 session: (request.session.agent, request.session.id),
                 followed,
+                continued_at,
                 usage,
             }
         })
@@ -699,6 +737,89 @@ mod tests {
             app.agent_context_requests(now).0.is_empty(),
             "the read counts for the followed session"
         );
+    }
+
+    /// Fork (session chains): a `continued-in` record older than the
+    /// pane's own later start of the old session (an in-place `claude
+    /// --resume <old>`) is not followed; a follow also needs the pane to
+    /// still run the old session (a /clear while reading); a followed
+    /// session is what the session file saves.
+    #[test]
+    fn a_stale_or_raced_continuation_is_not_followed_and_a_followed_one_is_saved() {
+        use crate::agent_session_chain::test_support::{entry, record, Project};
+        const OLD: &str = "a1111111-1111-4111-8111-111111111111";
+        const NEW: &str = "b2222222-2222-4222-8222-222222222222";
+        const OTHER: &str = "c3333333-3333-4333-8333-333333333333";
+        let project = Project::new("context-stale");
+        project.write(OLD, &[entry(OLD), record(OLD, NEW)]);
+        project.write(NEW, &[entry(NEW)]);
+        let (mut app, terminal_id) = app_with_pane();
+        let terminal = app.state.terminals.get_mut(&terminal_id).expect("terminal");
+        terminal.set_detected_agent_process_at(crate::detect::Agent::Claude, Instant::now());
+        terminal.set_persisted_agent_session(project.session(OLD));
+        let read = |app: &mut App| {
+            let (requests, _) = app.agent_context_requests(Instant::now());
+            run_agent_context_probe(
+                requests,
+                ContextCache::default(),
+                Some(project.dir.clone()),
+                None,
+            )
+            .results
+        };
+        let tracked = |app: &App| {
+            app.state.terminals[&terminal_id]
+                .persistable_agent_session()
+                .map(|session| session.session_ref.value)
+        };
+        let set_tracked = |app: &mut App, id: &str| {
+            app.state
+                .terminals
+                .get_mut(&terminal_id)
+                .unwrap()
+                .set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                    session_ref: crate::agent_resume::AgentSessionRef::id(id).unwrap(),
+                    ..project.session(OLD)
+                });
+        };
+
+        // The pane started the old session again after the record's time.
+        app.note_claude_session_start(&terminal_id, OLD);
+        let results = read(&mut app);
+        app.apply_agent_context_results(results);
+        assert_eq!(tracked(&app).as_deref(), Some(OLD), "a stale link");
+
+        // A /clear moved the pane on while the reader read.
+        app.agents_model.claude_session_starts.clear();
+        let results = read(&mut app);
+        set_tracked(&mut app, OTHER);
+        app.apply_agent_context_results(results);
+        assert_eq!(tracked(&app).as_deref(), Some(OTHER), "not followed");
+
+        // Followed: the session file records the new session.
+        set_tracked(&mut app, OLD);
+        let results = read(&mut app);
+        app.state.session_dirty = false;
+        app.apply_agent_context_results(results);
+        assert_eq!(tracked(&app).as_deref(), Some(NEW));
+        assert!(app.state.session_dirty, "a save is due");
+        let captured = crate::persist::capture(
+            &app.state.workspaces,
+            &app.state.terminals,
+            &app.terminal_runtimes,
+            Some(0),
+            0,
+        );
+        let saved: Vec<String> = captured
+            .workspaces
+            .iter()
+            .flat_map(|ws| &ws.tabs)
+            .flat_map(|tab| tab.panes.values())
+            .filter_map(|pane| pane.agent_session.as_ref())
+            .map(|session| session.value.clone())
+            .collect();
+        assert_eq!(saved, vec![NEW.to_string()]);
+        app.state.assert_invariants_for_test();
     }
 
     #[test]

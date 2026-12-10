@@ -2705,8 +2705,9 @@ fn run_claude_hook_asset_live_with_env(
 }
 
 /// Fork (session chains): the hook names Claude's background host
-/// (`CLAUDE_CODE_SESSION_KIND`, `CLAUDE_BG_SOURCE`) in its session report,
-/// and an interactive session's report carries neither.
+/// (`CLAUDE_CODE_SESSION_KIND`, `CLAUDE_BG_SOURCE`) in its session report
+/// and sends nothing else from it; an interactive session's report carries
+/// neither.
 #[cfg(unix)]
 #[tokio::test]
 async fn fork_smoke_claude_hook_names_the_background_host_in_its_session_report() {
@@ -2749,8 +2750,31 @@ async fn fork_smoke_claude_hook_names_the_background_host_in_its_session_report(
         kinds(&requests),
         (Some("bg".to_string()), Some("slash".to_string()))
     );
+    assert_eq!(
+        requests.len(),
+        1,
+        "a background worker reports its session and nothing else (no quiet take)"
+    );
+    // Nor turns or stops: it never speaks for the pane's agent.
+    for (action, event) in [("turn", "UserPromptSubmit"), ("stop", "Stop")] {
+        let (requests, _) = run_claude_hook_asset_live_with_env(
+            &mut server,
+            &dir,
+            &pane_id,
+            action,
+            serde_json::json!({"hook_event_name": event, "session_id": SESSION_ID}),
+            &[("CLAUDE_CODE_SESSION_KIND", "bg")],
+        );
+        assert!(requests.is_empty(), "{action}: {}", requests.len());
+    }
     let (requests, _) = run_claude_hook_asset_live(&mut server, &dir, &pane_id, "session", input);
     assert_eq!(kinds(&requests), (None, None));
+    assert!(
+        requests
+            .iter()
+            .any(|request| matches!(request.method, Method::AgentsTakeQuiet(_))),
+        "an interactive session asks for its quiet messages"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -1288,6 +1288,75 @@ async fn fork_smoke_quiet_messages_follow_a_claude_session_chain() {
     assert_eq!(app.quiet.entries[0].session.as_deref(), Some(SESSION_B));
 }
 
+/// Fork (session chains): the fixer pane tracks `SESSION_A` of a project
+/// whose transcript says it went on in `SESSION_B`.
+fn fixer_continued_project(app: &mut App) -> crate::agent_session_chain::test_support::Project {
+    let project = crate::agent_session_chain::test_support::Project::new(&format!(
+        "quiet-follow-{}",
+        crate::codex_sessions::now_unix_ms()
+    ));
+    project.session_file(SESSION_A, Some(SESSION_B));
+    project.session_file(SESSION_B, None);
+    let fixer_pane = pane(app, 1, 1);
+    terminal_mut(app, fixer_pane).set_persisted_agent_session(project.session(SESSION_A));
+    project
+}
+
+/// A report of the session the pane's conversation went on in (here from
+/// Claude's background host) moves its quiet messages with it instead of
+/// leaving them with the old session.
+#[tokio::test]
+async fn fork_smoke_quiet_messages_follow_a_reported_continuation() {
+    let (mut app, lead, fixer, _rx) = fixture();
+    let _project = fixer_continued_project(&mut app);
+    send(&mut app, &lead, &fixer, "chained", true, false);
+    assert_eq!(app.quiet.entries[0].session.as_deref(), Some(SESSION_A));
+    let reply = call(
+        &mut app,
+        Method::PaneReportAgentSession(
+            serde_json::from_value(serde_json::json!({
+                "pane_id": fixer,
+                "source": "herdr:claude",
+                "agent": "claude",
+                "seq": 5,
+                "agent_session_id": SESSION_B,
+                "session_start_source": "fork",
+                "session_kind": "bg",
+            }))
+            .unwrap(),
+        ),
+    );
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(app.quiet.entries[0].session.as_deref(), Some(SESSION_B));
+    assert!(
+        !app.quiet.entries[0].terminal_id.is_empty(),
+        "still bound to the pane"
+    );
+    assert_eq!(take(&mut app, &fixer)["result"]["taken"], 1);
+}
+
+/// The context reader's follow moves them too.
+#[tokio::test]
+async fn fork_smoke_quiet_messages_follow_the_context_readers_continuation() {
+    let (mut app, lead, fixer, _rx) = fixture();
+    let project = fixer_continued_project(&mut app);
+    send(&mut app, &lead, &fixer, "chained", true, false);
+    let fixer_pane = pane(&app, 1, 1);
+    let terminal_id = app.state.workspaces[1].tabs[1].panes[&fixer_pane]
+        .attached_terminal_id
+        .clone();
+    assert!(
+        !app.follow_continued_agent_session(&terminal_id, SESSION_B, project.session(SESSION_B)),
+        "the pane does not run that session"
+    );
+    assert!(app.follow_continued_agent_session(
+        &terminal_id,
+        SESSION_A,
+        project.session(SESSION_B)
+    ));
+    assert_eq!(app.quiet.entries[0].session.as_deref(), Some(SESSION_B));
+}
+
 #[tokio::test]
 async fn fork_smoke_an_agent_exit_then_another_session_detaches_its_messages() {
     let (mut app, lead, fixer, _rx) = fixture();

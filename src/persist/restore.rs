@@ -1291,8 +1291,18 @@ fn pane_restore_startup<'a>(
     };
     // Fork (session chains): a Claude conversation Claude's background host
     // runs is never resumed a second time; the pane keeps its record.
-    let restore_plan =
-        restore_plan.filter(|_| !session.is_some_and(claude_session_in_background_host));
+    let background_worker = restore_plan
+        .as_ref()
+        .and(session)
+        .and_then(claude_session_background_worker);
+    if let Some(worker) = &background_worker {
+        tracing::warn!(
+            session = %worker.session_id,
+            pid = worker.pid,
+            "not resuming a Claude conversation that runs in Claude's background host; attach with `claude attach`"
+        );
+    }
+    let restore_plan = restore_plan.filter(|_| background_worker.is_none());
     let has_native_agent_restore = restore_plan.is_some();
     // Reserve before spawning so later panes in the same restore pass cannot
     // launch the same native agent session. The caller rolls this reservation
@@ -1366,21 +1376,14 @@ fn persisted_agent_session_from_snapshot(
     .map(|persisted| persisted.with_transcript_path(session.transcript_path.clone()))
 }
 
-/// Fork (session chains): the saved Claude session runs in Claude's
-/// background host now (its roster lists it with a live process).
-fn claude_session_in_background_host(session: &PaneAgentSessionSnapshot) -> bool {
-    if (session.source.as_str(), session.agent.as_str()) != ("herdr:claude", "claude") {
-        return false;
-    }
-    let Some(worker) = crate::agent_session_chain::background_worker(&session.value) else {
-        return false;
-    };
-    tracing::warn!(
-        session = %worker.session_id,
-        pid = worker.pid,
-        "not resuming a Claude conversation that runs in Claude's background host; attach with `claude attach`"
-    );
-    true
+/// Fork (session chains): the worker of Claude's background host that runs
+/// the saved Claude session now (its roster lists it with a live process).
+fn claude_session_background_worker(
+    session: &PaneAgentSessionSnapshot,
+) -> Option<crate::agent_session_chain::BackgroundWorker> {
+    crate::agent_session_chain::running_background_worker(&persisted_agent_session_from_snapshot(
+        session,
+    )?)
 }
 
 /// Fork: a saved Claude session advanced to the newest session of its chain
@@ -1729,12 +1732,15 @@ mod tests {
             value: ID.into(),
             transcript_path: Some(project.file(ID)),
         };
-        assert!(!claude_session_in_background_host(&session), "no roster");
+        assert!(
+            claude_session_background_worker(&session).is_none(),
+            "no roster"
+        );
         crate::agent_session_chain::test_support::write_roster(
             &project,
             &[(ID, std::process::id())],
         );
-        assert!(claude_session_in_background_host(&session));
+        assert!(claude_session_background_worker(&session).is_some());
         let mut resumed = HashSet::new();
         let mut agent_restore = AgentRestoreState {
             enabled: true,

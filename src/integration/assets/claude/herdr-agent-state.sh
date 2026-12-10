@@ -64,6 +64,15 @@ if "CURSOR_VERSION" in os.environ or "cursor_version" in hook_input:
 hook_event_name = str(hook_input.get("hook_event_name") or "")
 request_id = f"{source}:{int(time.time() * 1000)}:{random.randrange(1_000_000):06d}"
 
+# Claude's background host (CLAUDE_CODE_SESSION_KIND=bg) runs conversations
+# outside every pane, with the HERDR_PANE_ID of whichever Claude started its
+# daemon: it only reports its session (herdr decides whether the pane's
+# conversation went on there) and never reports turns, tasks or subagents,
+# takes the pane's quiet messages, saves handoffs or steers its browser.
+background = os.environ.get("CLAUDE_CODE_SESSION_KIND") == "bg"
+if background and action != "session":
+    raise SystemExit(0)
+
 
 def send(request):
     try:
@@ -598,6 +607,8 @@ else:
     raise SystemExit(0)
 
 send(request)
+if background:
+    raise SystemExit(0)
 
 context_parts = []
 # The compacted session starts: add herdr's handoff to its context.

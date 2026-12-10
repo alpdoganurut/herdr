@@ -1742,11 +1742,11 @@ impl App {
             session_ref.as_ref(),
             params.agent_session_path.as_deref(),
         );
-        // Fork (session chains): Claude's background host and processes
-        // outside the pane never move it to another conversation; a fork
-        // made in the pane, or the session its transcript says it went on
-        // in, does.
-        let Some(session_start_source) = self.screen_claude_session_report(
+        // Fork (session chains): Claude's background host never moves a
+        // pane to another conversation; a fork made in the pane, or the
+        // session its transcript says it went on in, does, and the pane's
+        // queued and quiet messages follow before the report lands.
+        let screened = self.screen_claude_session_report(
             ws_idx,
             pane_id,
             crate::app::agents_model::ClaudeSessionReport {
@@ -1759,8 +1759,18 @@ impl App {
                 session_kind: params.session_kind.as_deref(),
                 bg_source: params.bg_source.as_deref(),
             },
-        ) else {
-            return encode_success(id, ResponseResult::Ok {});
+        );
+        let session_start_source = match screened {
+            crate::app::agents_model::SessionReportScreen::Apply(source) => source,
+            crate::app::agents_model::SessionReportScreen::Follow { from } => {
+                if let Some(to) = session_ref.as_ref() {
+                    self.follow_queued_session(&from, &to.value);
+                }
+                Some("resume".into())
+            }
+            crate::app::agents_model::SessionReportScreen::Ignore => {
+                return encode_success(id, ResponseResult::Ok {});
+            }
         };
         self.handle_internal_event(crate::events::AppEvent::AgentSessionReported {
             pane_id,
