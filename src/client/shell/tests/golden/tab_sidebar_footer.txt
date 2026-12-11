@@ -35,10 +35,16 @@
    01-07 #00000002/sidebar_chrome_bg
    08-29 -/sidebar_chrome_bg
    30-30 surface1/sidebar_bg
-38| net ok                       │|
+38| net ok                 ●6 ◌1 │|
    00-00 -/sidebar_chrome_bg
    01-06 overlay1/sidebar_chrome_bg
-   07-29 -/sidebar_chrome_bg
+   07-23 -/sidebar_chrome_bg
+   24-24 green/sidebar_chrome_bg
+   25-25 overlay1/sidebar_chrome_bg
+   26-26 -/sidebar_chrome_bg
+   27-27 overlay0/sidebar_chrome_bg
+   28-28 overlay1/sidebar_chrome_bg
+   29-29 -/sidebar_chrome_bg
    30-30 surface1/sidebar_bg
 39|                          men«│|
    00-25 -/sidebar_chrome_bg

@@ -15,6 +15,9 @@
 //! reminder, by interval then snapshot order). A countdown tick never
 //! rebuilds: the reminder clocks are read live by the Scheduled block.
 //!
+//! Fork (agent count): the rebuild's pass over the agents also tallies the
+//! running and suspended ones for the footer (`AgentCount`).
+//!
 //! Also here, shared by the row painters (`tab_sidebar.rs`) and the Active
 //! block (`tab_sidebar_active.rs`):
 //! the selected-row rule (`resolve_selected`), the tab status icon
@@ -101,6 +104,31 @@ impl Default for TabFacts {
 pub(crate) struct ActiveEntry {
     pub(crate) tab: u32,
     pub(crate) class: u8,
+}
+
+/// Fork (agent count): running and suspended agents of a snapshot
+/// (`SidebarModel::agent_count`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AgentCount {
+    /// A live agent process: working, idle, blocked, done, or no state
+    /// read yet (`Unknown`).
+    pub(crate) running: u32,
+    pub(crate) suspended: u32,
+}
+
+impl AgentCount {
+    /// Counts one agent. `Unknown` is an agent pane whose screen state is
+    /// not read yet (a launch in progress, an agent without a matching
+    /// manifest rule); its process runs, so it counts as running. A pane
+    /// whose agent exited is no agent pane and never reaches the snapshot's
+    /// agents.
+    pub(crate) fn add(&mut self, status: AgentStatus) {
+        if status == AgentStatus::Suspended {
+            self.suspended = self.suspended.saturating_add(1);
+        } else {
+            self.running = self.running.saturating_add(1);
+        }
+    }
 }
 
 /// One list row, by index into the snapshot.
@@ -357,6 +385,11 @@ pub(crate) struct SidebarModel {
     /// that passes it now (`ensure` rebuilds from then on; the render folds
     /// it into the minute clock).
     pub(crate) filter_deadline: Option<Instant>,
+    /// Fork (agent count): the snapshot's agents with a live agent process
+    /// and the suspended ones, over every group and fixed row of the shown
+    /// machine, independent of folds and filters (the footer's `●N ◌N`).
+    /// Together they are every agent `agents_list` counts.
+    pub(crate) agent_count: AgentCount,
     /// Fork (sidebar filters): per-tab search term masks (scratch, reused).
     term_masks: Vec<u64>,
     /// Fork (sidebar filters): per-tab activity (scratch, reused).
@@ -395,6 +428,7 @@ impl SidebarModel {
             filtered: 0,
             first_match: None,
             filter_deadline: None,
+            agent_count: AgentCount::default(),
             term_masks: Vec::new(),
             activity: Vec::new(),
             #[cfg(test)]
@@ -486,7 +520,9 @@ impl SidebarModel {
         let context = context.filter(|context| {
             sections.context_usage && !(context.panes.is_empty() && context.handoffs.is_empty())
         });
+        self.agent_count = AgentCount::default();
         for (agent_index, agent) in snapshot.agents.iter().enumerate() {
+            self.agent_count.add(agent.agent_status);
             let Some(&tab_index) = index.get(agent.tab_id.as_str()) else {
                 continue;
             };

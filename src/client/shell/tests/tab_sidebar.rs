@@ -4093,6 +4093,18 @@ mod fork_smoke {
         assert_eq!(status_row(&state, &frame).trim_end(), " host · 12:00");
     }
 
+    /// Fork (agent count): the footer counts the snapshot's agents by
+    /// status. An upstream change to how the snapshot carries agents or
+    /// their status (or to the status footer's last row) would empty or
+    /// misplace the count without any merge conflict.
+    #[test]
+    fn snapshot_agents_reach_the_footer_count() {
+        let mut config = tabs_config();
+        config.ui.sidebar_width = 31;
+        let (state, frame) = composed(&config, agent_count_snapshot(5, 2));
+        assert_eq!(status_row(&state, &frame), " 7d 6% ·6d13h           ●5 ◌2 ");
+    }
+
     /// A command entry's multi-line SGR output (`lines`, `ansi`) travels as
     /// one `\n`-joined segment string; the footer must split it into rows and
     /// color them. An upstream change to the segment text path (sanitizing,
@@ -4368,4 +4380,236 @@ fn the_pane_surface_gap_draws_no_machine_list_for_a_hidden_sidebar() {
     assert!(!text.contains("Select a connected machine"), "{text}");
     assert!(state.hits.machines.is_empty());
     assert!(state.hits.sidebar_tabs.is_empty());
+}
+
+/// Fork (agent count): `running` agents (the first `Unknown`, whose state
+/// is not read yet, then cycling working, idle, blocked, done) and
+/// `suspended` suspended ones, spread over both spaces; the status reads
+/// `7d 6% ·6d13h`.
+fn agent_count_snapshot(running: usize, suspended: usize) -> ClientShellSnapshot {
+    let mut snapshot = two_space_snapshot();
+    snapshot.tab_bar_right = vec![status_segment("7d 6% ·6d13h")];
+    let live = [
+        AgentStatus::Working,
+        AgentStatus::Idle,
+        AgentStatus::Blocked,
+        AgentStatus::Done,
+    ];
+    let tabs = ["tab_1", "tab_2", "tab_3"];
+    let statuses = (0..running)
+        .map(|index| {
+            if index == 0 {
+                AgentStatus::Unknown
+            } else {
+                live[index % live.len()]
+            }
+        })
+        .chain(std::iter::repeat_n(AgentStatus::Suspended, suspended));
+    snapshot.agents = statuses
+        .enumerate()
+        .map(|(index, status)| {
+            let mut agent = agent(&format!("p_{index}"), tabs[index % tabs.len()], status);
+            if agent.tab_id == "tab_3" {
+                agent.workspace_id = "ws_2".into();
+            }
+            agent
+        })
+        .collect();
+    snapshot
+}
+
+fn agent_count_footer(width: u16, snapshot: ClientShellSnapshot) -> String {
+    let mut config = tabs_config();
+    config.ui.sidebar_width = width;
+    let (state, frame) = composed(&config, snapshot);
+    status_row(&state, &frame)
+}
+
+#[test]
+fn agent_count_counts_every_agent_of_the_snapshot_by_status() {
+    use super::super::sidebar_model::{AgentCount, ModelInputs, SidebarModel};
+    let mut count = AgentCount::default();
+    for status in [
+        AgentStatus::Working,
+        AgentStatus::Idle,
+        AgentStatus::Blocked,
+        AgentStatus::Done,
+        AgentStatus::Suspended,
+        AgentStatus::Unknown,
+    ] {
+        count.add(status);
+    }
+    assert_eq!(
+        count,
+        AgentCount {
+            running: 5,
+            suspended: 1
+        },
+        "an agent whose state is not read yet still runs"
+    );
+
+    // Folds, fixed rows and agents of a tab the snapshot does not list
+    // leave the count alone: it covers the whole machine.
+    let mut snapshot = agent_count_snapshot(5, 3);
+    snapshot
+        .agents
+        .push(agent("p_gone", "tab_gone", AgentStatus::Idle));
+    let collapsed: HashSet<String> = ["space:ws_2".to_owned()].into_iter().collect();
+    let model = SidebarModel::built(ModelInputs {
+        fixed_ids: (None, Some("tab_2")),
+        ..ModelInputs::new(&snapshot, &collapsed)
+    });
+    assert_eq!(
+        model.agent_count,
+        AgentCount {
+            running: 6,
+            suspended: 3
+        }
+    );
+    // A rebuild counts afresh.
+    let mut model = model;
+    let fewer = agent_count_snapshot(1, 0);
+    model.mark_dirty();
+    model.ensure(ModelInputs::new(&fewer, &collapsed));
+    assert_eq!(
+        model.agent_count,
+        AgentCount {
+            running: 1,
+            suspended: 0
+        }
+    );
+}
+
+#[test]
+fn agent_count_halves_drop_suspended_then_running_and_never_take_text_cells() {
+    use super::super::sidebar_model::AgentCount;
+    use super::super::tab_sidebar::agent_count_halves;
+    let count = |running, suspended| AgentCount { running, suspended };
+    // `●42 ◌118` is 8 cells; the row keeps two margins and a 2-cell gap.
+    let text = 12;
+    let full = 1 + text + 2 + 8 + 1;
+    assert_eq!(
+        agent_count_halves(count(42, 118), "◌", text, full),
+        (true, true)
+    );
+    assert_eq!(
+        agent_count_halves(count(42, 118), "◌", text, full - 1),
+        (true, false)
+    );
+    // `●42` is 3 cells.
+    let running = 1 + text + 2 + 3 + 1;
+    assert_eq!(
+        agent_count_halves(count(42, 118), "◌", text, running),
+        (true, false)
+    );
+    assert_eq!(
+        agent_count_halves(count(42, 118), "◌", text, running - 1),
+        (false, false)
+    );
+    // A zero half never shows; with no running agents the suspended half
+    // stands alone.
+    assert_eq!(
+        agent_count_halves(count(0, 118), "◌", text, full),
+        (false, true)
+    );
+    assert_eq!(
+        agent_count_halves(count(3, 0), "◌", text, full),
+        (true, false)
+    );
+    assert_eq!(
+        agent_count_halves(count(0, 0), "◌", text, 200),
+        (false, false)
+    );
+    // A wider suspended icon (`⏸`, symbols) is measured, not assumed.
+    let pause = super::super::render::display_width("⏸");
+    assert_eq!(
+        agent_count_halves(count(1, 1), "⏸", text, 1 + text + 2 + 2 + 1 + 1 + pause + 1),
+        (true, true)
+    );
+    // Text that already fills the row leaves no room at all.
+    assert_eq!(agent_count_halves(count(1, 1), "◌", 40, 30), (false, false));
+    assert_eq!(agent_count_halves(count(1, 1), "◌", 0, 0), (false, false));
+}
+
+#[test]
+fn agent_count_sits_right_on_the_status_row_and_drops_cleanly_when_narrow() {
+    // 13 running (one of them unknown), 4 suspended: `●13 ◌4` (6 cells) after
+    // ` 7d 6% ·6d13h` (12 cells + margin), a 2-cell gap and a 1-cell margin.
+    // Sidebar width = content + 1 (the divider); 17 is the narrowest.
+    let expect: [(u16, Option<&str>); 7] = [
+        (31, Some("●13 ◌4")),
+        (23, Some("●13 ◌4")),
+        (22, Some("●13")),
+        (20, Some("●13")),
+        (19, None),
+        (18, None),
+        (17, None),
+    ];
+    for (width, count) in expect {
+        let row = agent_count_footer(width, agent_count_snapshot(13, 4));
+        let mut bare = agent_count_snapshot(13, 4);
+        bare.agents.clear();
+        let text_only = agent_count_footer(width, bare);
+        let content = usize::from(width - 1);
+        let want = match count {
+            Some(count) => {
+                let text = text_only.trim_end();
+                let pad = content - text.chars().count() - count.chars().count() - 1;
+                format!("{text}{}{count} ", " ".repeat(pad))
+            }
+            None => text_only.clone(),
+        };
+        assert_eq!(row, want, "sidebar width {width}");
+        assert!(
+            row.starts_with(text_only.trim_end()),
+            "the status text keeps every cell at width {width}: {row:?}"
+        );
+    }
+    assert_eq!(
+        agent_count_footer(31, agent_count_snapshot(13, 4)),
+        " 7d 6% ·6d13h          ●13 ◌4 "
+    );
+}
+
+#[test]
+fn agent_count_shows_only_halves_above_zero_and_nothing_without_agents() {
+    let row = agent_count_footer(31, agent_count_snapshot(0, 2));
+    assert_eq!(row, " 7d 6% ·6d13h              ◌2 ");
+    let row = agent_count_footer(31, agent_count_snapshot(7, 0));
+    assert_eq!(row, " 7d 6% ·6d13h              ●7 ");
+    let mut snapshot = agent_count_snapshot(0, 0);
+    snapshot.agents.clear();
+    let row = agent_count_footer(31, snapshot);
+    assert_eq!(row, " 7d 6% ·6d13h                 ");
+}
+
+#[test]
+fn agent_count_styles_follow_the_status_glyphs() {
+    let mut config = tabs_config();
+    config.ui.sidebar_width = 31;
+    let (state, frame) = composed(&config, agent_count_snapshot(2, 1));
+    let row = footer_rows(&state, 1);
+    let palette = &state.config.palette;
+    let color = crate::protocol::color_to_u32;
+    assert_eq!(cell_at(&frame, row, "●").fg, color(palette.green));
+    assert_eq!(cell_at(&frame, row, "◌").fg, color(palette.overlay0));
+    assert_eq!(cell_at(&frame, row, "2").fg, color(palette.overlay1));
+    assert_eq!(cell_at(&frame, row, "7d").fg, color(palette.overlay1));
+}
+
+/// Below `SPACIOUS_HEIGHT` rows the status lines share the last row; the
+/// count measures that joined row, and in a tall sidebar it sits on the
+/// bottom line only.
+#[test]
+fn agent_count_measures_the_joined_row_and_sits_on_the_bottom_line() {
+    let mut config = tabs_config();
+    config.ui.sidebar_width = 31;
+    let mut snapshot = agent_count_snapshot(3, 2);
+    snapshot.tab_bar_right = vec![status_segment("cpu 12%\nnet ok")];
+    let (state, frame) = composed(&config, snapshot.clone());
+    assert_eq!(status_row(&state, &frame), " cpu 12%  net ok        ●3 ◌2 ");
+    let (state, frame) = composed_at(&config, snapshot, TALL_ROWS);
+    let rows = status_rows(&state, &frame, 2);
+    assert_eq!(rows[0], " cpu 12%                      ");
+    assert_eq!(rows[1], " net ok                 ●3 ◌2 ");
 }

@@ -98,12 +98,15 @@
    22-28 subtext0/sidebar_chrome_bg
    29-29 -/sidebar_chrome_bg
    30-30 surface1/sidebar_bg
-10| cpu 12%  mem 80%  net ok     │|
+10| cpu 12%  mem 80%  net ok  ●6 │|
    00-00 -/sidebar_chrome_bg
    01-09 overlay1/sidebar_chrome_bg
    10-16 #00000002/sidebar_chrome_bg
    17-24 overlay1/sidebar_chrome_bg
-   25-29 -/sidebar_chrome_bg
+   25-26 -/sidebar_chrome_bg
+   27-27 green/sidebar_chrome_bg
+   28-28 overlay1/sidebar_chrome_bg
+   29-29 -/sidebar_chrome_bg
    30-30 surface1/sidebar_bg
 11|                          men«│|
    00-25 -/sidebar_chrome_bg

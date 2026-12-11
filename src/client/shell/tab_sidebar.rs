@@ -25,6 +25,11 @@
 //! `MAX_STATUS_ROWS`) and parses the SGR into styles. Below
 //! `SPACIOUS_HEIGHT` rows the lines share one row, two spaces apart.
 //!
+//! Fork (agent count): the footer's bottom row, directly above the menu
+//! row, also shows the shown machine's running and suspended agents
+//! right-aligned (`●N ◌N`, `SidebarModel::agent_count`), in the cells the
+//! status text leaves (`agent_count_halves`).
+//!
 //! The News tab (`news.rs`) is pinned: it leaves the scrolling list and takes
 //! one row between the list and the status footer (`hits.news_row`), with a
 //! state glyph, `News` and a short status. With news enabled the row stays
@@ -373,7 +378,21 @@ pub(super) fn render_tab_sidebar_with(
         );
     }
     if plan.footer.height > 0 {
-        render_tab_status_footer(buffer, plan.footer, &status_lines, palette);
+        let text_cells = render_tab_status_footer(buffer, plan.footer, &status_lines, palette);
+        // Fork (agent count): right-aligned on the last status row, the one
+        // directly above the menu, in the cells the status text leaves.
+        render_agent_count(
+            buffer,
+            Rect::new(
+                plan.footer.x,
+                plan.footer.bottom().saturating_sub(1),
+                plan.footer.width,
+                1,
+            ),
+            text_cells,
+            model.agent_count,
+            config,
+        );
     }
     let body = plan.list;
     hits.agent_body = body;
@@ -1085,16 +1104,21 @@ pub(super) fn status_footer_lines(snapshot: &ClientShellSnapshot) -> Vec<String>
 /// truncated from the right with `…`. With fewer rows than lines the last
 /// row joins the rest, two spaces apart; each line's styles are parsed on
 /// their own (they reset per line), so the colors do not shift.
+///
+/// Fork (agent count): returns the cells the bottom row's text wants
+/// before truncation (0 when that row is empty), so the agent count only
+/// takes cells the text leaves.
 fn render_tab_status_footer(
     buffer: &mut Buffer,
     footer: Rect,
     lines: &[String],
     palette: &Palette,
-) {
+) -> u16 {
     const JOIN: &str = "  ";
     let width = footer.width.saturating_sub(2);
     let base = Style::default().fg(palette.overlay1);
     let rows = usize::from(footer.height);
+    let mut last_row_cells = 0;
     for row in 0..rows.min(lines.len()) {
         let spans = if row + 1 == rows && lines.len() > rows {
             let mut joined = Vec::new();
@@ -1108,6 +1132,10 @@ fn render_tab_status_footer(
         } else {
             styled_status_spans(&lines[row], base)
         };
+        if row + 1 == rows {
+            let cells: usize = spans.iter().map(Span::width).sum();
+            last_row_cells = u16::try_from(cells).unwrap_or(u16::MAX);
+        }
         let spans = truncate_status_spans(spans, usize::from(width));
         put_status_spans(
             buffer,
@@ -1116,6 +1144,99 @@ fn render_tab_status_footer(
             width,
             &spans,
         );
+    }
+    last_row_cells
+}
+
+/// Fork (agent count): the cells between the bottom status row's text and
+/// the agent count.
+const AGENT_COUNT_GAP: u16 = 2;
+/// Fork (agent count): the running half's glyph (the live status dot).
+pub(super) const AGENT_COUNT_RUNNING: &str = "\u{25CF}"; // ●
+
+/// Fork (agent count): which halves of the count show on a status row
+/// `row_width` cells wide whose text wants `text_cells` (pure). A half
+/// shows only above 0. The row keeps its one-cell margins and the text
+/// keeps every cell it wants: the full count needs `AGENT_COUNT_GAP` cells
+/// after the text, then the suspended half goes, then the running half.
+/// `suspended_glyph` is the configured suspended icon. Returns (running,
+/// suspended).
+pub(super) fn agent_count_halves(
+    count: super::sidebar_model::AgentCount,
+    suspended_glyph: &str,
+    text_cells: u16,
+    row_width: u16,
+) -> (bool, bool) {
+    let digits = |value: u32| value.checked_ilog10().map_or(1, |log| log as u16 + 1);
+    let running = (count.running > 0)
+        .then(|| display_width(AGENT_COUNT_RUNNING).saturating_add(digits(count.running)));
+    let suspended = (count.suspended > 0)
+        .then(|| display_width(suspended_glyph).saturating_add(digits(count.suspended)));
+    let gap = if text_cells > 0 { AGENT_COUNT_GAP } else { 0 };
+    let room = row_width
+        .saturating_sub(2)
+        .saturating_sub(text_cells)
+        .saturating_sub(gap);
+    let both = running.zip(suspended).map(|(r, s)| r + 1 + s);
+    match (running, suspended) {
+        (Some(_), Some(_)) if both.is_some_and(|cells| cells <= room) => (true, true),
+        (Some(cells), _) if cells <= room => (true, false),
+        (None, Some(cells)) if cells <= room => (false, true),
+        _ => (false, false),
+    }
+}
+
+/// Fork (agent count): `● N ◌ N` right-aligned in `row` with a one-cell
+/// right margin: the running dot green, the suspended icon in its status
+/// color, the numbers dim like the status text. Halves per
+/// `agent_count_halves`; allocates nothing.
+fn render_agent_count(
+    buffer: &mut Buffer,
+    row: Rect,
+    text_cells: u16,
+    count: super::sidebar_model::AgentCount,
+    config: &ClientShellConfig,
+) {
+    use crate::api::schema::AgentStatus;
+    let palette = &config.palette;
+    let suspended_glyph = status_icon(AgentStatus::Suspended, config.status_indicators);
+    let (running, suspended) = agent_count_halves(count, suspended_glyph, text_cells, row.width);
+    let number = Style::default().fg(palette.overlay1);
+    let mut parts: [(&str, Color, u32); 2] = [("", palette.overlay1, 0); 2];
+    let mut len = 0;
+    if running {
+        parts[len] = (AGENT_COUNT_RUNNING, palette.green, count.running);
+        len += 1;
+    }
+    if suspended {
+        parts[len] = (
+            suspended_glyph,
+            status_color(AgentStatus::Suspended, palette),
+            count.suspended,
+        );
+        len += 1;
+    }
+    // Right to left from the margin.
+    let mut right = row.right().saturating_sub(1);
+    for (index, (glyph, color, value)) in parts[..len].iter().enumerate().rev() {
+        let mut digits = super::sidebar_model::StackStr::<10>::new();
+        let _ = write!(digits, "{value}");
+        let digits_width = display_width(digits.as_str());
+        right = right.saturating_sub(digits_width);
+        put_text(buffer, right, row.y, digits_width, digits.as_str(), number);
+        let glyph_width = display_width(glyph);
+        right = right.saturating_sub(glyph_width);
+        put_text(
+            buffer,
+            right,
+            row.y,
+            glyph_width,
+            glyph,
+            Style::default().fg(*color),
+        );
+        if index > 0 {
+            right = right.saturating_sub(1);
+        }
     }
 }
 
