@@ -338,3 +338,13 @@ pub struct TabSetDndParams {
     pub tab_id: String,
     pub dnd: bool,
 }
+
+/// Fork (seen on reply): mark a tab read or unread (`tab.set_seen`). `seen`
+/// true marks every pane of the tab seen (its finished agents stop showing
+/// `done`); false makes its idle, live agents unseen again (`done`), leaving
+/// working, blocked, suspended and agentless panes alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TabSetSeenParams {
+    pub tab_id: String,
+    pub seen: bool,
+}

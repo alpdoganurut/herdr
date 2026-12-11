@@ -388,6 +388,9 @@ pub struct Keybinds {
     pub restart_agent: ActionKeybinds,
     pub cycle_tab_color: ActionKeybinds,
     pub toggle_tab_important: ActionKeybinds,
+    pub mark_tab_seen: ActionKeybinds,
+    pub mark_tab_unseen: ActionKeybinds,
+    pub toggle_tab_seen: ActionKeybinds,
     pub open_news: ActionKeybinds,
     pub open_browser: ActionKeybinds,
     pub open_coordinator: ActionKeybinds,
@@ -591,6 +594,9 @@ impl Config {
             restart_agent: empty_action!(),
             cycle_tab_color: empty_action!(),
             toggle_tab_important: empty_action!(),
+            mark_tab_seen: empty_action!(),
+            mark_tab_unseen: empty_action!(),
+            toggle_tab_seen: empty_action!(),
             open_news: empty_action!(),
             open_browser: empty_action!(),
             open_coordinator: empty_action!(),
@@ -759,6 +765,9 @@ impl Config {
             apply_action!(keybinds.restart_agent, restart_agent, source);
             apply_action!(keybinds.cycle_tab_color, cycle_tab_color, source);
             apply_action!(keybinds.toggle_tab_important, toggle_tab_important, source);
+            apply_action!(keybinds.mark_tab_seen, mark_tab_seen, source);
+            apply_action!(keybinds.mark_tab_unseen, mark_tab_unseen, source);
+            apply_action!(keybinds.toggle_tab_seen, toggle_tab_seen, source);
             apply_action!(keybinds.open_news, open_news, source);
             apply_action!(keybinds.open_browser, open_browser, source);
             apply_action!(keybinds.open_coordinator, open_coordinator, source);
@@ -2776,5 +2785,61 @@ command = "echo hi"
         let kb = config.keybinds();
         assert_eq!(kb.custom_commands.len(), 1, "the user's command wins");
         assert!(binding_triggers(&kb.next_machine).is_empty());
+    }
+
+    /// Fork (seen on reply): the read/unread keys are unbound by default, and
+    /// `cmd+enter` (Ghostty's kitty report `ESC [13;9u`, SUPER+Enter) resolves
+    /// to `toggle_tab_seen` as a direct binding, so herdr takes it before the
+    /// pane and it never counts as a reply.
+    #[test]
+    fn seen_keys_are_unbound_by_default_and_cmd_enter_resolves_to_toggle_tab_seen() {
+        let kb = Config::default().keybinds();
+        assert!(binding_triggers(&kb.mark_tab_seen).is_empty());
+        assert!(binding_triggers(&kb.mark_tab_unseen).is_empty());
+        assert!(binding_triggers(&kb.toggle_tab_seen).is_empty());
+
+        let config: Config = toml::from_str(
+            r#"
+[ui]
+mark_seen = "reply"
+
+[keys]
+toggle_tab_seen = "cmd+enter"
+mark_tab_seen = "alt+enter"
+"#,
+        )
+        .unwrap();
+        assert!(config.collect_diagnostics().is_empty());
+        assert_eq!(config.ui.mark_seen, crate::config::MarkSeenConfig::Reply);
+        let kb = config.keybinds();
+        assert_eq!(
+            binding_triggers(&kb.toggle_tab_seen),
+            vec![BindingTrigger::Direct((
+                KeyCode::Enter,
+                KeyModifiers::SUPER
+            ))]
+        );
+        let key = crate::input::parse_terminal_key_sequence("\x1b[13;9u")
+            .expect("kitty CSI u Cmd+Enter parses");
+        assert_eq!(
+            (key.code, key.modifiers),
+            (KeyCode::Enter, KeyModifiers::SUPER)
+        );
+        assert!(matches!(
+            crate::input::resolve_direct_binding(&kb, &key),
+            Some(crate::input::KeybindMatch::Action(
+                crate::input::KeybindAction::ToggleTabSeen
+            ))
+        ));
+        let alt_enter = TerminalKey::new(KeyCode::Enter, KeyModifiers::ALT);
+        assert!(matches!(
+            crate::input::resolve_direct_binding(&kb, &alt_enter),
+            Some(crate::input::KeybindMatch::Action(
+                crate::input::KeybindAction::MarkTabSeen
+            ))
+        ));
+        // A plain Enter stays the pane's.
+        let enter = TerminalKey::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(crate::input::resolve_direct_binding(&kb, &enter).is_none());
     }
 }

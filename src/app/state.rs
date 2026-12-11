@@ -1075,6 +1075,10 @@ pub struct AppState {
     pub(crate) agent_context_view_rev: u64,
     /// Fork (agents v2): the next look at agents-model closes in flight.
     pub(crate) agents_close_deadline: Option<std::time::Instant>,
+    /// Fork (seen on reply): `ui.mark_seen`. In `Reply` mode focusing a tab
+    /// never marks its panes seen; submitting input to it or `tab.set_seen`
+    /// does (src/app/tab_seen.rs).
+    pub(crate) mark_seen: crate::config::MarkSeenConfig,
 }
 
 impl AppState {
@@ -1434,6 +1438,7 @@ impl AppState {
             agent_times_view_rev: 0,
             agent_context_view_rev: 0,
             agents_close_deadline: None,
+            mark_seen: crate::config::MarkSeenConfig::Focus,
         }
     }
 

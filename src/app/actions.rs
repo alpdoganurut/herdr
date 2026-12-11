@@ -397,9 +397,10 @@ impl AppState {
             let workspace_id = self.workspaces[idx].id.clone();
             crate::logging::workspace_focused(&workspace_id);
             self.mark_session_dirty();
+            let mark_seen = self.mark_seen.on_focus();
             if let Some(ws) = self.workspaces.get_mut(idx) {
                 let active_tab = ws.active_tab;
-                ws.switch_tab(active_tab);
+                ws.switch_tab_marking_seen(active_tab, mark_seen);
                 let tab_id =
                     public_tab_id_for_index(ws, active_tab).unwrap_or_else(|| workspace_id.clone());
                 crate::logging::tab_focused(&workspace_id, &tab_id);
@@ -429,8 +430,9 @@ impl AppState {
             crate::logging::workspace_focused(&workspace_id);
         }
         self.mark_session_dirty();
+        let mark_seen = self.mark_seen.on_focus();
         if let Some(ws) = self.workspaces.get_mut(ws_idx) {
-            ws.switch_tab(tab_idx);
+            ws.switch_tab_marking_seen(tab_idx, mark_seen);
             let tab_id =
                 public_tab_id_for_index(ws, tab_idx).unwrap_or_else(|| workspace_id.clone());
             crate::logging::tab_focused(&workspace_id, &tab_id);
@@ -443,10 +445,11 @@ impl AppState {
     pub fn switch_tab(&mut self, idx: usize) {
         if let Some(ws_idx) = self.active {
             let previous_focus = self.current_pane_focus_target();
+            let mark_seen = self.mark_seen.on_focus();
             let Some(ws) = self.workspaces.get_mut(ws_idx) else {
                 return;
             };
-            ws.switch_tab(idx);
+            ws.switch_tab_marking_seen(idx, mark_seen);
             let workspace_id = ws.id.clone();
             let tab_id = public_tab_id_for_index(ws, idx).unwrap_or_else(|| workspace_id.clone());
             crate::logging::tab_focused(&workspace_id, &tab_id);
@@ -456,6 +459,12 @@ impl AppState {
     }
 
     pub(crate) fn mark_active_tab_seen(&mut self) -> bool {
+        // Fork (seen on reply): every caller is a focus path (agent / pane
+        // focus, the outer terminal regaining focus); in reply mode only
+        // input or `tab.set_seen` marks a tab seen (src/app/tab_seen.rs).
+        if !self.mark_seen.on_focus() {
+            return false;
+        }
         let Some(ws_idx) = self.active else {
             return false;
         };
@@ -1956,6 +1965,7 @@ impl AppState {
         let is_active_tab = self.pane_is_in_active_tab(ws_idx, pane_id);
         let suppress_active_tab_notifications =
             active_tab_suppresses_notifications(is_active_tab, self.outer_terminal_focus);
+        let mark_seen_on_focus = self.mark_seen.on_focus();
         let pane = self.workspaces[ws_idx]
             .tabs
             .iter_mut()
@@ -1964,7 +1974,10 @@ impl AppState {
         if change.state != AgentState::Idle {
             pane.seen = true;
         } else if !suppress_completion && is_completion_transition(change) {
-            pane.seen = suppress_active_tab_notifications;
+            // Fork (seen on reply): in reply mode a completion is unseen even
+            // in the tab on screen (being on the tab is a focus, not a
+            // reply); notification suppression below is unchanged.
+            pane.seen = suppress_active_tab_notifications && mark_seen_on_focus;
         }
         let seen = pane.seen;
 
@@ -3219,6 +3232,41 @@ mod tests {
         assert_eq!(terminal.state, AgentState::Idle);
         let pane = state.workspaces[0].panes.get(&pane_id).unwrap();
         assert!(pane.seen);
+    }
+
+    /// Fork (seen on reply): a completion in the tab on screen stays unseen in
+    /// reply mode (being on the tab is a focus); notifications for the
+    /// active tab stay suppressed as before.
+    #[test]
+    fn active_tab_completion_stays_unseen_in_reply_mode() {
+        let mut state = app_with_workspaces(&["active"]);
+        state.mark_seen = crate::config::MarkSeenConfig::Reply;
+        state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
+        state.active = Some(0);
+        state.outer_terminal_focus = Some(true);
+        let pane_id = *state.workspaces[0].panes.keys().next().unwrap();
+        let terminal_id = state.workspaces[0]
+            .panes
+            .get(&pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        state.terminals.get_mut(&terminal_id).unwrap().state = AgentState::Working;
+
+        state.handle_app_event(AppEvent::StateChanged {
+            pane_id,
+            agent: Some(Agent::Pi),
+            state: AgentState::Idle,
+            visible_blocker: false,
+            visible_working: false,
+            voice: crate::detect::AgentVoice::Off,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+
+        let pane = state.workspaces[0].panes.get(&pane_id).unwrap();
+        assert!(!pane.seen);
+        assert!(state.toast.is_none(), "the tab on screen does not notify");
     }
 
     #[test]

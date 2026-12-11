@@ -112,6 +112,26 @@ pub enum ToastClipboardPosition {
     BottomRight,
 }
 
+/// Fork (seen on reply): `ui.mark_seen`, when a finished agent's tab stops showing as
+/// unseen (the teal "done" dot).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MarkSeenConfig {
+    /// Upstream behaviour: focusing the tab marks it seen.
+    #[default]
+    Focus,
+    /// Only submitting input to the tab (an Enter keypress delivered to one of its panes)
+    /// or the mark-as-read action marks it seen; focusing never does.
+    Reply,
+}
+
+impl MarkSeenConfig {
+    /// Whether focusing a tab (keys, clicks, API focus, outer-terminal focus) marks it seen.
+    pub fn on_focus(self) -> bool {
+        self == Self::Focus
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentPanelSortConfig {
@@ -560,6 +580,15 @@ pub struct KeysConfig {
     /// Mark the focused tab important (reminders while its agent waits), or unmark it.
     /// The older name `toggle_tab_remind` is accepted. Unset by default.
     pub toggle_tab_important: BindingConfig,
+    /// Fork (seen on reply): mark the focused tab's finished agents as read (tab.set_seen),
+    /// clearing its finished-unseen dot. Unset by default.
+    pub mark_tab_seen: BindingConfig,
+    /// Fork (seen on reply): mark the focused tab's idle agents as unread again (tab.set_seen),
+    /// bringing back the finished-unseen dot. Unset by default.
+    pub mark_tab_unseen: BindingConfig,
+    /// Fork (seen on reply): mark the focused tab read when it shows a finished-unseen agent,
+    /// else unread. Unset by default.
+    pub toggle_tab_seen: BindingConfig,
     /// Focus the News tab (news.open), creating it with the page viewer when it is gone. Unset by default.
     pub open_news: BindingConfig,
     /// Open the Browser overlay (the herdr browser's tabs and who uses them). Unset by default.
@@ -743,6 +772,12 @@ pub(crate) struct KeysConfigOverlay {
     #[serde(skip_serializing_if = "Option::is_none", alias = "toggle_tab_remind")]
     toggle_tab_important: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    mark_tab_seen: Option<BindingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mark_tab_unseen: Option<BindingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    toggle_tab_seen: Option<BindingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     open_news: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     open_browser: Option<BindingConfig>,
@@ -906,6 +941,9 @@ impl<'de> Deserialize<'de> for KeysConfig {
         apply_field!(restart_agent);
         apply_field!(cycle_tab_color);
         apply_field!(toggle_tab_important);
+        apply_field!(mark_tab_seen);
+        apply_field!(mark_tab_unseen);
+        apply_field!(toggle_tab_seen);
         apply_field!(open_news);
         apply_field!(open_browser);
         apply_field!(open_coordinator);
@@ -1031,6 +1069,9 @@ impl KeysConfig {
         copy_effective_action_field!(restart_agent, keybinds.restart_agent);
         copy_effective_action_field!(cycle_tab_color, keybinds.cycle_tab_color);
         copy_effective_action_field!(toggle_tab_important, keybinds.toggle_tab_important);
+        copy_effective_action_field!(mark_tab_seen, keybinds.mark_tab_seen);
+        copy_effective_action_field!(mark_tab_unseen, keybinds.mark_tab_unseen);
+        copy_effective_action_field!(toggle_tab_seen, keybinds.toggle_tab_seen);
         copy_effective_action_field!(open_news, keybinds.open_news);
         copy_effective_action_field!(open_browser, keybinds.open_browser);
         copy_effective_action_field!(open_coordinator, keybinds.open_coordinator);
@@ -1258,6 +1299,11 @@ pub struct UiConfig {
     /// Fork: in the "tabs" sidebar layout, show a tab's agent context use: `NN%` on its row
     /// from 75 % (yellow, red from 90 %), and the same in the session header. Default: true.
     pub sidebar_context_usage: bool,
+    /// Fork (seen on reply): when a finished agent's tab counts as seen. "focus" (upstream)
+    /// marks it seen when the tab is focused; "reply" only when you submit input to it (an
+    /// Enter keypress delivered to one of its panes) or mark it read (tab menu "Mark as read",
+    /// keys.mark_tab_seen / keys.toggle_tab_seen). Default: "focus".
+    pub mark_seen: MarkSeenConfig,
     /// Terminal width at or below which Herdr uses the mobile single-column layout. Default: 64.
     pub mobile_width_threshold: u16,
     /// Capture mouse input for Herdr's mouse UI. Default: true.
@@ -1477,6 +1523,9 @@ impl Default for KeysConfig {
             restart_agent: BindingConfig::default(),
             cycle_tab_color: BindingConfig::default(),
             toggle_tab_important: BindingConfig::default(),
+            mark_tab_seen: BindingConfig::default(),
+            mark_tab_unseen: BindingConfig::default(),
+            toggle_tab_seen: BindingConfig::default(),
             open_news: BindingConfig::default(),
             open_browser: BindingConfig::default(),
             open_coordinator: BindingConfig::default(),
@@ -1550,6 +1599,7 @@ impl Default for UiConfig {
             sidebar_scheduled_agents: true,
             sidebar_collapse_suspended: true,
             sidebar_context_usage: true,
+            mark_seen: MarkSeenConfig::Focus,
             mobile_width_threshold: DEFAULT_MOBILE_WIDTH_THRESHOLD,
             mouse_capture: true,
             copy_on_select: true,

@@ -144,6 +144,8 @@ fn item_binding<'a>(
         (Action::BrowserToggleDock, _) => &keys.toggle_browser_dock,
         (Action::BrowserToggleView, _) => &keys.toggle_browser_view,
         (Action::Important, _) => &keys.toggle_tab_important,
+        (Action::MarkRead, _) => &keys.mark_tab_seen,
+        (Action::MarkUnread, _) => &keys.mark_tab_unseen,
         (Action::MoveToGroup, _) => &keys.move_tab_to_group,
         (Action::NewWorktree, _) => &keys.new_worktree,
         (Action::OpenWorktree, _) => &keys.open_worktree,

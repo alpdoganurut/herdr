@@ -1384,6 +1384,7 @@ impl App {
             Method::TabSetPinned(params) => return self.handle_tab_set_pinned(request.id, params),
             Method::TabSetMuted(params) => return self.handle_tab_set_muted(request.id, params),
             Method::TabSetDnd(params) => return self.handle_tab_set_dnd(request.id, params),
+            Method::TabSetSeen(params) => return self.handle_tab_set_seen(request.id, params),
             Method::PaneReportSubagent(params) => {
                 return self.handle_pane_report_subagent(request.id, params)
             }

@@ -319,6 +319,11 @@ mod tests {
             actual.remove("tab.set_dnd").as_deref(),
             Some("79f9239823862d78236a9ae47fd8c62b228b3516864d8dff9ffd2f626158be12")
         );
+        // Fork (seen on reply): TabSetSeenParams { tab_id, seen: bool }.
+        assert_eq!(
+            actual.remove("tab.set_seen").as_deref(),
+            Some("2a63dfe76e87adbde027f873075417f4fe7fa59638ee296553984ef9d998b148")
+        );
         assert_eq!(
             actual.remove("session.closed_list").as_deref(),
             Some("36061ddc74238ec4cbe0e9b01e685d417718a12f09ebac9334b7c1fc754c22cd")
@@ -560,8 +565,9 @@ mod tests {
         ));
         // Fork (companion launcher): browser.companion is the 101st,
         // browser.placement.set the 102nd; perf watch: server.perf_summary
-        // the 103rd; suspended history: agent.history the 104th.
-        assert_eq!(supported_client_shell_method_names().len(), 104);
+        // the 103rd; suspended history: agent.history the 104th; seen on
+        // reply: tab.set_seen the 105th.
+        assert_eq!(supported_client_shell_method_names().len(), 105);
     }
 
     #[test]

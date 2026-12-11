@@ -770,6 +770,24 @@
           "description": "Mark the focused tab important (tab.set_reminder), or unmark it; the tab menu's \"Important\" item does the same. The older name toggle_tab_remind is accepted. Unset by default; for example, toggle_tab_important = \"alt+m\"."
         },
         {
+          "key": "keys.mark_tab_seen",
+          "type": "keybinding",
+          "default": "unset",
+          "description": "With ui.mark_seen = \"reply\": mark the focused tab's finished agents read (tab.set_seen), clearing its finished-unseen dot; the tab menu's \"Mark as read\" does the same. Does nothing in \"focus\" mode. Unset by default."
+        },
+        {
+          "key": "keys.mark_tab_unseen",
+          "type": "keybinding",
+          "default": "unset",
+          "description": "With ui.mark_seen = \"reply\": mark the focused tab's idle agents unread again (tab.set_seen), bringing back the finished-unseen dot; working, blocked and suspended agents are left alone. The tab menu's \"Mark as unread\" does the same. Does nothing in \"focus\" mode. Unset by default."
+        },
+        {
+          "key": "keys.toggle_tab_seen",
+          "type": "keybinding",
+          "default": "unset",
+          "description": "With ui.mark_seen = \"reply\": mark the focused tab read when it shows a finished-unseen agent, else mark its idle agents unread. Does nothing in \"focus\" mode. Unset by default; for example, toggle_tab_seen = \"cmd+enter\"."
+        },
+        {
           "key": "keys.open_news",
           "type": "keybinding",
           "default": "unset",
@@ -1130,6 +1148,16 @@
           "type": "boolean",
           "default": "true",
           "description": "In the \"tabs\" sidebar layout, show how full a tab's agent context window is (Claude Code and Codex, read from their session files): \"NN%\" on the tab row from 75% (yellow, red from 90%), left of the marks, and the same in the session header. With several agents in a tab the fullest counts."
+        },
+        {
+          "key": "ui.mark_seen",
+          "type": "enum",
+          "default": "\"focus\"",
+          "description": "When a finished agent's tab stops showing as unseen (the finished dot, the API's done status). \"focus\" marks it seen whenever the tab is focused. \"reply\" never on focus: only when you submit input to it (an Enter keypress delivered to one of its panes; typing or pasting alone does not) or mark it read (the tab menu's \"Mark as read\", keys.mark_tab_seen, keys.toggle_tab_seen). In \"reply\" mode a tab you only looked at stays done, so important-tab reminders keep firing for it and autosuspend does not park it.",
+          "values": [
+            "focus",
+            "reply"
+          ]
         },
         {
           "key": "ui.mobile_width_threshold",

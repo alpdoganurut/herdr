@@ -95,6 +95,40 @@ Right-click a tab. These are per tab, not config keys. Important, pin, mute, do 
 | Color | none | Color tag (also key `cycle_tab_color`) |
 | Info pane | hidden, every start | Shows or hides the tab's notes pane (also key `toggle_info_pane`, or the session header's `≡`). Which tabs have it open is client-only: after a restart or in a new client every notes pane starts hidden |
 | Dock browser, Browser view | off, every start | The tab's browser dock and Browser view (also keys `toggle_browser_dock`, `toggle_browser_view`, `cycle_browser`). Shown while the companion browser docks here; client-only like the notes pane |
+| Mark as read / Mark as unread | – | Only with `[ui] mark_seen = "reply"` (next section). Whichever applies: **Mark as read** while the tab shows a finished, unread agent, else **Mark as unread** while it has an idle agent. Never focuses the tab. Read/unread is runtime state, not saved: after a server restart every agent starts read |
+
+## Read / unread: when a finished agent stops showing as unseen (`[ui] mark_seen`)
+
+A tab whose agent finished shows the teal finished dot (status `done`) until it counts as seen.
+
+| `mark_seen` | A tab becomes seen when | Default |
+|---|---|---|
+| `"focus"` | You focus it, in any way: next/previous tab keys, a click, a notification jump, `pane.focus` / `agent focus`, the terminal window regaining focus, or an agent finishing in the tab on screen. Upstream behaviour | yes |
+| `"reply"` | Only when you **submit input** to it, or **mark it read**. Submitting = an Enter keypress delivered to one of its panes (a prompt submit or answering a dialog). Typing characters, pasting (even text with line breaks), Shift/Alt/Ctrl+Enter (a newline in agent prompts) and anything an agent or the API types in never count. Focusing never marks it seen, also not an agent finishing in the tab you are on | |
+
+```toml
+[ui]
+mark_seen = "reply"
+
+[keys]
+toggle_tab_seen = "cmd+enter"   # read when unread, else unread
+# mark_tab_seen = ""            # read only
+# mark_tab_unseen = ""          # unread only
+```
+
+- **Mark as read** (`mark_tab_seen`, the tab menu, `toggle_tab_seen` on an unread tab) marks every pane of the tab seen.
+- **Mark as unread** (`mark_tab_unseen`, the tab menu, `toggle_tab_seen` on a read tab) brings the finished dot back for the tab's **idle** agents only. A working or blocked agent shows its own status anyway and its next turn decides read/unread afresh; a suspended agent and a plain shell have nothing to read; they are left alone.
+- A reply marks the whole tab seen (every pane), like a focus does in `"focus"` mode.
+- The three keys and the two menu items work only in `"reply"` mode (in `"focus"` mode this client marks whatever it shows as seen, so a mark would not show): the keys then do nothing and the menu offers neither item. `herdr` API: `tab.set_seen { tab_id, seen }` works in either mode.
+- Cmd+Enter only reaches herdr when the terminal reports it, e.g. Ghostty with the kitty keyboard protocol (herdr asks for it) sends `ESC [13;9u`, which herdr reads as `cmd+enter` (`super+enter` is the same key). A bound key is herdr's and never reaches the pane, so it does not count as a reply.
+- Applies on a config reload (`prefix+shift+r`); nothing already read or unread changes. With saved machines, set it on each machine's herdr too: the read state lives on the machine's server.
+
+What else follows read/unread in `"reply"` mode, because a tab you only looked at stays `done`:
+
+- **Important reminders** keep firing for it whenever it is not the focused tab, until you reply or mark it read (in `"focus"` mode focusing it ends them).
+- **Autosuspend** (`[agents.autosuspend]`) parks only idle agents you have seen, so an unread finished agent is not parked until you reply or mark it read.
+- The API (`agent.list`, `pane.list`, tab and workspace status), the coordinator and agent messages report it as `done` for longer.
+- Toasts and sounds are unchanged: an agent finishing in the tab on screen still does not notify.
 
 ## herdr's own notifications: reminders, toasts and sounds (`[ui]`, `[ui.toast]`, `[ui.sound]`)
 
@@ -346,6 +380,9 @@ Bind a key with `[keys] <action> = "prefix+x"` (the prefix is `ctrl+b`), or seve
 | `handoff_compact` | unbound | The focused Claude agent writes a handoff, then `/compact` |
 | `restart_agent` | unbound | Exits the focused idle agent and relaunches it with its resume command |
 | `toggle_tab_important` | unbound | Marks the focused tab important or unmarks it (old name `toggle_tab_remind` accepted) |
+| `mark_tab_seen` | unbound | `[ui] mark_seen = "reply"`: marks the focused tab read |
+| `mark_tab_unseen` | unbound | `[ui] mark_seen = "reply"`: marks the focused tab's idle agents unread |
+| `toggle_tab_seen` | unbound | `[ui] mark_seen = "reply"`: read when the focused tab shows an unread finished agent, else unread (e.g. `"cmd+enter"`) |
 | `cycle_tab_color` | unbound | Cycles the tab color: none, red, orange, yellow, green, cyan, blue, purple |
 | `move_tab_to_group` | unbound | Tabs layout: moves the focused tab to a group by name |
 | `toggle_groups_folded` | unbound | Tabs layout: folds every group, or expands all |

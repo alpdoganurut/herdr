@@ -240,6 +240,29 @@ fn tab_set_muted_request_round_trips_and_needs_both_params() {
     }
 }
 
+/// Fork (seen on reply): `tab.set_seen`, both params required.
+#[test]
+fn tab_set_seen_request_round_trips_and_needs_both_params() {
+    let set = Request {
+        id: "seen".into(),
+        method: Method::TabSetSeen(TabSetSeenParams {
+            tab_id: "w1:t2".into(),
+            seen: false,
+        }),
+    };
+    let json = serde_json::to_value(&set).unwrap();
+    assert_eq!(json["method"], "tab.set_seen");
+    assert_eq!(json["params"]["seen"], false);
+    assert_eq!(serde_json::from_value::<Request>(json).unwrap(), set);
+    for params in [r#"{"tab_id":"t"}"#, r#"{"seen":true}"#] {
+        let request = format!(r#"{{"id":"r","method":"tab.set_seen","params":{params}}}"#);
+        assert!(
+            serde_json::from_str::<Request>(&request).is_err(),
+            "{request}"
+        );
+    }
+}
+
 #[test]
 fn tab_set_dnd_request_round_trips_and_needs_both_params() {
     let set = Request {

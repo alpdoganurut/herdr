@@ -9198,6 +9198,22 @@
           ],
           "type": "object"
         },
+        "TabSetSeenParams": {
+          "description": "Fork (seen on reply): mark a tab read or unread (`tab.set_seen`). `seen`\ntrue marks every pane of the tab seen (its finished agents stop showing\n`done`); false makes its idle, live agents unseen again (`done`), leaving\nworking, blocked, suspended and agentless panes alone.",
+          "properties": {
+            "seen": {
+              "type": "boolean"
+            },
+            "tab_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "tab_id",
+            "seen"
+          ],
+          "type": "object"
+        },
         "TabTarget": {
           "properties": {
             "tab_id": {
@@ -10946,6 +10962,23 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/TabSetDndParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Fork (seen on reply): mark a tab's agents read or unread.",
+          "properties": {
+            "method": {
+              "const": "tab.set_seen",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/TabSetSeenParams"
             }
           },
           "required": [

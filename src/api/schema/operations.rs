@@ -227,6 +227,7 @@ mod tests {
             "tab.set_pinned",
             "tab.set_muted",
             "tab.set_dnd",
+            "tab.set_seen",
             "pane.report_subagent",
             "session.closed_reopen",
             "news.run",

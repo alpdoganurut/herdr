@@ -458,9 +458,20 @@ impl Workspace {
         )
     }
 
+    #[cfg(test)]
     pub fn switch_tab(&mut self, idx: usize) {
+        self.switch_tab_marking_seen(idx, true);
+    }
+
+    /// Fork (seen on reply): [`Self::switch_tab`], marking the tab's panes
+    /// seen only when `mark_seen` (`ui.mark_seen = "focus"`); in reply mode
+    /// a tab passed over with next/previous tab keeps its unseen agents.
+    pub fn switch_tab_marking_seen(&mut self, idx: usize, mark_seen: bool) {
         if idx < self.tabs.len() {
             self.active_tab = idx;
+            if !mark_seen {
+                return;
+            }
             if let Some(tab) = self.tabs.get_mut(idx) {
                 for pane in tab.panes.values_mut() {
                     pane.seen = true;

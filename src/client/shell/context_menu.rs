@@ -86,6 +86,7 @@ impl ClientContextMenuOverlay {
                 mute_supported,
                 dnd,
                 dnd_supported,
+                seen_item,
                 browser_page,
                 grouped,
                 browser_dock,
@@ -286,6 +287,24 @@ impl ClientContextMenuOverlay {
                 // Fork: when the server has `tab.set_dnd`.
                 if *dnd_supported {
                     items.push(toggle("Do not disturb", Action::Dnd, *dnd));
+                }
+                // Fork (seen on reply): whichever applies, reply mode only.
+                match seen_item {
+                    Some(true) => items.push(item(
+                        "Mark as read",
+                        Action::MarkRead,
+                        GLYPH_READ,
+                        alerts,
+                        Kind::Action,
+                    )),
+                    Some(false) => items.push(item(
+                        "Mark as unread",
+                        Action::MarkUnread,
+                        GLYPH_ON,
+                        alerts,
+                        Kind::Action,
+                    )),
+                    None => {}
                 }
                 // The two selector rows and the swatch row: their labels
                 // only name them (context_menu_look.rs draws the options).
@@ -504,6 +523,8 @@ pub(super) const GLYPH_REMIND: &str = "\u{25F7}"; // ◷
 pub(super) const GLYPH_COLOR: &str = "\u{25D0}"; // ◐
 pub(super) const GLYPH_OFF: &str = "\u{25CB}"; // ○
 pub(super) const GLYPH_ON: &str = "\u{25CF}"; // ●
+/// Fork (seen on reply): "Mark as read".
+pub(super) const GLYPH_READ: &str = "\u{2713}"; // ✓
 pub(super) const GLYPH_STAR_OFF: &str = "\u{2606}"; // ☆
 pub(super) const GLYPH_STAR_ON: &str = "\u{2605}"; // ★
 pub(super) const GLYPH_WORKTREE: &str = "\u{2387}"; // ⎇
@@ -605,6 +626,8 @@ impl ClientShellState {
                 dnd: true,
             },
         ));
+        // Fork (seen on reply): the read/unread item.
+        let seen_item = self.tab_menu_seen_target(&tab_id);
         // Fork (companion launcher): the tab's dock and Browser view.
         let browser_dock = self.browser_dock_offered().then(|| {
             (
@@ -651,6 +674,7 @@ impl ClientShellState {
                 mute_supported,
                 dnd,
                 dnd_supported,
+                seen_item,
                 browser_page,
                 grouped,
                 browser_dock,
@@ -791,6 +815,17 @@ impl ClientShellState {
                     }),
                     outcome,
                 );
+                outcome.repaint = true;
+                return;
+            }
+            // Fork (seen on reply): without focusing the tab.
+            (
+                ClientContextMenuAction::MarkRead | ClientContextMenuAction::MarkUnread,
+                ClientContextMenuTarget::Tab { tab_id, .. },
+            ) => {
+                let seen = action == ClientContextMenuAction::MarkRead;
+                let tab_id = tab_id.clone();
+                self.tab_menu_set_seen(&tab_id, seen, outcome);
                 outcome.repaint = true;
                 return;
             }

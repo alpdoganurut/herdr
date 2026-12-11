@@ -1324,6 +1324,13 @@ impl ClientShellState {
                     snapshot, &tab_id,
                 )?)
             }
+            // Fork (seen on reply): reply mode only (tab_seen.rs).
+            KeybindAction::MarkTabSeen
+            | KeybindAction::MarkTabUnseen
+            | KeybindAction::ToggleTabSeen => {
+                let tab_id = focused_tab?;
+                self.tab_seen_key_method(snapshot, &tab_id, action)
+            }
             KeybindAction::OpenNews => Some(Method::NewsOpen(
                 crate::api::schema::NewsOpenParams::default(),
             )),

@@ -600,6 +600,11 @@ impl ClientShellState {
         if boot_changed {
             self.retire_endpoint_notifications(endpoint_id);
         }
+        // Fork (seen on reply): the mode applies from this projection.
+        let server_seen = !self.config.mark_seen.on_focus();
+        self.endpoints[index]
+            .agent_presentation
+            .set_server_seen(server_seen);
         self.endpoints[index]
             .agent_presentation
             .project_snapshot_for_generation(&mut snapshot, generation);

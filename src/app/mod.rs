@@ -82,6 +82,8 @@ mod tab_mute;
 /// Fork (sidebar v3): `tab.set_pinned` (the tabs sidebar's Pinned section).
 mod tab_pin;
 mod tab_remind;
+/// Fork (seen on reply): `tab.set_seen` and `ui.mark_seen = "reply"`.
+mod tab_seen;
 /// Fork: teams (`team.*`, following panes and agents).
 pub(crate) mod team;
 /// Fork (suspended release): a suspended pane's shell and PTY are given back.
@@ -742,6 +744,7 @@ impl App {
             agent_times_view_rev: 0,
             agent_context_view_rev: 0,
             agents_close_deadline: None,
+            mark_seen: config.ui.mark_seen,
         };
 
         state.terminals = restored_terminals;
@@ -1216,6 +1219,9 @@ impl App {
                 self.state.toast_config = config.ui.toast.clone();
                 // Fork: `ui.render_fps` applies at the next frame.
                 self.set_render_fps(config.ui.effective_render_fps());
+                // Fork (seen on reply): applies from the next focus or reply;
+                // nothing already seen or unseen changes.
+                self.state.mark_seen = config.ui.mark_seen;
             }
         }
 

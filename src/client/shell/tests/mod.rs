@@ -314,6 +314,8 @@ mod sticky_notifications;
 mod suspended_history;
 mod tab_history;
 mod tab_mutes;
+/// Fork (seen on reply): read/unread menu items and keys.
+mod tab_seen;
 mod tab_sidebar;
 mod tab_sidebar_golden;
 mod team_overlay;

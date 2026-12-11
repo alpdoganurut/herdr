@@ -13,9 +13,22 @@ pub(super) struct EndpointAgentPresentation {
         Option<u64>,
         crate::protocol::endpoint::EndpointAgentCompletions,
     )>,
+    /// Fork (seen on reply): `ui.mark_seen = "reply"`. The server's `done` /
+    /// `idle` is shown as is: putting an agent on screen acknowledges nothing,
+    /// because only a reply or `tab.set_seen` marks it seen, and those reach
+    /// the server (which would otherwise never get a "mark unread" back past
+    /// this client's acknowledgement).
+    server_seen: bool,
 }
 
 impl EndpointAgentPresentation {
+    /// Fork (seen on reply): follow the server's seen state (reply mode) or
+    /// acknowledge what this client shows (upstream, focus mode). Applies
+    /// from the next projection.
+    pub(super) fn set_server_seen(&mut self, server_seen: bool) {
+        self.server_seen = server_seen;
+    }
+
     pub(super) fn receive_completions(
         &mut self,
         generation: Option<u64>,
@@ -121,6 +134,10 @@ impl EndpointAgentPresentation {
         surface: &PaneSurfaceFrame,
         outer_focused: Option<bool>,
     ) -> bool {
+        // Fork (seen on reply): showing an agent is not reading it.
+        if self.server_seen {
+            return false;
+        }
         if outer_focused == Some(false)
             || self.boot_id.as_deref() != Some(surface.boot_id.as_str())
             || snapshot.boot_id != surface.boot_id
@@ -154,6 +171,9 @@ impl EndpointAgentPresentation {
     }
 
     pub(super) fn seen(&self, agent: &ClientShellAgent) -> bool {
+        if self.server_seen {
+            return agent.agent_status != AgentStatus::Done;
+        }
         self.completed.get(&agent.pane_id).is_none_or(|completion| {
             self.acknowledged
                 .get(&agent.pane_id)
@@ -162,6 +182,9 @@ impl EndpointAgentPresentation {
     }
 
     fn projected_status(&self, agent: &ClientShellAgent) -> AgentStatus {
+        if self.server_seen {
+            return agent.agent_status;
+        }
         match agent.agent_status {
             AgentStatus::Idle | AgentStatus::Done => {
                 if self.seen(agent) {
@@ -475,5 +498,32 @@ mod tests {
         assert!(!presentation.acknowledge_surface(&mut completed, &surface(1), Some(true)));
         assert!(!presentation.acknowledge_surface(&mut completed, &surface(2), Some(false)));
         assert_eq!(completed.agents[0].agent_status, AgentStatus::Done);
+    }
+
+    #[test]
+    fn fork_smoke_reply_mode_shows_the_servers_seen_state_and_never_acknowledges_the_surface() {
+        let mut presentation = EndpointAgentPresentation::default();
+        presentation.set_server_seen(true);
+        // Unlike the focus-mode baseline above, a server `done` is shown.
+        let mut finished = snapshot(AgentStatus::Done, 4, 1);
+        presentation.project_snapshot(&mut finished);
+        assert_eq!(finished.agents[0].agent_status, AgentStatus::Done);
+        assert!(!presentation.seen(&finished.agents[0]));
+
+        // Putting it on screen (a focus) does not read it.
+        assert!(!presentation.acknowledge_surface(&mut finished, &surface(1), Some(true)));
+        assert_eq!(finished.agents[0].agent_status, AgentStatus::Done);
+
+        // The server marked it seen (a reply, or "Mark as read").
+        let mut read = snapshot(AgentStatus::Idle, 4, 2);
+        presentation.project_snapshot(&mut read);
+        assert_eq!(read.agents[0].agent_status, AgentStatus::Idle);
+        assert!(presentation.seen(&read.agents[0]));
+
+        // "Mark as unread": the server's done comes back past any earlier
+        // acknowledgement.
+        let mut unread = snapshot(AgentStatus::Done, 4, 3);
+        presentation.project_snapshot(&mut unread);
+        assert_eq!(unread.agents[0].agent_status, AgentStatus::Done);
     }
 }

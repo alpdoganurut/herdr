@@ -40,6 +40,10 @@ pub(crate) struct ClientShellConfig {
     pub(super) sidebar_context_usage: bool,
     /// Fork (perf watch): `ui.perf_readout`, the corner frame/stall readout.
     pub(super) perf_readout: bool,
+    /// Fork (seen on reply): `ui.mark_seen`. In reply mode the client shows
+    /// the server's seen state (`done` vs `idle`) instead of acknowledging
+    /// the agents it puts on screen (endpoint_agent_state.rs).
+    pub(super) mark_seen: crate::config::MarkSeenConfig,
     pub(super) tab_agent_glyphs: std::collections::BTreeMap<String, String>,
     pub(super) tab_agent_glyph_colors:
         std::collections::BTreeMap<String, Option<ratatui::style::Color>>,
@@ -861,6 +865,10 @@ pub(super) enum ClientContextMenuAction {
     /// Fork (tab groups), tab menu of a grouped tab: move it to the
     /// ungrouped bucket.
     RemoveFromGroup,
+    /// Fork (seen on reply), tab menu: "Mark as read" (`tab.set_seen`).
+    MarkRead,
+    /// Fork (seen on reply), tab menu: "Mark as unread" (`tab.set_seen`).
+    MarkUnread,
 }
 
 /// The tab menu's swatch row: the tab's color captured when the menu opened
@@ -939,6 +947,11 @@ pub(super) enum ClientContextMenuTarget {
         /// Fork: the server advertises `tab.set_dnd` (the Do not disturb
         /// item shows only then).
         dnd_supported: bool,
+        /// Fork (seen on reply): the read/unread item when the menu opened:
+        /// `Some(true)` "Mark as read", `Some(false)` "Mark as unread",
+        /// `None` neither (focus mode, no idle or finished agent, or no
+        /// `tab.set_seen` on the server; tab_seen.rs).
+        seen_item: Option<bool>,
         /// Fork (companion browser): the tab's browser session when the menu
         /// opened (`browser.get` `sessions`): its active page's title (the
         /// URL without one) and whether a page needs the user.

@@ -98,6 +98,8 @@ mod tab_mutes;
 /// Fork (sidebar v3): pinned tabs (`endpoint.tab-pins.v1`).
 mod tab_pins;
 mod tab_remind_menu;
+/// Fork (seen on reply): read/unread keys and tab menu items (`tab.set_seen`).
+mod tab_seen;
 mod tab_sidebar;
 /// Fork (sidebar v2): the tabs sidebar's Active agents block.
 mod tab_sidebar_active;

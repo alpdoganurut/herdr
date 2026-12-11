@@ -194,6 +194,12 @@ pub(crate) fn keybind_help_groups(
                     binding_label(&keybinds.toggle_tab_important),
                     "toggle tab important",
                 ),
+                entry(binding_label(&keybinds.mark_tab_seen), "mark tab read"),
+                entry(binding_label(&keybinds.mark_tab_unseen), "mark tab unread"),
+                entry(
+                    binding_label(&keybinds.toggle_tab_seen),
+                    "toggle tab read/unread",
+                ),
                 entry(binding_label(&keybinds.open_news), "open news"),
                 entry(binding_label(&keybinds.open_browser), "open browser"),
                 entry(

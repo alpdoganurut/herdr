@@ -60,6 +60,13 @@ pub(crate) enum KeybindAction {
     RestartAgent,
     CycleTabColor,
     ToggleTabImportant,
+    /// Fork (seen on reply): mark the focused tab read (`tab.set_seen`).
+    MarkTabSeen,
+    /// Fork (seen on reply): mark the focused tab's idle agents unread.
+    MarkTabUnseen,
+    /// Fork (seen on reply): read when the focused tab shows `done`, else
+    /// unread.
+    ToggleTabSeen,
     OpenNews,
     OpenBrowser,
     /// Fork: focus the coordinator tab (`coordinator.open`).
@@ -173,6 +180,9 @@ pub(crate) fn resolve_non_indexed_action(
             &keybinds.toggle_tab_important,
             KeybindAction::ToggleTabImportant,
         ),
+        (&keybinds.mark_tab_seen, KeybindAction::MarkTabSeen),
+        (&keybinds.mark_tab_unseen, KeybindAction::MarkTabUnseen),
+        (&keybinds.toggle_tab_seen, KeybindAction::ToggleTabSeen),
         (&keybinds.open_news, KeybindAction::OpenNews),
         (&keybinds.open_browser, KeybindAction::OpenBrowser),
         (&keybinds.open_coordinator, KeybindAction::OpenCoordinator),

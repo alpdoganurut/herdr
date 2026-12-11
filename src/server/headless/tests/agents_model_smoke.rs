@@ -2064,3 +2064,114 @@ async fn fork_smoke_agents_claude_continuation_another_pane_records_is_refused()
     );
     server.app.state.assert_invariants_for_test();
 }
+
+/// Fork (seen on reply): with `ui.mark_seen = "reply"`, a client's plain
+/// Enter delivered to an idle, unread agent's pane marks its tab seen and the
+/// next render pushes `idle` to the client shell; a Shift+Enter (a newline)
+/// does not; `tab.set_seen` false pushes `done` again. Locks the hook in the
+/// server's ClientShellPaneInput path and the snapshot push of a seen-only
+/// change (the agent never starts working here, as after a slash command).
+#[tokio::test]
+async fn fork_smoke_an_enter_in_reply_mode_marks_the_tab_seen_and_reaches_the_client() {
+    let mut server = test_headless_server();
+    server.app.state.mark_seen = crate::config::MarkSeenConfig::Reply;
+    let mut ws = crate::workspace::Workspace::test_new("seen");
+    ws.test_add_tab(Some("agent"));
+    let pane = ws.tabs[1].root_pane;
+    let (runtime, mut input) =
+        crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+            80, 24, 0, b"AGENT", 4,
+        );
+    ws.insert_test_runtime(pane, runtime);
+    ws.switch_tab(1);
+    server.app.state.workspaces = vec![ws];
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(0);
+    server.app.state.selected = 0;
+    server.app.state.mode = crate::app::Mode::Terminal;
+    let terminal_id = server.app.state.workspaces[0]
+        .pane_state(pane)
+        .unwrap()
+        .attached_terminal_id
+        .clone();
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .set_detected_state(Some(Agent::Claude), AgentState::Idle);
+    server.app.state.workspaces[0]
+        .pane_state_mut(pane)
+        .unwrap()
+        .seen = false;
+    let (_control, _render) = connect_test_shell(&mut server, 91, 80, 23);
+    let pane_id = server.app.public_pane_id(0, pane).unwrap();
+    let pushed_status = |server: &mut HeadlessServer| {
+        server.render_and_stream();
+        server
+            .clients
+            .get(&91)
+            .and_then(|client| client.shell_snapshot.as_ref())
+            .and_then(|snapshot| {
+                snapshot
+                    .agents
+                    .iter()
+                    .find(|agent| agent.pane_id == pane_id)
+                    .map(|agent| agent.agent_status)
+            })
+            .expect("the agent row reached the client")
+    };
+    let seen = |server: &HeadlessServer| {
+        server.app.state.workspaces[0]
+            .pane_state(pane)
+            .unwrap()
+            .seen
+    };
+    let enter = |modifiers: u8| crate::protocol::ClientPaneInputEvent::Key {
+        code: crate::protocol::ClientKeyCode::Enter,
+        modifiers,
+        kind: crate::protocol::ClientKeyKind::Press,
+        repeat_count: 1,
+        shifted_codepoint: None,
+        generated_text: None,
+        tracks_release: false,
+        physical_key_id: None,
+        windows_record: None,
+    };
+    use crate::api::schema::AgentStatus;
+    assert_eq!(pushed_status(&mut server), AgentStatus::Done);
+
+    // Shift+Enter is a newline in the prompt, not a reply.
+    server.handle_server_event(ServerEvent::ClientShellPaneInput {
+        client_id: 91,
+        pane_id: pane_id.clone(),
+        events: vec![enter(crossterm::event::KeyModifiers::SHIFT.bits())],
+    });
+    assert!(input.try_recv().is_ok(), "the key reached the pane");
+    assert!(!seen(&server));
+    assert_eq!(pushed_status(&mut server), AgentStatus::Done);
+
+    assert!(
+        server.handle_server_event(ServerEvent::ClientShellPaneInput {
+            client_id: 91,
+            pane_id: pane_id.clone(),
+            events: vec![enter(0)],
+        })
+    );
+    assert!(input.try_recv().is_ok(), "the Enter reached the pane");
+    assert!(seen(&server));
+    assert_eq!(pushed_status(&mut server), AgentStatus::Idle);
+
+    let tab_id = server.app.public_tab_id(0, 1).unwrap();
+    let unread = public_api(
+        &mut server,
+        Method::TabSetSeen(crate::api::schema::TabSetSeenParams {
+            tab_id,
+            seen: false,
+        }),
+    );
+    assert_eq!(unread["result"]["type"], "tab_info", "{unread}");
+    assert_eq!(pushed_status(&mut server), AgentStatus::Done);
+    shutdown_test_runtimes(&mut server);
+}

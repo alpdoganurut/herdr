@@ -198,6 +198,9 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # restart_agent = ""                # unbound; exits the focused idle agent and relaunches it in place
 # cycle_tab_color = ""              # unbound; cycles the focused tab's color: none, red, ... purple, none
 # toggle_tab_important = ""         # unbound; marks the focused tab important, or unmarks it
+# mark_tab_seen = ""                # unbound; ui.mark_seen = "reply": marks the focused tab's finished agents read
+# mark_tab_unseen = ""              # unbound; ui.mark_seen = "reply": marks the focused tab's idle agents unread
+# toggle_tab_seen = ""              # unbound; ui.mark_seen = "reply": read when unread, else unread (e.g. "cmd+enter")
 # open_news = ""                    # unbound; focuses the News tab, creating it with the page viewer when gone
 # open_browser = ""                 # unbound; opens the Browser overlay (the herdr browser's tabs and who uses them)
 # open_coordinator = ""             # unbound; focuses the coordinator tab, creating it when gone
@@ -350,6 +353,12 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Show a tab's agent context use (Claude Code, Codex) in the "tabs" sidebar layout:
 # NN% on its row and in the session header from 75% (yellow, red from 90%).
 # sidebar_context_usage = true
+
+# When a finished agent's tab stops showing as unseen (the teal "done" dot).
+# "focus" marks it seen whenever the tab is focused. "reply" only when you submit input
+# to it (Enter delivered to one of its panes; typing or pasting alone does not) or mark
+# it read (tab menu "Mark as read", keys.mark_tab_seen / keys.toggle_tab_seen).
+# mark_seen = "focus"
 
 # Terminal width at or below which Herdr uses the mobile single-column layout.
 # Increase this for foldables, tablets, or wide phone terminals.

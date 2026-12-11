@@ -2230,6 +2230,8 @@ impl HeadlessServer {
                 };
                 let terminal_id = terminal_id.clone();
                 let source = super::pane_input::attach_input_source(&data);
+                // Fork (seen on reply): read before `data` moves to the pane.
+                let replies = super::pane_input::attach_input_replies(&data);
                 // Fork (agents v2): the id is resolved once, for the runtime
                 // and the turn origin.
                 if let Some(id) = self.terminal_id_by_string(&terminal_id) {
@@ -2239,6 +2241,11 @@ impl HeadlessServer {
                         }
                         // Fork (agents v2): client input, for the turn origin.
                         self.app.note_input(&id, source);
+                        // Fork (seen on reply): a submitted line marks the
+                        // terminal's tab seen (reply mode only).
+                        if replies {
+                            self.app.mark_terminal_tab_replied(&id);
+                        }
                     }
                 }
                 true
@@ -2594,11 +2601,20 @@ impl HeadlessServer {
                 if let Err(err) = input_result {
                     warn!(client_id, pane_id, err = %err, "targeted client shell input failed");
                 }
-                let changed = foreground_changed | geometry_changed || scroll_changed;
+                let mut changed = foreground_changed | geometry_changed || scroll_changed;
                 // Fork (agents v2): client input, for the turn origin.
                 if let Some(source) = super::pane_input::client_input_source(&events) {
                     self.app
                         .note_pane_input(workspace_index, runtime_pane_id, source);
+                }
+                // Fork (seen on reply): the user's Enter, delivered to this
+                // pane, marks its tab seen (reply mode only). Only here, where
+                // a client's own keys reach the pane: API and agent writes
+                // (pane.send_*, agent.prompt, messages) never mark seen.
+                if super::pane_input::client_input_replies(&events) {
+                    changed |= self
+                        .app
+                        .mark_pane_tab_replied(workspace_index, runtime_pane_id);
                 }
                 changed
             }

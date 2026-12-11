@@ -251,6 +251,61 @@ pub(super) fn attach_input_source(data: &[u8]) -> crate::agents_model::InputSour
     }
 }
 
+/// Fork (seen on reply): whether a batch of client-shell input events
+/// submits a reply to the pane (src/app/tab_seen.rs): an Enter key press (or
+/// its auto-repeat) without modifiers, or committed text carrying a CR.
+/// Stricter than `client_input_source`'s `submit`, which also counts a
+/// modified Enter and LF: Shift+Enter, Alt+Enter and Ctrl+J insert a newline
+/// in agent prompts and do not submit. Typing, pastes (even with line breaks)
+/// and mouse events never reply. A key herdr binds (e.g. `cmd+enter` bound to
+/// `toggle_tab_seen`) is consumed by the client and never arrives here.
+pub(super) fn client_input_replies(events: &[ClientPaneInputEvent]) -> bool {
+    events.iter().any(|event| match event {
+        ClientPaneInputEvent::Key {
+            code,
+            modifiers,
+            kind,
+            ..
+        } => {
+            !matches!(kind, crate::protocol::ClientKeyKind::Release)
+                && code.to_crossterm() == KeyCode::Enter
+                && KeyModifiers::from_bits_truncate(*modifiers).is_empty()
+        }
+        ClientPaneInputEvent::TextCommit(text) => text.contains('\r'),
+        ClientPaneInputEvent::Mouse { .. } | ClientPaneInputEvent::Paste(_) => false,
+    })
+}
+
+/// Fork (seen on reply): [`client_input_replies`] for terminal-attach bytes: a
+/// CR outside a bracketed paste (`ESC [200~` … `ESC [201~`) and not right
+/// after an ESC (Alt+Enter in the legacy encoding). Mouse reports carry no CR.
+/// A legacy terminal that sends Shift+Enter as a bare CR cannot be told apart
+/// and counts as a reply. One scan, no allocation.
+pub(super) fn attach_input_replies(data: &[u8]) -> bool {
+    const PASTE_START: &[u8] = b"\x1b[200~";
+    const PASTE_END: &[u8] = b"\x1b[201~";
+    let mut index = 0;
+    let mut in_paste = false;
+    while index < data.len() {
+        let rest = &data[index..];
+        if rest.starts_with(PASTE_START) {
+            in_paste = true;
+            index += PASTE_START.len();
+            continue;
+        }
+        if rest.starts_with(PASTE_END) {
+            in_paste = false;
+            index += PASTE_END.len();
+            continue;
+        }
+        if !in_paste && rest[0] == b'\r' && (index == 0 || data[index - 1] != 0x1b) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
 pub(super) fn apply_terminal_attach_input(
     runtime: &crate::terminal::TerminalRuntime,
     data: Vec<u8>,
@@ -588,6 +643,81 @@ mod tests {
             ),
             Some(crate::protocol::ClientMousePosition::Cell { column: 12, row: 4 })
         );
+    }
+
+    #[test]
+    fn only_an_unmodified_enter_replies() {
+        use crate::protocol::{ClientKeyCode, ClientKeyKind};
+        let key = |code, modifiers, kind| ClientPaneInputEvent::Key {
+            code,
+            modifiers,
+            kind,
+            repeat_count: 1,
+            shifted_codepoint: None,
+            generated_text: None,
+            tracks_release: false,
+            physical_key_id: None,
+            windows_record: None,
+        };
+        let enter = |modifiers, kind| key(ClientKeyCode::Enter, modifiers, kind);
+        assert!(super::client_input_replies(&[enter(
+            0,
+            ClientKeyKind::Press
+        )]));
+        assert!(super::client_input_replies(&[enter(
+            0,
+            ClientKeyKind::Repeat
+        )]));
+        assert!(!super::client_input_replies(&[enter(
+            0,
+            ClientKeyKind::Release
+        )]));
+        for modifiers in [
+            KeyModifiers::SHIFT,
+            KeyModifiers::ALT,
+            KeyModifiers::CONTROL,
+            KeyModifiers::SUPER,
+        ] {
+            assert!(
+                !super::client_input_replies(&[enter(modifiers.bits(), ClientKeyKind::Press)]),
+                "{modifiers:?}+Enter is a newline, not a reply"
+            );
+        }
+        // Typing alone, a paste with line breaks, mouse: never a reply.
+        assert!(!super::client_input_replies(&[key(
+            ClientKeyCode::Char('y'),
+            0,
+            ClientKeyKind::Press
+        )]));
+        assert!(!super::client_input_replies(&[
+            ClientPaneInputEvent::Paste("a\r\nb\r".into())
+        ]));
+        assert!(!super::client_input_replies(&[
+            ClientPaneInputEvent::TextCommit("a\nb".into())
+        ]));
+        assert!(super::client_input_replies(&[
+            ClientPaneInputEvent::TextCommit("y\r".into())
+        ]));
+        assert!(super::client_input_replies(&[
+            ClientPaneInputEvent::Paste("text".into()),
+            enter(0, ClientKeyKind::Press),
+        ]));
+        assert!(!super::client_input_replies(&[]));
+    }
+
+    #[test]
+    fn attach_replies_on_a_cr_outside_pastes() {
+        assert!(super::attach_input_replies(b"ls\r"));
+        assert!(super::attach_input_replies(b"\r"));
+        assert!(!super::attach_input_replies(b"ls"));
+        assert!(
+            !super::attach_input_replies(b"a\nb"),
+            "LF (Ctrl+J) is a newline"
+        );
+        assert!(!super::attach_input_replies(b"\x1b\r"), "Alt+Enter");
+        assert!(!super::attach_input_replies(b"\x1b[200~a\rb\r\x1b[201~"));
+        assert!(super::attach_input_replies(b"\x1b[200~a\rb\x1b[201~\r"));
+        assert!(!super::attach_input_replies(b"\x1b[<0;3;4M\x1b[<0;3;4m"));
     }
 
     #[test]

@@ -178,6 +178,8 @@ operations::define_operations! {
     TabSetMuted(TabSetMutedParams) => "tab.set_muted", true, true;
     /// Fork: turn a tab's do-not-disturb on or off.
     TabSetDnd(TabSetDndParams) => "tab.set_dnd", true, true;
+    /// Fork (seen on reply): mark a tab's agents read or unread.
+    TabSetSeen(TabSetSeenParams) => "tab.set_seen", true, true;
     PaneReportSubagent(PaneReportSubagentParams) => "pane.report_subagent", true, false;
     SessionClosedList(EmptyParams) => "session.closed_list", false, true;
     SessionClosedReopen(ClosedSessionTarget) => "session.closed_reopen", true, true;
