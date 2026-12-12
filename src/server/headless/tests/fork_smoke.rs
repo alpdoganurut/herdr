@@ -862,14 +862,18 @@ async fn claude_subagent_stop_counts_the_shells_a_resumed_subagent_leaves_runnin
         let response = api(&mut server, request.method);
         assert!(response.get("error").is_none(), "{response}");
     }
+    // No transcript path here: the server takes the shell this stop newly
+    // lists (not the cron) as the subagent's own, so it waits on it.
     assert_eq!(
         counts(&server),
-        (1, 3),
-        "the sibling stays; its shells and the cron count"
+        (2, 3),
+        "the sibling stays, the subagent waits on its new shell; its shells and the cron count"
     );
 
     // Its first shell ends, it wakes and ends its turn again: no main Stop
-    // follows, and the finished shell drops out.
+    // follows, and the finished shell drops out. Its stop newly lists
+    // nothing, so without a transcript it no longer waits (the fallback's
+    // known gap: a shell an earlier report listed is missed).
     let requests = claude_hook_asset_requests(
         &dir,
         &pane_id,
@@ -919,6 +923,296 @@ async fn claude_subagent_stop_counts_the_shells_a_resumed_subagent_leaves_runnin
     assert_eq!(params.event, SubagentEvent::Stop);
     api(&mut server, requests[0].method.clone());
     assert_eq!(counts(&server), (0, 1));
+
+    shutdown_test_runtimes(&mut server);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A background subagent that ends its turn while a shell it started runs
+/// waits on it (captured from Claude Code 2.1.346, ids shortened, paths
+/// sanitized): Claude marks it completed and the main agent's Stop lists
+/// only the shell, yet Claude wakes it when the shell ends. Its SubagentStop
+/// hook reads `agent_transcript_path` (flushed by then) for the tasks it
+/// started (a Bash result's "running in background with ID: <id>", or
+/// toolUseResult `backgroundTaskId` in an interactive Claude; a Monitor's
+/// "Monitor started (task <id>" or `taskId`) and sends them as `waiting_on`
+/// with the session's tasks on its `stop`, so herdr keeps counting it until
+/// a later report no longer lists them. A sibling's shell is not its own;
+/// without a readable transcript the tasks its stop newly lists are.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_subagent_waiting_on_its_own_shell_counts_until_the_shell_ends() {
+    use crate::api::schema::SubagentEvent;
+
+    let dir = std::env::temp_dir().join(format!("hfs-subagent-wait-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("subagents")).unwrap();
+    let (mut server, _rx) = server_with_claude(Some(SESSION_ID));
+    let terminal_id = root_terminal_id(&server);
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .set_detected_state(Some(Agent::Claude), AgentState::Working);
+    let pane_id = server
+        .app
+        .public_pane_id(0, root_pane(&server))
+        .expect("public pane id");
+    let counts = |server: &HeadlessServer| {
+        let terminal = server.app.state.terminals.get(&terminal_id).unwrap();
+        (
+            terminal.active_subagent_count(),
+            terminal.active_background_task_count(),
+        )
+    };
+    let subagent = |id: &str, description: &str| {
+        serde_json::json!({
+            "id": id, "type": "subagent", "status": "running",
+            "description": description, "agent_type": "general-purpose",
+        })
+    };
+    let task = |id: &str, kind: &str, command: &str| {
+        serde_json::json!({
+            "id": id, "type": kind, "status": "running",
+            "description": command, "command": command,
+        })
+    };
+    // The subagents' transcripts as Claude writes them (one JSON object a
+    // line; the Bash one from `claude -p`, the interactive form below).
+    let transcript = |id: &str, lines: &[serde_json::Value]| {
+        let path = dir.join("subagents").join(format!("agent-{id}.jsonl"));
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        fs::write(&path, text).unwrap();
+        path.display().to_string()
+    };
+    let tool_result = |agent: &str, content: &str, result: serde_json::Value| {
+        serde_json::json!({
+            "isSidechain": true, "agentId": agent, "type": "user",
+            "message": {"role": "user", "content": [{
+                "tool_use_id": "toolu_01", "type": "tool_result",
+                "content": content, "is_error": false,
+            }]},
+            "toolUseResult": result,
+        })
+    };
+    let shell_path = transcript(
+        "a6f9",
+        &[tool_result(
+            "a6f9",
+            "Command running in background with ID: blgh725s9. Output is being written to: /tmp/claude/tasks/blgh725s9.output. You will be notified when it completes.",
+            serde_json::Value::Null,
+        )],
+    );
+    let monitor_path = transcript(
+        "a7ca",
+        &[tool_result(
+            "a7ca",
+            "Monitor started (task b7jnz2xxy, expires in 1m unless the source ends first).",
+            serde_json::json!({"taskId": "b7jnz2xxy", "timeoutMs": 60000, "persistent": false}),
+        )],
+    );
+    let stop_input = |id: &str, path: &str, tasks: serde_json::Value| {
+        serde_json::json!({
+            "hook_event_name": "SubagentStop",
+            "session_id": SESSION_ID,
+            "stop_hook_active": false,
+            "agent_id": id,
+            "agent_type": "general-purpose",
+            "agent_transcript_path": path,
+            "background_tasks": tasks,
+            "session_crons": [],
+        })
+    };
+    let start = |id: &str| {
+        serde_json::json!({
+            "hook_event_name": "SubagentStart",
+            "agent_id": id,
+            "agent_type": "general-purpose",
+        })
+    };
+    for id in ["a6f9", "a7ca"] {
+        api(
+            &mut server,
+            run_claude_hook_asset(&dir, &pane_id, "subagent", start(id)).method,
+        );
+    }
+    assert_eq!(counts(&server), (2, 0));
+
+    // The Bash subagent ends its turn with its shell running.
+    let requests = claude_hook_asset_requests(
+        &dir,
+        &pane_id,
+        "subagent",
+        stop_input(
+            "a6f9",
+            &shell_path,
+            serde_json::json!([
+                subagent("a6f9", "Background sleep shell"),
+                subagent("a7ca", "Monitor tick test"),
+                task("blgh725s9", "shell", "sleep 45; echo shell-done"),
+            ]),
+        ),
+    );
+    assert_eq!(requests.len(), 2, "the stop, then the tasks: {requests:?}");
+    let Method::PaneReportSubagent(stop) = &requests[0].method else {
+        panic!("unexpected hook request: {:?}", requests[0]);
+    };
+    assert_eq!(stop.event, SubagentEvent::Stop);
+    assert_eq!(stop.background_task_ids, ["blgh725s9"]);
+    assert_eq!(
+        stop.waiting_on.as_deref(),
+        Some(&["blgh725s9".to_string()][..])
+    );
+    assert_eq!(stop.description.as_deref(), Some("Background sleep shell"));
+    for request in requests {
+        let response = api(&mut server, request.method);
+        assert!(response.get("error").is_none(), "{response}");
+    }
+    assert_eq!(counts(&server), (2, 1), "it waits on its shell");
+
+    // The Monitor subagent ends its turn: its monitor is its own, the
+    // sibling's shell is not.
+    let requests = claude_hook_asset_requests(
+        &dir,
+        &pane_id,
+        "subagent",
+        stop_input(
+            "a7ca",
+            &monitor_path,
+            serde_json::json!([
+                subagent("a7ca", "Monitor tick test"),
+                task("blgh725s9", "shell", "sleep 45; echo shell-done"),
+                task("b7jnz2xxy", "monitor", "sleep 12; echo tick"),
+            ]),
+        ),
+    );
+    let Method::PaneReportSubagent(stop) = &requests[0].method else {
+        panic!("unexpected hook request: {:?}", requests[0]);
+    };
+    assert_eq!(
+        stop.waiting_on.as_deref(),
+        Some(&["b7jnz2xxy".to_string()][..])
+    );
+    for request in requests {
+        api(&mut server, request.method);
+    }
+    assert_eq!(counts(&server), (2, 2));
+
+    // The main turn ends: Claude lists the tasks, neither subagent.
+    for request in claude_hook_asset_requests(
+        &dir,
+        &pane_id,
+        "stop",
+        serde_json::json!({
+            "hook_event_name": "Stop",
+            "session_id": SESSION_ID,
+            "background_tasks": [
+                task("blgh725s9", "shell", "sleep 45; echo shell-done"),
+                task("b7jnz2xxy", "monitor", "sleep 12; echo tick"),
+            ],
+            "session_crons": [],
+        }),
+    ) {
+        api(&mut server, request.method);
+    }
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .set_detected_state(Some(Agent::Claude), AgentState::Idle);
+    assert_eq!(counts(&server), (2, 2), "both still wait");
+
+    // The monitor ends: Claude wakes its subagent (a start), which ends its
+    // turn with nothing of its own left.
+    api(
+        &mut server,
+        run_claude_hook_asset(&dir, &pane_id, "subagent", start("a7ca")).method,
+    );
+    assert_eq!(counts(&server), (2, 2));
+    for request in claude_hook_asset_requests(
+        &dir,
+        &pane_id,
+        "subagent",
+        stop_input(
+            "a7ca",
+            &monitor_path,
+            serde_json::json!([
+                subagent("a7ca", "Monitor tick test"),
+                task("blgh725s9", "shell", "sleep 45; echo shell-done"),
+            ]),
+        ),
+    ) {
+        api(&mut server, request.method);
+    }
+    assert_eq!(counts(&server), (1, 1), "the shell's subagent still waits");
+
+    // The shell ends: the main agent's notification turn ends with none.
+    for request in claude_hook_asset_requests(
+        &dir,
+        &pane_id,
+        "stop",
+        serde_json::json!({
+            "hook_event_name": "Stop",
+            "session_id": SESSION_ID,
+            "background_tasks": [],
+            "session_crons": [],
+        }),
+    ) {
+        api(&mut server, request.method);
+    }
+    assert_eq!(counts(&server), (0, 0));
+
+    // An unreadable transcript: no `waiting_on`, and the server takes the
+    // tasks this stop newly lists (here the new shell, not the old one).
+    api(
+        &mut server,
+        run_claude_hook_asset(&dir, &pane_id, "subagent", start("b1")).method,
+    );
+    for request in claude_hook_asset_requests(
+        &dir,
+        &pane_id,
+        "stop",
+        serde_json::json!({
+            "hook_event_name": "Stop",
+            "session_id": SESSION_ID,
+            "background_tasks": [subagent("b1", "lane b"), task("bold", "shell", "sleep 300")],
+            "session_crons": [],
+        }),
+    ) {
+        api(&mut server, request.method);
+    }
+    assert_eq!(counts(&server), (1, 1));
+    let requests = claude_hook_asset_requests(
+        &dir,
+        &pane_id,
+        "subagent",
+        stop_input(
+            "b1",
+            &dir.join("subagents/agent-b1.jsonl").display().to_string(),
+            serde_json::json!([
+                subagent("b1", "lane b"),
+                task("bold", "shell", "sleep 300"),
+                task("bnew", "shell", "sleep 200"),
+            ]),
+        ),
+    );
+    let Method::PaneReportSubagent(stop) = &requests[0].method else {
+        panic!("unexpected hook request: {:?}", requests[0]);
+    };
+    assert!(stop.waiting_on.is_none(), "{stop:?}");
+    for request in requests {
+        api(&mut server, request.method);
+    }
+    assert_eq!(counts(&server), (1, 2), "b1 waits on bnew");
+    let message = {
+        let terminal = server.app.state.terminals.get(&terminal_id).unwrap();
+        terminal.waiting_subagent_labels()
+    };
+    assert_eq!(message, ["lane b"]);
 
     shutdown_test_runtimes(&mut server);
     let _ = fs::remove_dir_all(&dir);

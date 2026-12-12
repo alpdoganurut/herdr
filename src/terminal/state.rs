@@ -441,6 +441,14 @@ pub struct TerminalState {
     /// snapshot (Claude integration v16). Runtime only, with the same
     /// lifecycle as `active_subagents`; suspend refuses while any is listed.
     background_tasks: std::collections::HashSet<String>,
+    /// Fork: subagents that ended their turn while background tasks they
+    /// started still run (a `stop` with `waiting_on`): Claude marks such a
+    /// subagent completed and drops it from `background_tasks`, yet it
+    /// wakes when its task ends. Disjoint from `active_subagents` and
+    /// counted with it; an entry goes when a replaced `background_tasks`
+    /// lists none of its tasks, or with a start or stop of the subagent.
+    /// Runtime only, with the lifecycle of `background_tasks`.
+    waiting_subagents: HashMap<String, WaitingSubagent>,
     /// Fork: the agent's voice mode as its screen shows it (detection
     /// signal `voice`). Runtime only, never persisted; set by the detector,
     /// `Off` when the pane has no agent. Holds automatic typing while on.
@@ -562,6 +570,7 @@ impl TerminalState {
             agent_transcript_paths: HashMap::new(),
             active_subagents: std::collections::HashSet::new(),
             background_tasks: std::collections::HashSet::new(),
+            waiting_subagents: HashMap::new(),
             agent_voice: crate::detect::AgentVoice::Off,
             subagent_snapshot_seen: false,
             subagent_session: None,
@@ -3612,7 +3621,7 @@ impl TerminalState {
             self.turn.clear_hook_marks();
         } else if detected_state == AgentState::Idle && !self.subagent_snapshot_seen {
             self.clear_subagent_set();
-        } else if !self.active_subagents.is_empty() {
+        } else if !self.subagent_set_is_empty() {
             let session = self.current_session_identity_for_persistence();
             if self.subagent_session.is_some()
                 && session.is_some()
@@ -3660,7 +3669,30 @@ pub enum SubagentReport<'a> {
     /// Only the background task set, replaced (a subagent's SubagentStop,
     /// Claude integration v18).
     Tasks(Vec<&'a str>),
+    /// One subagent ended its turn (a SubagentStop that carries the
+    /// session's background tasks, or the ones it started): the background
+    /// task set is replaced first (`tasks`, when sent), then the subagent
+    /// waits while a task of `waiting_on` still runs, or stops. Without
+    /// `waiting_on` (its transcript could not be read), the tasks `tasks`
+    /// newly lists are taken as its own.
+    Stop {
+        subagent_id: &'a str,
+        tasks: Option<Vec<&'a str>>,
+        waiting_on: Option<Vec<&'a str>>,
+        description: Option<&'a str>,
+    },
 }
+
+/// Fork: a subagent waiting on background tasks it started
+/// (`TerminalState::waiting_subagents`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WaitingSubagent {
+    tasks: Vec<String>,
+    description: Option<String>,
+}
+
+/// Longest subagent description kept for messages.
+const WAITING_DESCRIPTION_MAX_CHARS: usize = 80;
 
 impl TerminalState {
     /// Apply a subagent report through the effective state (the sets never
@@ -3687,6 +3719,14 @@ impl TerminalState {
             SubagentReport::Tasks(tasks) => {
                 self.replace_background_tasks(tasks);
             }
+            SubagentReport::Stop {
+                subagent_id,
+                tasks,
+                waiting_on,
+                description,
+            } => {
+                self.stop_subagent(subagent_id, tasks, waiting_on, description);
+            }
         }
         Some(TerminalStateMutation {
             effective_state_change: self.recompute_effective_state(
@@ -3703,13 +3743,17 @@ impl TerminalState {
 
     /// Record a subagent starting (`start`) or stopping. Returns whether the
     /// set changed. Starts beyond `SUBAGENT_LIMIT` are ignored.
+    /// Fork: a start or stop also ends the subagent's wait on its
+    /// background tasks (a start: it woke and runs again).
     pub fn record_subagent(&mut self, start: bool, subagent_id: &str) -> bool {
-        let was_empty = self.active_subagents.is_empty();
+        let was_empty = self.subagent_set_is_empty();
+        let was_waiting = self.waiting_subagents.remove(subagent_id).is_some();
         let changed = if start {
-            self.active_subagents.len() < SUBAGENT_LIMIT
-                && self.active_subagents.insert(subagent_id.to_owned())
+            (self.active_subagents.len() < SUBAGENT_LIMIT
+                && self.active_subagents.insert(subagent_id.to_owned()))
+                || was_waiting
         } else {
-            self.active_subagents.remove(subagent_id)
+            self.active_subagents.remove(subagent_id) || was_waiting
         };
         if changed {
             self.revision = self.revision.saturating_add(1);
@@ -3720,13 +3764,94 @@ impl TerminalState {
 
     /// The set just became non-empty: remember the session it belongs to.
     fn note_subagent_session(&mut self, was_empty: bool) {
-        if was_empty && !self.active_subagents.is_empty() {
+        let empty = self.subagent_set_is_empty();
+        if was_empty && !empty {
             self.subagent_session = self.current_session_identity_for_persistence();
             self.subagents_since = Some(Instant::now());
         }
-        if self.active_subagents.is_empty() {
+        if empty {
             self.subagents_since = None;
         }
+    }
+
+    /// Fork: no subagent runs or waits.
+    fn subagent_set_is_empty(&self) -> bool {
+        self.active_subagents.is_empty() && self.waiting_subagents.is_empty()
+    }
+
+    /// Fork: a subagent ended its turn (see [`SubagentReport::Stop`]).
+    /// Returns whether anything changed.
+    fn stop_subagent(
+        &mut self,
+        subagent_id: &str,
+        tasks: Option<Vec<&str>>,
+        waiting_on: Option<Vec<&str>>,
+        description: Option<&str>,
+    ) -> bool {
+        // Kept only for the fallback: the tasks this stop newly lists.
+        let previous =
+            (waiting_on.is_none() && tasks.is_some()).then(|| self.background_tasks.clone());
+        let mut changed = match tasks {
+            Some(tasks) => self.replace_background_tasks(tasks),
+            None => false,
+        };
+        let mut waiting: Vec<String> = match (waiting_on, previous) {
+            (Some(ids), _) => ids
+                .into_iter()
+                .filter(|id| self.background_tasks.contains(*id))
+                .map(str::to_owned)
+                .collect(),
+            // Session crons (`cron:<id>`) belong to the session.
+            (None, Some(previous)) => self
+                .background_tasks
+                .iter()
+                .filter(|id| !previous.contains(*id) && !id.starts_with("cron:"))
+                .cloned()
+                .collect(),
+            (None, None) => Vec::new(),
+        };
+        waiting.sort();
+        waiting.dedup();
+        waiting.truncate(SUBAGENT_LIMIT);
+        let was_empty = self.subagent_set_is_empty();
+        changed |= self.active_subagents.remove(subagent_id);
+        let full = self.waiting_subagents.len() >= SUBAGENT_LIMIT
+            && !self.waiting_subagents.contains_key(subagent_id);
+        if waiting.is_empty() || full {
+            changed |= self.waiting_subagents.remove(subagent_id).is_some();
+        } else {
+            let entry = WaitingSubagent {
+                tasks: waiting,
+                description: description
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(|text| text.chars().take(WAITING_DESCRIPTION_MAX_CHARS).collect()),
+            };
+            changed |= self
+                .waiting_subagents
+                .insert(subagent_id.to_owned(), entry.clone())
+                != Some(entry);
+        }
+        if changed {
+            self.revision = self.revision.saturating_add(1);
+            self.note_subagent_session(was_empty);
+        }
+        changed
+    }
+
+    /// Fork: drop the waiting subagents none of whose tasks still run.
+    /// Returns whether any went.
+    fn prune_waiting_subagents(&mut self) -> bool {
+        let before = self.waiting_subagents.len();
+        let running = &self.background_tasks;
+        self.waiting_subagents
+            .retain(|_, waiting| waiting.tasks.iter().any(|task| running.contains(task)));
+        if self.waiting_subagents.len() == before {
+            return false;
+        }
+        self.revision = self.revision.saturating_add(1);
+        self.note_subagent_session(false);
+        true
     }
 
     /// Replace the set with a snapshot of every running subagent (the main
@@ -3737,15 +3862,19 @@ impl TerminalState {
         subagent_ids: impl IntoIterator<Item = &'a str>,
     ) -> bool {
         self.subagent_snapshot_seen = true;
+        // Fork: a waiting subagent stays counted as waiting (its start or
+        // stop, or its tasks ending, decides), whether or not Claude lists
+        // it here.
         let next: std::collections::HashSet<String> = subagent_ids
             .into_iter()
             .take(SUBAGENT_LIMIT)
+            .filter(|id| !self.waiting_subagents.contains_key(*id))
             .map(str::to_owned)
             .collect();
         if next == self.active_subagents {
             return false;
         }
-        let was_empty = self.active_subagents.is_empty();
+        let was_empty = self.subagent_set_is_empty();
         self.active_subagents = next;
         self.revision = self.revision.saturating_add(1);
         self.note_subagent_session(was_empty);
@@ -3753,12 +3882,30 @@ impl TerminalState {
     }
 
     /// Subagents running under this agent, whatever its turn is doing; 0
-    /// while it is suspended.
+    /// while it is suspended. Fork: the ones waiting on background tasks
+    /// they started count too.
     pub fn active_subagent_count(&self) -> u32 {
         if self.suspended_agent.is_some() {
             return 0;
         }
-        u32::try_from(self.active_subagents.len()).unwrap_or(u32::MAX)
+        u32::try_from(self.active_subagents.len() + self.waiting_subagents.len())
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Fork: the subagents counted while they wait on background tasks they
+    /// started, as their descriptions (the id when Claude sent none), sorted;
+    /// empty while suspended.
+    pub fn waiting_subagent_labels(&self) -> Vec<String> {
+        if self.suspended_agent.is_some() {
+            return Vec::new();
+        }
+        let mut labels: Vec<String> = self
+            .waiting_subagents
+            .iter()
+            .map(|(id, waiting)| waiting.description.clone().unwrap_or_else(|| id.clone()))
+            .collect();
+        labels.sort();
+        labels
     }
 
     /// Fork (autosuspend): replace the background task set with a snapshot
@@ -3777,6 +3924,8 @@ impl TerminalState {
         }
         self.background_tasks = next;
         self.revision = self.revision.saturating_add(1);
+        // Fork: a waiting subagent whose tasks all ended is gone.
+        self.prune_waiting_subagents();
         true
     }
 
@@ -3833,6 +3982,10 @@ impl TerminalState {
     }
 
     fn clear_subagents(&mut self) {
+        if !self.waiting_subagents.is_empty() {
+            self.waiting_subagents.clear();
+            self.revision = self.revision.saturating_add(1);
+        }
         self.clear_subagent_set();
         if !self.background_tasks.is_empty() {
             self.background_tasks.clear();
@@ -3841,13 +3994,13 @@ impl TerminalState {
     }
 
     /// Fork: drop the running subagent set only (the background task set
-    /// stays).
+    /// and the subagents waiting on it stay).
     fn clear_subagent_set(&mut self) {
-        self.subagents_since = None;
         if !self.active_subagents.is_empty() {
             self.active_subagents.clear();
             self.revision = self.revision.saturating_add(1);
         }
+        self.note_subagent_session(false);
     }
 }
 

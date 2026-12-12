@@ -58,9 +58,14 @@ impl App {
             .iter()
             .map(|id| id.trim())
             .collect();
+        let waiting_on: Option<Vec<&str>> = params
+            .waiting_on
+            .as_ref()
+            .map(|ids| ids.iter().map(|id| id.trim()).collect());
         if snapshot_ids
             .iter()
             .chain(&task_ids)
+            .chain(waiting_on.iter().flatten())
             .any(|subagent_id| !valid(subagent_id))
         {
             return encode_error(
@@ -92,6 +97,16 @@ impl App {
         let previous_toast = self.state.toast.clone();
         let report = match params.event {
             SubagentEvent::Start => SubagentReport::Record(true, subagent_id),
+            // Fork: a SubagentStop that carries the session's background
+            // tasks or the ones the subagent started may leave it waiting.
+            SubagentEvent::Stop if !task_ids.is_empty() || waiting_on.is_some() => {
+                SubagentReport::Stop {
+                    subagent_id,
+                    tasks: (!task_ids.is_empty()).then_some(task_ids),
+                    waiting_on,
+                    description: params.description.as_deref(),
+                }
+            }
             SubagentEvent::Stop => SubagentReport::Record(false, subagent_id),
             SubagentEvent::Snapshot => SubagentReport::Snapshot(snapshot_ids, task_ids),
             SubagentEvent::Tasks => SubagentReport::Tasks(task_ids),
@@ -158,6 +173,8 @@ mod tests {
                 subagent_id: subagent_id.into(),
                 subagent_ids: Vec::new(),
                 background_task_ids: Vec::new(),
+                waiting_on: None,
+                description: None,
             }),
         })
     }
@@ -174,6 +191,8 @@ mod tests {
                 subagent_id: String::new(),
                 subagent_ids: ids.iter().map(|id| id.to_string()).collect(),
                 background_task_ids: Vec::new(),
+                waiting_on: None,
+                description: None,
             }),
         })
     }
@@ -190,6 +209,8 @@ mod tests {
                 subagent_id: String::new(),
                 subagent_ids: subagents.iter().map(|id| id.to_string()).collect(),
                 background_task_ids: tasks.iter().map(|id| id.to_string()).collect(),
+                waiting_on: None,
+                description: None,
             }),
         })
     }
@@ -206,6 +227,8 @@ mod tests {
                 subagent_id: String::new(),
                 subagent_ids: Vec::new(),
                 background_task_ids: tasks.iter().map(|id| id.to_string()).collect(),
+                waiting_on: None,
+                description: None,
             }),
         })
     }
@@ -253,6 +276,172 @@ mod tests {
         detect(&mut app, None, AgentState::Unknown);
         detect(&mut app, Some(Agent::Claude), AgentState::Idle);
         assert_eq!(agent_background_tasks(&app), 0);
+    }
+
+    /// A subagent's `stop` as the v18 hook sends it at a SubagentStop that
+    /// carries `background_tasks`: the session's tasks, and the ones it
+    /// started (`None`: its transcript could not be read).
+    fn stop_report(
+        app: &mut App,
+        subagent_id: &str,
+        tasks: &[&str],
+        waiting_on: Option<&[&str]>,
+    ) -> String {
+        let pane = app.state.workspaces[0].tabs[0].root_pane;
+        let pane_id = app.public_pane_id(0, pane).unwrap();
+        app.handle_api_request(Request {
+            id: "req".into(),
+            method: Method::PaneReportSubagent(PaneReportSubagentParams {
+                pane_id,
+                agent: "claude".into(),
+                event: SubagentEvent::Stop,
+                subagent_id: subagent_id.into(),
+                subagent_ids: Vec::new(),
+                background_task_ids: tasks.iter().map(|id| id.to_string()).collect(),
+                waiting_on: waiting_on.map(|ids| ids.iter().map(|id| id.to_string()).collect()),
+                description: Some(format!("lane {subagent_id}")),
+            }),
+        })
+    }
+
+    fn waiting_labels(app: &mut App) -> Vec<String> {
+        terminal(app).waiting_subagent_labels()
+    }
+
+    // Fork: captured from Claude Code 2.1.346 (ids shortened): a background
+    // subagent runs `sleep 45` with run_in_background and ends its turn.
+    // Its SubagentStop still lists it, with the shell; the main agent's
+    // next Stop lists only the shell (Claude marks the subagent completed)
+    // although it wakes when the shell ends (SubagentStart, then
+    // SubagentStop again).
+    #[test]
+    fn a_subagent_waiting_on_its_own_shell_counts_until_the_shell_ends() {
+        let mut app = working_claude();
+        snapshot(&mut app, &[]);
+        report(&mut app, SubagentEvent::Start, "a6f9");
+        report(&mut app, SubagentEvent::Start, "ab6e");
+        // The sibling ends without background work.
+        let response = stop_report(&mut app, "ab6e", &[], Some(&[]));
+        assert!(!response.contains("error"), "{response}");
+        assert_eq!(agent_subagents(&app), 1);
+        // The other ends its turn with its own shell running.
+        let response = stop_report(&mut app, "a6f9", &["blgh"], Some(&["blgh"]));
+        assert!(!response.contains("error"), "{response}");
+        assert_eq!(agent_subagents(&app), 1, "waiting counts");
+        assert_eq!(agent_background_tasks(&app), 1, "the stop's tasks");
+        assert_eq!(waiting_labels(&mut app), ["lane a6f9"]);
+        // The `tasks` that follows (for older servers) changes nothing.
+        tasks_report(&mut app, &["blgh"]);
+        // The main turn ends: Claude lists only the shell.
+        detect(&mut app, Some(Agent::Claude), AgentState::Idle);
+        task_snapshot(&mut app, &[], &["blgh"]);
+        assert_eq!(agent_subagents(&app), 1, "still waiting while idle");
+        let pane = root_pane(&app);
+        let json = serde_json::to_value(app.agent_info(0, pane).unwrap()).unwrap();
+        assert_eq!(json["subagents"], 1);
+        // The shell ends: the next report no longer lists it.
+        task_snapshot(&mut app, &[], &[]);
+        assert_eq!(agent_subagents(&app), 0);
+        assert!(waiting_labels(&mut app).is_empty());
+        assert!(terminal(&mut app).active_subagents_since().is_none());
+    }
+
+    #[test]
+    fn a_waiting_subagent_that_wakes_runs_and_stops_as_usual() {
+        let mut app = working_claude();
+        snapshot(&mut app, &[]);
+        report(&mut app, SubagentEvent::Start, "a1");
+        stop_report(&mut app, "a1", &["s1"], Some(&["s1"]));
+        assert_eq!(agent_subagents(&app), 1);
+        // Its shell ends and Claude wakes it: a start.
+        report(&mut app, SubagentEvent::Start, "a1");
+        assert_eq!(agent_subagents(&app), 1, "counted once");
+        assert!(waiting_labels(&mut app).is_empty(), "running, not waiting");
+        // A snapshot that lists it keeps it running.
+        task_snapshot(&mut app, &["a1"], &[]);
+        assert_eq!(agent_subagents(&app), 1);
+        // It ends its turn with nothing left: gone.
+        stop_report(&mut app, "a1", &[], Some(&[]));
+        assert_eq!(agent_subagents(&app), 0);
+        // A plain stop (an older hook) of a waiting one ends the wait too.
+        stop_report(&mut app, "a2", &["s2"], Some(&["s2"]));
+        assert_eq!(agent_subagents(&app), 1);
+        report(&mut app, SubagentEvent::Stop, "a2");
+        assert_eq!(agent_subagents(&app), 0);
+    }
+
+    #[test]
+    fn sibling_subagents_wait_on_their_own_tasks() {
+        let mut app = working_claude();
+        snapshot(&mut app, &[]);
+        stop_report(&mut app, "a1", &["s1"], Some(&["s1"]));
+        stop_report(&mut app, "a2", &["s1", "m2"], Some(&["m2"]));
+        assert_eq!(agent_subagents(&app), 2);
+        assert_eq!(agent_background_tasks(&app), 2);
+        // A main Stop listing neither keeps both.
+        task_snapshot(&mut app, &[], &["s1", "m2"]);
+        assert_eq!(agent_subagents(&app), 2);
+        // The first one's shell ends.
+        tasks_report(&mut app, &["m2"]);
+        assert_eq!(agent_subagents(&app), 1);
+        assert_eq!(waiting_labels(&mut app), ["lane a2"]);
+        // A task it names that the stop does not list is not waited on.
+        stop_report(&mut app, "a3", &["m2"], Some(&["gone"]));
+        assert_eq!(agent_subagents(&app), 1);
+        // The agent going away forgets them.
+        detect(&mut app, None, AgentState::Unknown);
+        detect(&mut app, Some(Agent::Claude), AgentState::Idle);
+        assert_eq!(agent_subagents(&app), 0);
+    }
+
+    // Fork: without its transcript, the tasks a subagent's stop newly lists
+    // are taken as its own.
+    #[test]
+    fn without_a_transcript_the_newly_listed_tasks_are_the_subagents() {
+        let mut app = working_claude();
+        snapshot(&mut app, &[]);
+        tasks_report(&mut app, &["s1"]);
+        stop_report(&mut app, "a1", &["s1", "s2"], None);
+        assert_eq!(agent_subagents(&app), 1, "waits on s2");
+        assert_eq!(agent_background_tasks(&app), 2);
+        tasks_report(&mut app, &["s1"]);
+        assert_eq!(agent_subagents(&app), 0, "s2 ended");
+        // Nothing new: a plain stop.
+        report(&mut app, SubagentEvent::Start, "a2");
+        stop_report(&mut app, "a2", &["s1"], None);
+        assert_eq!(agent_subagents(&app), 0);
+    }
+
+    // Fork: an older Claude Code (no background_tasks on SubagentStop) or
+    // an older hook sends a plain stop: nothing waits.
+    #[test]
+    fn a_plain_stop_never_waits() {
+        let mut app = working_claude();
+        snapshot(&mut app, &[]);
+        tasks_report(&mut app, &["s1"]);
+        report(&mut app, SubagentEvent::Start, "a1");
+        report(&mut app, SubagentEvent::Stop, "a1");
+        assert_eq!(agent_subagents(&app), 0);
+        assert_eq!(agent_background_tasks(&app), 1);
+    }
+
+    // Fork: waiting follows the background task set, which is a whole list
+    // from Claude, so it survives the old idle rule (no snapshot yet) and
+    // a suspend counts none.
+    #[test]
+    fn a_waiting_subagent_survives_going_idle_before_any_snapshot() {
+        let mut app = working_claude();
+        report(&mut app, SubagentEvent::Start, "a1");
+        report(&mut app, SubagentEvent::Start, "f1");
+        stop_report(&mut app, "a1", &["s1"], Some(&["s1"]));
+        assert!(!terminal(&mut app).subagent_snapshot_seen());
+        detect(&mut app, Some(Agent::Claude), AgentState::Idle);
+        assert_eq!(agent_subagents(&app), 1, "the waiting one stays");
+        assert!(terminal(&mut app).active_subagents_since().is_some());
+        // A bad id is refused and changes nothing.
+        let response = stop_report(&mut app, "a1", &["s1"], Some(&[" "]));
+        assert!(response.contains("invalid_subagent_id"), "{response}");
+        assert_eq!(agent_subagents(&app), 1);
     }
 
     fn agent_background_tasks(app: &App) -> u32 {
@@ -630,6 +819,8 @@ mod tests {
     fn exit_suspend_and_release_clear_the_set() {
         let mut app = working_claude();
         report(&mut app, SubagentEvent::Start, "a1");
+        stop_report(&mut app, "w1", &["s1"], Some(&["s1"]));
+        assert_eq!(agent_subagents(&app), 2);
         terminal(&mut app).clear_agent_runtime_identity_after_respawn();
         terminal(&mut app).set_detected_state(Some(Agent::Claude), AgentState::Working);
         assert_eq!(agent_subagents(&app), 0, "exit");
@@ -649,6 +840,7 @@ mod tests {
             std::time::Instant::now(),
         );
         assert_eq!(agent_subagents(&app), 0, "suspend");
+        assert!(waiting_labels(&mut app).is_empty());
 
         let mut app = working_claude();
         report(&mut app, SubagentEvent::Start, "a1");
@@ -671,6 +863,8 @@ mod tests {
                 subagent_id: "a1".into(),
                 subagent_ids: Vec::new(),
                 background_task_ids: Vec::new(),
+                waiting_on: None,
+                description: None,
             }),
         });
         assert!(!response.contains("error"), "{response}");

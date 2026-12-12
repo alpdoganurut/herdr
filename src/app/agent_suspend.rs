@@ -70,6 +70,9 @@ pub(super) enum AgentSuspendError {
     SubagentsRunning {
         target: String,
         count: u32,
+        /// Fork: the ones among them waiting on background tasks they
+        /// started (descriptions, or ids).
+        waiting: Vec<String>,
     },
     /// Fork (autosuspend): background tasks (shells, monitors, workflows,
     /// session crons) are in flight: the exit would stop them.
@@ -646,6 +649,7 @@ impl App {
             return Err(AgentSuspendError::SubagentsRunning {
                 target: target.to_string(),
                 count: subagents,
+                waiting: terminal.waiting_subagent_labels(),
             });
         }
         // Fork (autosuspend): likewise its background shells, monitors,
@@ -1725,11 +1729,31 @@ impl App {
                 code: "agent_working".into(),
                 message: format!("agent {target} is working; wait for idle or blocked-free state"),
             },
-            AgentSuspendError::SubagentsRunning { target, count } => {
+            AgentSuspendError::SubagentsRunning {
+                target,
+                count,
+                waiting,
+            } => {
+                // Fork: name the subagents that ended their turn but wait on
+                // a background shell (or monitor) they started.
+                let waiting = match waiting.as_slice() {
+                    [] => String::new(),
+                    names => format!(
+                        " ({} waiting on {} background task{}: {})",
+                        names.len(),
+                        if names.len() == 1 { "its" } else { "their" },
+                        if names.len() == 1 { "" } else { "s" },
+                        names
+                            .iter()
+                            .map(|name| format!("\"{name}\""))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    ),
+                };
                 crate::api::schema::ErrorBody {
                     code: "agent_subagents_running".into(),
                     message: format!(
-                        "agent {target} has {count} subagent{} running; suspending would stop {}. Wait for {} to finish",
+                        "agent {target} has {count} subagent{} running{waiting}; suspending would stop {}. Wait for {} to finish",
                         if count == 1 { "" } else { "s" },
                         if count == 1 { "it" } else { "them" },
                         if count == 1 { "it" } else { "them" },
@@ -2933,6 +2957,48 @@ mod tests {
         assert_eq!(
             next_input(&mut rx).await,
             bytes::Bytes::from_static(b"/exit")
+        );
+    }
+
+    // Fork: a subagent that ended its turn waiting on its own background
+    // shell counts as running, and the refusal names it.
+    #[tokio::test]
+    async fn suspend_refusal_names_a_subagent_waiting_on_its_shell() {
+        let mut app = test_app();
+        host_live_agent(
+            &mut app,
+            Agent::Claude,
+            "reviewer",
+            Some(("herdr:claude", "claude-session")),
+        );
+        let terminal_id = root_terminal_id(&app);
+        {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+            terminal.replace_subagents(["bg-1"]);
+            terminal.report_subagents_with_mutation(crate::terminal::state::SubagentReport::Stop {
+                subagent_id: "a6f9",
+                tasks: Some(vec!["blgh725s9"]),
+                waiting_on: Some(vec!["blgh725s9"]),
+                description: Some("Round 4 lane R returning-player rigs"),
+            });
+        }
+        let response = suspend(&mut app, "reviewer");
+        assert_eq!(
+            response["error"]["code"], "agent_subagents_running",
+            "{response}"
+        );
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(
+                "has 2 subagents running (1 waiting on its background task: \"Round 4 lane R returning-player rigs\")"
+            ),
+            "{message}"
+        );
+        let response = restart(&mut app, "reviewer");
+        assert_eq!(
+            response["error"]["code"], "agent_subagents_running",
+            "{response}"
         );
     }
 

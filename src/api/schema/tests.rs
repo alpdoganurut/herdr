@@ -400,6 +400,8 @@ fn pane_report_subagent_request_round_trips() {
             subagent_id: "a1b2".into(),
             subagent_ids: Vec::new(),
             background_task_ids: Vec::new(),
+            waiting_on: None,
+            description: None,
         }),
     };
     let json = serde_json::to_value(&report).unwrap();
@@ -454,6 +456,22 @@ fn pane_report_subagent_request_round_trips() {
         serde_json::to_value(&tasks).unwrap()["params"]["event"],
         "tasks"
     );
+    // Fork: a subagent's stop may carry the session's tasks and the ones it
+    // started; an empty `waiting_on` (none of its own) stays present.
+    let stop: Request = serde_json::from_str(
+        r#"{"id":"s","method":"pane.report_subagent","params":{"pane_id":"p_1","agent":"claude","event":"stop","subagent_id":"a1","background_task_ids":["s1"],"waiting_on":[],"description":"lane a"}}"#,
+    )
+    .unwrap();
+    let Method::PaneReportSubagent(params) = &stop.method else {
+        panic!("{stop:?}");
+    };
+    assert_eq!(params.waiting_on.as_deref(), Some(&[][..]));
+    assert_eq!(params.description.as_deref(), Some("lane a"));
+    let json = serde_json::to_value(&stop).unwrap();
+    assert_eq!(json["params"]["waiting_on"], serde_json::json!([]));
+    assert!(serde_json::to_value(&report).unwrap()["params"]
+        .get("waiting_on")
+        .is_none());
 }
 
 #[test]

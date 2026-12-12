@@ -7685,11 +7685,18 @@
               "type": "string"
             },
             "background_task_ids": {
-              "description": "Fork: `snapshot` and `tasks`: every other in-flight background task\n(a shell, a monitor, a workflow, a session cron as `cron:<id>`);\nreplaces the pane's set. Absent from hooks before Claude integration\nv16.",
+              "description": "Fork: `snapshot` and `tasks`: every other in-flight background task\n(a shell, a monitor, a workflow, a session cron as `cron:<id>`);\nreplaces the pane's set. Absent from hooks before Claude integration\nv16. A `stop` may carry it too (the subagent's SubagentStop, Claude\nintegration v18), which replaces the set the same way before the\nstop is recorded.",
               "items": {
                 "type": "string"
               },
               "type": "array"
+            },
+            "description": {
+              "description": "Fork: `stop` with waiting tasks: the subagent's description (Claude's\n`background_tasks` entry for it), for messages that name it.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "event": {
               "$ref": "#/schemas/request/$defs/SubagentEvent"
@@ -7708,6 +7715,16 @@
                 "type": "string"
               },
               "type": "array"
+            },
+            "waiting_on": {
+              "description": "Fork: `stop`: the in-flight background tasks (from\n`background_task_ids`) this subagent started itself, read from its\ntranscript; while any of them still runs the subagent stays counted\nas waiting on it. Present (possibly empty) when the hook could read\nthe transcript; absent otherwise, and then a `stop` that carries\n`background_task_ids` attributes the tasks it newly lists to this\nsubagent. Absent from hooks before this field; an older server\nignores it.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
             }
           },
           "required": [

@@ -441,7 +441,8 @@ if action == "precompact":
 # for a cron). None without `background_tasks` (an older Claude Code).
 # Claude lists only backgrounded work: a subagent waiting on its own
 # background work is not listed (Claude marks it completed), its shells,
-# monitors and workflows are.
+# monitors and workflows are; its SubagentStop says which are its own
+# (own_background_tasks).
 def background_work():
     background_tasks = hook_input.get("background_tasks")
     if not isinstance(background_tasks, list):
@@ -487,6 +488,56 @@ def send_snapshot(subagent_ids, background_task_ids, event="snapshot"):
     })
 
 
+# The background tasks among `candidates` (ids from this SubagentStop's
+# `background_tasks`) that the stopping subagent started itself, from its
+# transcript (`agent_transcript_path`, flushed by the time the hook runs):
+# a Bash call's "running in background with ID: <id>" or toolUseResult
+# `backgroundTaskId`, a Monitor's "Monitor started (task <id>" or `taskId`.
+# Only the last TRANSCRIPT_SCAN_BYTES are read, one find pass per marker.
+# None when the transcript cannot be read (herdr then takes the tasks this
+# stop newly lists); [] without candidates.
+TRANSCRIPT_SCAN_BYTES = 32 * 1024 * 1024
+OWN_TASK_MARKERS = (
+    b"running in background with ID: ",
+    b"Monitor started (task ",
+    b'"backgroundTaskId":"',
+    b'"taskId":"',
+)
+TASK_ID_BYTES = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
+
+def own_background_tasks(subagent_id, candidates):
+    if not candidates:
+        return []
+    path = hook_input.get("agent_transcript_path")
+    if not isinstance(path, str) or not path.endswith(".jsonl"):
+        return None
+    if subagent_id not in os.path.basename(path):
+        return None
+    try:
+        with open(path, "rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            if size > TRANSCRIPT_SCAN_BYTES:
+                handle.seek(size - TRANSCRIPT_SCAN_BYTES)
+            data = handle.read(TRANSCRIPT_SCAN_BYTES)
+    except OSError:
+        return None
+    wanted = set(candidates)
+    found = set()
+    for marker in OWN_TASK_MARKERS:
+        at = data.find(marker)
+        while at >= 0:
+            start = at + len(marker)
+            end = start
+            while end < len(data) and end - start < 128 and data[end] in TASK_ID_BYTES:
+                end += 1
+            task_id = data[start:end].decode("ascii")
+            if task_id in wanted:
+                found.add(task_id)
+            at = data.find(marker, end)
+    return [task_id for task_id in candidates if task_id in found]
+
+
 # Subagents running under the pane's agent (pane.report_subagent). A server
 # without the method answers with an error, which is ignored.
 # A SubagentStop with `background_tasks` then also sends `tasks`, which
@@ -506,20 +557,40 @@ if action == "subagent":
     agent_type = hook_input.get("agent_type")
     if not isinstance(agent_type, str) or not agent_type:
         raise SystemExit(0)
-    send({
-        "id": request_id,
-        "method": "pane.report_subagent",
-        "params": {
-            "pane_id": pane_id,
-            "agent": "claude",
-            "event": subagent_events[hook_event_name],
-            "subagent_id": subagent_id,
-        },
-    })
-    if hook_event_name == "SubagentStop":
-        work = background_work()
-        if work is not None:
-            send_snapshot(*work, event="tasks")
+    params = {
+        "pane_id": pane_id,
+        "agent": "claude",
+        "event": subagent_events[hook_event_name],
+        "subagent_id": subagent_id,
+    }
+    work = background_work() if hook_event_name == "SubagentStop" else None
+    # A subagent that ends its turn while background tasks it started run
+    # waits on them (Claude wakes it when one ends) though Claude marks it
+    # completed: its `stop` carries the session's tasks (replacing the
+    # pane's set first) and `waiting_on`, its own among them, and herdr
+    # keeps counting it until none of them is listed. An older server
+    # ignores both fields.
+    if work is not None:
+        task_ids = work[1]
+        if task_ids:
+            params["background_task_ids"] = task_ids
+        candidates = [task_id for task_id in task_ids if not task_id.startswith("cron:")]
+        try:
+            own = own_background_tasks(subagent_id, candidates)
+        except Exception:
+            own = None
+        if own is not None:
+            params["waiting_on"] = own
+        if own is None or own:
+            for task in hook_input.get("background_tasks") or []:
+                if isinstance(task, dict) and task.get("id") == subagent_id:
+                    description = task.get("description")
+                    if isinstance(description, str) and description.strip():
+                        params["description"] = description.strip()[:80]
+                    break
+    send({"id": request_id, "method": "pane.report_subagent", "params": params})
+    if work is not None:
+        send_snapshot(*work, event="tasks")
     raise SystemExit(0)
 
 # A turn of the main agent started (UserPromptSubmit: a typed prompt, a task
