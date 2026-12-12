@@ -776,11 +776,13 @@ pub struct PaneReportSubagentParams {
     /// Fork: `snapshot` and `tasks`: every other in-flight background task
     /// (a shell, a monitor, a workflow, a session cron as `cron:<id>`);
     /// replaces the pane's set. Absent from hooks before Claude integration
-    /// v16. A `stop` may carry it too (the subagent's SubagentStop, Claude
-    /// integration v18), which replaces the set the same way before the
-    /// stop is recorded.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub background_task_ids: Vec<String>,
+    /// v16; absent from a `snapshot` or `tasks` is an empty list. A `stop`
+    /// may carry it too (the subagent's SubagentStop, Claude integration
+    /// v18), which replaces the set the same way before the stop is
+    /// recorded, an empty list included; absent from a `stop`, the set is
+    /// left alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_task_ids: Option<Vec<String>>,
     /// Fork: `stop`: the in-flight background tasks (from
     /// `background_task_ids`) this subagent started itself, read from its
     /// transcript; while any of them still runs the subagent stays counted

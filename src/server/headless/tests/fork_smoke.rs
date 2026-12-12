@@ -855,7 +855,7 @@ async fn claude_subagent_stop_counts_the_shells_a_resumed_subagent_leaves_runnin
     assert_eq!(tasks.event, SubagentEvent::Tasks);
     assert!(tasks.subagent_ids.is_empty(), "{tasks:?}");
     assert_eq!(
-        tasks.background_task_ids,
+        tasks.background_task_ids.as_deref().unwrap_or_default(),
         ["bfswbes6b", "bz9rq9e6t", "cron:c1"]
     );
     for request in requests {
@@ -987,31 +987,68 @@ async fn claude_subagent_waiting_on_its_own_shell_counts_until_the_shell_ends() 
         fs::write(&path, text).unwrap();
         path.display().to_string()
     };
-    let tool_result = |agent: &str, content: &str, result: serde_json::Value| {
+    // The subagent's own tool call (an assistant tool_use), then its result
+    // (a user record's tool_result with that tool_use_id).
+    let tool_use = |agent: &str, tool_id: &str, name: &str| {
+        serde_json::json!({
+            "isSidechain": true, "agentId": agent, "type": "assistant",
+            "message": {"role": "assistant", "content": [{
+                "type": "tool_use", "id": tool_id, "name": name,
+                "input": {"command": "sleep 45", "run_in_background": true},
+            }]},
+        })
+    };
+    let tool_result = |agent: &str, tool_id: &str, content: &str, result: serde_json::Value| {
         serde_json::json!({
             "isSidechain": true, "agentId": agent, "type": "user",
             "message": {"role": "user", "content": [{
-                "tool_use_id": "toolu_01", "type": "tool_result",
+                "tool_use_id": tool_id, "type": "tool_result",
                 "content": content, "is_error": false,
             }]},
             "toolUseResult": result,
         })
     };
+    // The prompt, the subagent's own text and a file it read all quote a
+    // sibling's shell (bsib00001): none of that is its own.
+    let quoted = "Command running in background with ID: bsib00001. Output is being written to: /tmp/claude/tasks/bsib00001.output.";
     let shell_path = transcript(
         "a6f9",
-        &[tool_result(
-            "a6f9",
-            "Command running in background with ID: blgh725s9. Output is being written to: /tmp/claude/tasks/blgh725s9.output. You will be notified when it completes.",
-            serde_json::Value::Null,
-        )],
+        &[
+            serde_json::json!({
+                "isSidechain": true, "agentId": "a6f9", "type": "user",
+                "message": {"role": "user", "content": format!("Check this: {quoted}")},
+            }),
+            serde_json::json!({
+                "isSidechain": true, "agentId": "a6f9", "type": "assistant",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": quoted}]},
+            }),
+            tool_use("a6f9", "toolu_read", "Read"),
+            tool_result(
+                "a6f9",
+                "toolu_read",
+                quoted,
+                serde_json::json!({"backgroundTaskId": "bsib00001"}),
+            ),
+            tool_use("a6f9", "toolu_bash", "Bash"),
+            tool_result(
+                "a6f9",
+                "toolu_bash",
+                "Command running in background with ID: blgh725s9. Output is being written to: /tmp/claude/tasks/blgh725s9.output. You will be notified when it completes.",
+                serde_json::Value::Null,
+            ),
+        ],
     );
     let monitor_path = transcript(
         "a7ca",
-        &[tool_result(
-            "a7ca",
-            "Monitor started (task b7jnz2xxy, expires in 1m unless the source ends first).",
-            serde_json::json!({"taskId": "b7jnz2xxy", "timeoutMs": 60000, "persistent": false}),
-        )],
+        &[
+            tool_use("a7ca", "toolu_monitor", "Monitor"),
+            tool_result(
+                "a7ca",
+                "toolu_monitor",
+                "Monitor started (task b7jnz2xxy, expires in 1m unless the source ends first).",
+                serde_json::json!({"taskId": "b7jnz2xxy", "timeoutMs": 60000, "persistent": false}),
+            ),
+        ],
     );
     let stop_input = |id: &str, path: &str, tasks: serde_json::Value| {
         serde_json::json!({
@@ -1052,6 +1089,7 @@ async fn claude_subagent_waiting_on_its_own_shell_counts_until_the_shell_ends() 
                 subagent("a6f9", "Background sleep shell"),
                 subagent("a7ca", "Monitor tick test"),
                 task("blgh725s9", "shell", "sleep 45; echo shell-done"),
+                task("bsib00001", "shell", "sleep 600"),
             ]),
         ),
     );
@@ -1060,17 +1098,25 @@ async fn claude_subagent_waiting_on_its_own_shell_counts_until_the_shell_ends() 
         panic!("unexpected hook request: {:?}", requests[0]);
     };
     assert_eq!(stop.event, SubagentEvent::Stop);
-    assert_eq!(stop.background_task_ids, ["blgh725s9"]);
+    assert_eq!(
+        stop.background_task_ids.as_deref().unwrap_or_default(),
+        ["blgh725s9", "bsib00001"]
+    );
     assert_eq!(
         stop.waiting_on.as_deref(),
-        Some(&["blgh725s9".to_string()][..])
+        Some(&["blgh725s9".to_string()][..]),
+        "a quoted sibling shell is not its own"
     );
     assert_eq!(stop.description.as_deref(), Some("Background sleep shell"));
     for request in requests {
         let response = api(&mut server, request.method);
         assert!(response.get("error").is_none(), "{response}");
     }
-    assert_eq!(counts(&server), (2, 1), "it waits on its shell");
+    assert_eq!(
+        counts(&server),
+        (2, 2),
+        "it waits on its shell; the sibling's shell counts as a task"
+    );
 
     // The Monitor subagent ends its turn: its monitor is its own, the
     // sibling's shell is not.

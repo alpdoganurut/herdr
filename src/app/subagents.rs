@@ -53,18 +53,19 @@ impl App {
             );
         }
         let snapshot_ids: Vec<&str> = params.subagent_ids.iter().map(|id| id.trim()).collect();
-        let task_ids: Vec<&str> = params
+        // Fork: supplied (an empty list included) vs absent matters to a
+        // `stop`; to a snapshot or `tasks` absent is empty.
+        let task_ids: Option<Vec<&str>> = params
             .background_task_ids
-            .iter()
-            .map(|id| id.trim())
-            .collect();
+            .as_ref()
+            .map(|ids| ids.iter().map(|id| id.trim()).collect());
         let waiting_on: Option<Vec<&str>> = params
             .waiting_on
             .as_ref()
             .map(|ids| ids.iter().map(|id| id.trim()).collect());
         if snapshot_ids
             .iter()
-            .chain(&task_ids)
+            .chain(task_ids.iter().flatten())
             .chain(waiting_on.iter().flatten())
             .any(|subagent_id| !valid(subagent_id))
         {
@@ -99,17 +100,19 @@ impl App {
             SubagentEvent::Start => SubagentReport::Record(true, subagent_id),
             // Fork: a SubagentStop that carries the session's background
             // tasks or the ones the subagent started may leave it waiting.
-            SubagentEvent::Stop if !task_ids.is_empty() || waiting_on.is_some() => {
+            SubagentEvent::Stop if task_ids.is_some() || waiting_on.is_some() => {
                 SubagentReport::Stop {
                     subagent_id,
-                    tasks: (!task_ids.is_empty()).then_some(task_ids),
+                    tasks: task_ids,
                     waiting_on,
                     description: params.description.as_deref(),
                 }
             }
             SubagentEvent::Stop => SubagentReport::Record(false, subagent_id),
-            SubagentEvent::Snapshot => SubagentReport::Snapshot(snapshot_ids, task_ids),
-            SubagentEvent::Tasks => SubagentReport::Tasks(task_ids),
+            SubagentEvent::Snapshot => {
+                SubagentReport::Snapshot(snapshot_ids, task_ids.unwrap_or_default())
+            }
+            SubagentEvent::Tasks => SubagentReport::Tasks(task_ids.unwrap_or_default()),
         };
         let update = self.state.update_terminal_state(pane_id, |terminal| {
             // A late report from an agent the pane no longer runs is dropped.
@@ -172,7 +175,7 @@ mod tests {
                 event,
                 subagent_id: subagent_id.into(),
                 subagent_ids: Vec::new(),
-                background_task_ids: Vec::new(),
+                background_task_ids: None,
                 waiting_on: None,
                 description: None,
             }),
@@ -190,7 +193,7 @@ mod tests {
                 event: SubagentEvent::Snapshot,
                 subagent_id: String::new(),
                 subagent_ids: ids.iter().map(|id| id.to_string()).collect(),
-                background_task_ids: Vec::new(),
+                background_task_ids: None,
                 waiting_on: None,
                 description: None,
             }),
@@ -208,7 +211,7 @@ mod tests {
                 event: SubagentEvent::Snapshot,
                 subagent_id: String::new(),
                 subagent_ids: subagents.iter().map(|id| id.to_string()).collect(),
-                background_task_ids: tasks.iter().map(|id| id.to_string()).collect(),
+                background_task_ids: Some(tasks.iter().map(|id| id.to_string()).collect()),
                 waiting_on: None,
                 description: None,
             }),
@@ -226,7 +229,7 @@ mod tests {
                 event: SubagentEvent::Tasks,
                 subagent_id: String::new(),
                 subagent_ids: Vec::new(),
-                background_task_ids: tasks.iter().map(|id| id.to_string()).collect(),
+                background_task_ids: Some(tasks.iter().map(|id| id.to_string()).collect()),
                 waiting_on: None,
                 description: None,
             }),
@@ -297,7 +300,7 @@ mod tests {
                 event: SubagentEvent::Stop,
                 subagent_id: subagent_id.into(),
                 subagent_ids: Vec::new(),
-                background_task_ids: tasks.iter().map(|id| id.to_string()).collect(),
+                background_task_ids: Some(tasks.iter().map(|id| id.to_string()).collect()),
                 waiting_on: waiting_on.map(|ids| ids.iter().map(|id| id.to_string()).collect()),
                 description: Some(format!("lane {subagent_id}")),
             }),
@@ -410,6 +413,53 @@ mod tests {
         report(&mut app, SubagentEvent::Start, "a2");
         stop_report(&mut app, "a2", &["s1"], None);
         assert_eq!(agent_subagents(&app), 0);
+    }
+
+    // Fork: a stop's `background_task_ids` supplied empty clears the task
+    // set (and the waits on it); absent leaves it alone.
+    #[test]
+    fn a_stop_with_an_empty_task_list_clears_the_tasks_and_waits() {
+        let mut app = working_claude();
+        snapshot(&mut app, &[]);
+        stop_report(&mut app, "a1", &["s1"], Some(&["s1"]));
+        assert_eq!(
+            (agent_subagents(&app), agent_background_tasks(&app)),
+            (1, 1)
+        );
+        // Absent: only `waiting_on` (none of its own); the set stays.
+        let pane = root_pane(&app);
+        let pane_id = app.public_pane_id(0, pane).unwrap();
+        let response = app.handle_api_request(Request {
+            id: "req".into(),
+            method: Method::PaneReportSubagent(PaneReportSubagentParams {
+                pane_id,
+                agent: "claude".into(),
+                event: SubagentEvent::Stop,
+                subagent_id: "a2".into(),
+                subagent_ids: Vec::new(),
+                background_task_ids: None,
+                waiting_on: Some(Vec::new()),
+                description: None,
+            }),
+        });
+        assert!(!response.contains("error"), "{response}");
+        assert_eq!(
+            (agent_subagents(&app), agent_background_tasks(&app)),
+            (1, 1)
+        );
+        // Supplied empty: the sibling's shell ended, so its wait ends too.
+        stop_report(&mut app, "a2", &[], Some(&[]));
+        assert_eq!(
+            (agent_subagents(&app), agent_background_tasks(&app)),
+            (0, 0)
+        );
+        // Without a transcript as well.
+        stop_report(&mut app, "a3", &["s3"], Some(&["s3"]));
+        stop_report(&mut app, "a4", &[], None);
+        assert_eq!(
+            (agent_subagents(&app), agent_background_tasks(&app)),
+            (0, 0)
+        );
     }
 
     // Fork: an older Claude Code (no background_tasks on SubagentStop) or
@@ -862,7 +912,7 @@ mod tests {
                 event: SubagentEvent::Start,
                 subagent_id: "a1".into(),
                 subagent_ids: Vec::new(),
-                background_task_ids: Vec::new(),
+                background_task_ids: None,
                 waiting_on: None,
                 description: None,
             }),

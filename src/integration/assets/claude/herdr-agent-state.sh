@@ -490,20 +490,41 @@ def send_snapshot(subagent_ids, background_task_ids, event="snapshot"):
 
 # The background tasks among `candidates` (ids from this SubagentStop's
 # `background_tasks`) that the stopping subagent started itself, from its
-# transcript (`agent_transcript_path`, flushed by the time the hook runs):
-# a Bash call's "running in background with ID: <id>" or toolUseResult
-# `backgroundTaskId`, a Monitor's "Monitor started (task <id>" or `taskId`.
-# Only the last TRANSCRIPT_SCAN_BYTES are read, one find pass per marker.
-# None when the transcript cannot be read (herdr then takes the tasks this
-# stop newly lists); [] without candidates.
+# transcript (`agent_transcript_path`, flushed by the time the hook runs).
+# Only its own tool calls count: a user record's tool_result for a tool_use
+# of a task-launching tool (OWN_TASK_TOOLS) in an assistant record of the
+# same file, read from the result's text ("running in background with ID:
+# <id>", "Monitor started (task <id>") or its toolUseResult
+# (`backgroundTaskId`, `taskId`); typed or quoted text never counts. Reads
+# the last TRANSCRIPT_SCAN_BYTES (from the first whole line) and parses only
+# the lines that carry a marker. None when the transcript cannot be read
+# (herdr then takes the tasks this stop newly lists); [] without candidates.
 TRANSCRIPT_SCAN_BYTES = 32 * 1024 * 1024
+OWN_TASK_TOOLS = ("Bash", "Monitor", "PowerShell")
+OWN_TASK_TOOL_MARKERS = tuple(('"name":"%s"' % name).encode() for name in OWN_TASK_TOOLS)
 OWN_TASK_MARKERS = (
     b"running in background with ID: ",
     b"Monitor started (task ",
     b'"backgroundTaskId":"',
     b'"taskId":"',
 )
-TASK_ID_BYTES = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+OWN_TASK_TEXT = re.compile(r"(?:running in background with ID: |Monitor started \(task )([A-Za-z0-9_-]{1,128})")
+
+
+def transcript_record(line):
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def record_blocks(record):
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return []
+    return [block for block in content if isinstance(block, dict)]
 
 
 def own_background_tasks(subagent_id, candidates):
@@ -517,24 +538,54 @@ def own_background_tasks(subagent_id, candidates):
     try:
         with open(path, "rb") as handle:
             size = os.fstat(handle.fileno()).st_size
-            if size > TRANSCRIPT_SCAN_BYTES:
+            partial = size > TRANSCRIPT_SCAN_BYTES
+            if partial:
                 handle.seek(size - TRANSCRIPT_SCAN_BYTES)
             data = handle.read(TRANSCRIPT_SCAN_BYTES)
     except OSError:
         return None
+    if partial:
+        data = data[data.find(b"\n") + 1:] if b"\n" in data else b""
     wanted = set(candidates)
+    launches = set()
     found = set()
-    for marker in OWN_TASK_MARKERS:
-        at = data.find(marker)
-        while at >= 0:
-            start = at + len(marker)
-            end = start
-            while end < len(data) and end - start < 128 and data[end] in TASK_ID_BYTES:
-                end += 1
-            task_id = data[start:end].decode("ascii")
-            if task_id in wanted:
-                found.add(task_id)
-            at = data.find(marker, end)
+    for line in data.split(b"\n"):
+        if any(marker in line for marker in OWN_TASK_TOOL_MARKERS):
+            record = transcript_record(line)
+            if record is not None and record.get("type") == "assistant":
+                for block in record_blocks(record):
+                    tool_id = block.get("id")
+                    if (block.get("type") == "tool_use" and block.get("name") in OWN_TASK_TOOLS
+                            and isinstance(tool_id, str)):
+                        launches.add(tool_id)
+            continue
+        if not launches or not any(marker in line for marker in OWN_TASK_MARKERS):
+            continue
+        record = transcript_record(line)
+        if record is None or record.get("type") != "user":
+            continue
+        results = [
+            block for block in record_blocks(record)
+            if block.get("type") == "tool_result" and block.get("tool_use_id") in launches
+        ]
+        if not results:
+            continue
+        ids = []
+        for block in results:
+            content = block.get("content")
+            if isinstance(content, str):
+                texts = [content]
+            elif isinstance(content, list):
+                texts = [part.get("text") for part in content if isinstance(part, dict)]
+            else:
+                texts = []
+            for text in texts:
+                if isinstance(text, str):
+                    ids.extend(OWN_TASK_TEXT.findall(text))
+        tool_result = record.get("toolUseResult")
+        if isinstance(tool_result, dict):
+            ids.extend(tool_result.get(key) for key in ("backgroundTaskId", "taskId"))
+        found.update(task_id for task_id in ids if isinstance(task_id, str) and task_id in wanted)
     return [task_id for task_id in candidates if task_id in found]
 
 
@@ -571,9 +622,9 @@ if action == "subagent":
     # keeps counting it until none of them is listed. An older server
     # ignores both fields.
     if work is not None:
+        # Sent even when empty: an empty list clears the pane's set.
         task_ids = work[1]
-        if task_ids:
-            params["background_task_ids"] = task_ids
+        params["background_task_ids"] = task_ids
         candidates = [task_id for task_id in task_ids if not task_id.startswith("cron:")]
         try:
             own = own_background_tasks(subagent_id, candidates)

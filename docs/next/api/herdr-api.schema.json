@@ -7685,11 +7685,14 @@
               "type": "string"
             },
             "background_task_ids": {
-              "description": "Fork: `snapshot` and `tasks`: every other in-flight background task\n(a shell, a monitor, a workflow, a session cron as `cron:<id>`);\nreplaces the pane's set. Absent from hooks before Claude integration\nv16. A `stop` may carry it too (the subagent's SubagentStop, Claude\nintegration v18), which replaces the set the same way before the\nstop is recorded.",
+              "description": "Fork: `snapshot` and `tasks`: every other in-flight background task\n(a shell, a monitor, a workflow, a session cron as `cron:<id>`);\nreplaces the pane's set. Absent from hooks before Claude integration\nv16; absent from a `snapshot` or `tasks` is an empty list. A `stop`\nmay carry it too (the subagent's SubagentStop, Claude integration\nv18), which replaces the set the same way before the stop is\nrecorded, an empty list included; absent from a `stop`, the set is\nleft alone.",
               "items": {
                 "type": "string"
               },
-              "type": "array"
+              "type": [
+                "array",
+                "null"
+              ]
             },
             "description": {
               "description": "Fork: `stop` with waiting tasks: the subagent's description (Claude's\n`background_tasks` entry for it), for messages that name it.",
