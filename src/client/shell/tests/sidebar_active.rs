@@ -380,7 +380,7 @@ fn subagents_snapshot() -> ClientShellSnapshot {
 }
 
 #[test]
-fn active_block_lists_idle_tabs_running_subagents_after_working() {
+fn active_block_lists_idle_tabs_running_subagents_with_working() {
     let mut state = active_state();
     state.set_snapshot(Box::new(subagents_snapshot()));
     let received = Instant::now() + Duration::from_secs(86_400);
@@ -397,8 +397,8 @@ fn active_block_lists_idle_tabs_running_subagents_after_working() {
     let frame = state.compose(COLS, ROWS).expect("composed frame");
     assert_eq!(
         active_ids(&state),
-        ["t_block", "t_voice", "t_work", "t_focus", "t_home", "t_done"],
-        "after working, before done"
+        ["t_block", "t_voice", "t_home", "t_work", "t_focus", "t_done"],
+        "in the working tier, the longest in its state first (idle seq 1 before working seq 3)"
     );
     let header = state.hits.sidebar_active_header;
     assert_eq!(
@@ -444,6 +444,54 @@ fn active_block_lists_idle_tabs_running_subagents_after_working() {
         super::super::tab_sidebar::TAB_SUBAGENTS_ICON
     );
     assert_eq!(cell(&frame, last - 4, header.y).symbol, working);
+}
+
+/// `active_state` with `t_done` finished at seq 4 (between `t_work`'s 3 and
+/// `t_focus`'s 5) and running `done_subagents`, and `t_home` idle running two.
+fn finished_subagents_state(done_subagents: u32) -> ClientShellState {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&tabs_config()));
+    let mut working = active_snapshot();
+    for agent in &mut working.agents {
+        if agent.pane_id == "p_done" {
+            agent.agent_status = AgentStatus::Working;
+            agent.state_change_seq = 2;
+        }
+    }
+    state.set_snapshot(Box::new(working));
+    let mut finished = active_snapshot();
+    for agent in &mut finished.agents {
+        match agent.pane_id.as_str() {
+            "p_done" => {
+                agent.state_change_seq = 4;
+                agent.subagents = done_subagents;
+            }
+            "p_home" => agent.subagents = 2,
+            _ => {}
+        }
+    }
+    state.set_snapshot(Box::new(finished));
+    state.set_pane_surface(surface());
+    assert!(state.receive_voice(&ClientEndpointId::Local, voice_payload(1, true)));
+    state
+}
+
+#[test]
+fn active_block_ranks_finished_tabs_running_subagents_with_working() {
+    let mut state = finished_subagents_state(1);
+    state.compose(COLS, ROWS).expect("composed frame");
+    assert_eq!(
+        active_ids(&state),
+        ["t_block", "t_voice", "t_home", "t_work", "t_done", "t_focus"],
+        "needs-you and voice first, then working and every tab running subagents by seq"
+    );
+
+    // Without subagents the same finished tab sorts last again.
+    let mut state = finished_subagents_state(0);
+    state.compose(COLS, ROWS).expect("composed frame");
+    assert_eq!(
+        active_ids(&state),
+        ["t_block", "t_voice", "t_home", "t_work", "t_focus", "t_done"]
+    );
 }
 
 #[test]

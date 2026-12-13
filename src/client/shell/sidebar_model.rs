@@ -664,9 +664,9 @@ impl SidebarModel {
             }
         }
 
-        // The Active list: blocked, then live voice, then working, then idle
-        // with subagents running, then finished; within a class the longest
-        // in its state first.
+        // The Active list: blocked, then live voice, then working together
+        // with every tab running subagents (idle or finished), then finished;
+        // within a tier the longest in its state first (`active_tier`).
         self.active.clear();
         self.active_classes = 0;
         self.any_subagents_active = false;
@@ -688,10 +688,10 @@ impl SidebarModel {
             }
             let tabs = &self.tabs;
             self.active.sort_unstable_by_key(|entry| {
-                let seq = tabs
+                let (subagents, seq) = tabs
                     .get(entry.tab as usize)
-                    .map_or(u64::MAX, |facts| facts.status_seq);
-                (entry.class, seq, entry.tab)
+                    .map_or((0, u64::MAX), |facts| (facts.subagents, facts.status_seq));
+                (active_tier(entry.class, subagents), seq, entry.tab)
             });
         }
 
@@ -909,7 +909,8 @@ impl SidebarModel {
     }
 }
 
-/// Active classes, in display order.
+/// Active classes, in display order (the entries sort by `active_tier`:
+/// a tab running subagents ranks with working ones).
 pub(crate) const CLASS_BLOCKED: u8 = 0;
 pub(crate) const CLASS_VOICE: u8 = 1;
 pub(crate) const CLASS_WORKING: u8 = 2;
@@ -938,6 +939,19 @@ pub(crate) fn active_class(
         AgentStatus::Idle if subagents > 0 => Some(CLASS_SUBAGENTS),
         AgentStatus::Done => Some(CLASS_DONE),
         _ => None,
+    }
+}
+
+/// Fork: an Active entry's sort tier. A tab running subagents (the count
+/// its `⚭N` mark shows) ranks with the working ones, whether it reads idle
+/// (`CLASS_SUBAGENTS`) or finished; blocked and live voice keep their place
+/// above. Only the order changes: the entry keeps its class for its icon
+/// and the folded header's marks.
+pub(crate) fn active_tier(class: u8, subagents: u32) -> u8 {
+    match class {
+        CLASS_SUBAGENTS => CLASS_WORKING,
+        CLASS_DONE if subagents > 0 => CLASS_WORKING,
+        class => class,
     }
 }
 
@@ -1213,6 +1227,16 @@ mod tests {
                     && CLASS_SUBAGENTS < CLASS_DONE
             );
         }
+    }
+
+    #[test]
+    fn active_tier_ranks_tabs_running_subagents_with_working() {
+        assert_eq!(active_tier(CLASS_BLOCKED, 2), CLASS_BLOCKED);
+        assert_eq!(active_tier(CLASS_VOICE, 2), CLASS_VOICE);
+        assert_eq!(active_tier(CLASS_WORKING, 0), CLASS_WORKING);
+        assert_eq!(active_tier(CLASS_SUBAGENTS, 1), CLASS_WORKING);
+        assert_eq!(active_tier(CLASS_DONE, 1), CLASS_WORKING);
+        assert_eq!(active_tier(CLASS_DONE, 0), CLASS_DONE);
     }
 
     #[test]
