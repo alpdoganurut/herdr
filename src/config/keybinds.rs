@@ -404,6 +404,7 @@ pub struct Keybinds {
     pub sidebar_search: ActionKeybinds,
     pub next_machine: ActionKeybinds,
     pub previous_machine: ActionKeybinds,
+    pub toggle_active_muted: ActionKeybinds,
     pub copy_mode: ActionKeybinds,
     pub focus_pane_left: ActionKeybinds,
     pub focus_pane_down: ActionKeybinds,
@@ -610,6 +611,7 @@ impl Config {
             sidebar_search: empty_action!(),
             next_machine: empty_action!(),
             previous_machine: empty_action!(),
+            toggle_active_muted: empty_action!(),
             copy_mode: empty_action!(),
             focus_pane_left: empty_action!(),
             focus_pane_down: empty_action!(),
@@ -781,6 +783,7 @@ impl Config {
             apply_action!(keybinds.sidebar_search, sidebar_search, source);
             apply_action!(keybinds.next_machine, next_machine, source);
             apply_action!(keybinds.previous_machine, previous_machine, source);
+            apply_action!(keybinds.toggle_active_muted, toggle_active_muted, source);
             apply_action!(keybinds.copy_mode, copy_mode, source);
             apply_action!(keybinds.focus_pane_left, focus_pane_left, source);
             apply_action!(keybinds.focus_pane_down, focus_pane_down, source);
@@ -2785,6 +2788,24 @@ command = "echo hi"
         let kb = config.keybinds();
         assert_eq!(kb.custom_commands.len(), 1, "the user's command wins");
         assert!(binding_triggers(&kb.next_machine).is_empty());
+    }
+
+    /// Fork (Active muted): `toggle_active_muted` is unbound by default and
+    /// resolves to its action once bound.
+    #[test]
+    fn toggle_active_muted_is_unbound_by_default_and_resolves_when_bound() {
+        let kb = Config::default().keybinds();
+        assert!(binding_triggers(&kb.toggle_active_muted).is_empty());
+        let config: Config = toml::from_str("[keys]\ntoggle_active_muted = \"alt+h\"\n").unwrap();
+        assert!(config.collect_diagnostics().is_empty());
+        let kb = config.keybinds();
+        let key = TerminalKey::new(KeyCode::Char('h'), KeyModifiers::ALT);
+        assert!(matches!(
+            crate::input::resolve_direct_binding(&kb, &key),
+            Some(crate::input::KeybindMatch::Action(
+                crate::input::KeybindAction::ToggleActiveMuted
+            ))
+        ));
     }
 
     /// Fork (seen on reply): the read/unread keys are unbound by default, and

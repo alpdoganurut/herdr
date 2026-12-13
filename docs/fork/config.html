@@ -207,6 +207,12 @@ footer{max-width:1180px;margin:0 auto;padding:2rem 1.25rem 3rem;border-top:1px s
       <div class="s"><span class="badge set">in Settings</span><small>indicators</small></div>
     </div>
     <div class="row">
+      <div class="f"><h3>Muted tabs in Active</h3><p>The header's mute chip counts them: dim while listed, accent while left out (its number is then the tabs hidden). Only Active filters.</p></div>
+      <div class="d"><span class="pill on">shown</span></div>
+      <div class="k">Click the header's chip, right-click the header (<b>Show muted tabs</b>) or key <code>toggle_active_muted</code> (unbound); starting value <code>[ui] sidebar_active_muted = "hide"</code></div>
+      <div class="s"><span class="badge cfg">config only</span><small>the toggle is remembered by this client</small></div>
+    </div>
+    <div class="row">
       <div class="f"><h3>Pinned block</h3></div>
       <div class="d"><span class="pill on">on</span></div>
       <div class="k"><code>[ui] sidebar_pinned_agents = false</code></div>
@@ -993,6 +999,7 @@ footer{max-width:1180px;margin:0 auto;padding:2rem 1.25rem 3rem;border-top:1px s
     <div class="kb"><code>sidebar_search</code><span class="ks"><kbd>prefix</kbd>+<kbd>f</kbd></span><p>Focuses or leaves the tabs sidebar search field</p></div>
     <div class="kb"><code>next_machine</code><span class="ks"><kbd>prefix</kbd>+<kbd>m</kbd></span><p>With saved machines: shows the next connected one (Local counts), wrapping</p></div>
     <div class="kb"><code>previous_machine</code><span class="ks"><span class="ub">unbound</span></span><p>The same, backward</p></div>
+    <div class="kb"><code>toggle_active_muted</code><span class="ks"><span class="ub">unbound</span></span><p>Tabs layout: shows or hides muted tabs in the Active block (this client; remembered)</p></div>
     <div class="kb"><code>tab_history_back</code><span class="ks"><kbd>cmd</kbd>+<kbd>[</kbd> <kbd>alt</kbd>+<kbd>,</kbd></span><p>Previously focused tab, browser-style</p></div>
     <div class="kb"><code>tab_history_forward</code><span class="ks"><kbd>cmd</kbd>+<kbd>]</kbd> <kbd>alt</kbd>+<kbd>.</kbd></span><p>Forward again after going back</p></div>
     <div class="kb"><code>toggle_info_pane</code><span class="ks"><span class="ub">unbound</span></span><p>Shows or hides the focused tab's notes pane</p></div>

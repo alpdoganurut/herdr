@@ -26,6 +26,7 @@ impl ClientShellState {
             enabled: self.config.sidebar_active_agents,
             folded: self.active_agents_folded.unwrap_or(false),
             expanded: self.active_agents_expanded,
+            hide_muted: self.active_muted_hidden(),
         }
     }
 
@@ -35,6 +36,7 @@ impl ClientShellState {
             enabled: self.config.sidebar_pinned_agents,
             folded: self.pinned_agents_folded.unwrap_or(false),
             expanded: self.pins_expanded,
+            hide_muted: false,
         }
     }
 
@@ -44,6 +46,7 @@ impl ClientShellState {
             enabled: self.config.sidebar_scheduled_agents,
             folded: self.scheduled_agents_folded.unwrap_or(false),
             expanded: self.scheduled_expanded,
+            hide_muted: false,
         }
     }
 
@@ -107,7 +110,7 @@ impl ClientShellState {
                     news_row.and_then(|row| row.tab_id.as_deref()),
                     coordinator_row.and_then(|row| row.tab_id.as_deref()),
                 ),
-                sections: super::tab_sidebar::sidebar_sections(&self.config),
+                sections: super::tab_sidebar::sidebar_sections(&self.config, self.active_view()),
                 context: super::agent_context::active_agent_context_of(
                     &self.agent_context,
                     &self.active_endpoint_id,

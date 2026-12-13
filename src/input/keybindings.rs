@@ -95,6 +95,9 @@ pub(crate) enum KeybindAction {
     NextMachine,
     /// Fork (machine tabs): show the previous online machine (client-only).
     PreviousMachine,
+    /// Fork (Active muted): show or hide muted tabs in the tabs sidebar's
+    /// Active block (client-only).
+    ToggleActiveMuted,
     CopyMode,
     Zoom,
     EnterResizeMode,
@@ -205,6 +208,10 @@ pub(crate) fn resolve_non_indexed_action(
         (&keybinds.sidebar_search, KeybindAction::SidebarSearch),
         (&keybinds.next_machine, KeybindAction::NextMachine),
         (&keybinds.previous_machine, KeybindAction::PreviousMachine),
+        (
+            &keybinds.toggle_active_muted,
+            KeybindAction::ToggleActiveMuted,
+        ),
         (&keybinds.copy_mode, KeybindAction::CopyMode),
         (&keybinds.focus_pane_left, KeybindAction::FocusPaneLeft),
         (&keybinds.focus_pane_down, KeybindAction::FocusPaneDown),

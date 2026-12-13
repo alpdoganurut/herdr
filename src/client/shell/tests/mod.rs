@@ -257,6 +257,8 @@ fn surface_with_popup() -> PaneSurfaceFrame {
     surface
 }
 
+/// Fork (Active muted): show or hide muted tabs in the Active block.
+mod active_muted;
 mod agent_cards;
 /// Fork: agents' context use in the tabs sidebar.
 mod agent_context;

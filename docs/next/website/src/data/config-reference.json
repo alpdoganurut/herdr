@@ -866,6 +866,12 @@
           "description": "Show the previous machine, like keys.next_machine backward. Unset by default; for example, previous_machine = \"prefix+shift+m\"."
         },
         {
+          "key": "keys.toggle_active_muted",
+          "type": "keybinding",
+          "default": "unset",
+          "description": "In the \"tabs\" sidebar layout, show or hide muted tabs in the Active block, like a click on the block header's mute chip or its right-click menu's \"Show muted tabs\". This client only; it remembers the choice (see ui.sidebar_active_muted). Unset by default."
+        },
+        {
           "key": "keys.copy_mode",
           "type": "keybinding",
           "default": "\"prefix+[\"",
@@ -1157,6 +1163,16 @@
           "values": [
             "focus",
             "reply"
+          ]
+        },
+        {
+          "key": "ui.sidebar_active_muted",
+          "type": "enum",
+          "default": "\"show\"",
+          "description": "Whether the \"tabs\" sidebar's Active block lists tabs whose notifications are muted. \"show\" lists them in place; \"hide\" leaves them out, and the block header's mute chip (the muted mark and a count, in the accent colour while hidden) says how many. This is the starting value: a click on the chip, the header's right-click menu (\"Show muted tabs\") or keys.toggle_active_muted flip it for this client, which remembers the choice with its sidebar state and then keeps it over this setting.",
+          "values": [
+            "show",
+            "hide"
           ]
         },
         {

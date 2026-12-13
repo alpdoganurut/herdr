@@ -59,6 +59,10 @@ pub(super) struct ClientChromePreferences {
     /// Fork (machine tabs): the saved machines' `expanded_runs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) remote_expanded_runs: Vec<ClientRemoteExpandedRuns>,
+    /// Fork (Active muted): the Active block shows or hides muted tabs,
+    /// once toggled (`"show"` / `"hide"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) active_muted: Option<crate::config::SidebarActiveMutedConfig>,
 }
 
 pub(super) fn path_for_local_endpoint(socket_path: &Path) -> PathBuf {

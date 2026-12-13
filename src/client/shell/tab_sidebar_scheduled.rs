@@ -156,6 +156,7 @@ pub(super) fn render_scheduled_block(
         SCHEDULED_TITLE,
         view.folded,
         right,
+        None,
         matches!(hover, Some(SidebarHover::ScheduledHeader)),
         palette,
     );

@@ -228,6 +228,10 @@ pub(crate) fn keybind_help_groups(
                     binding_label(&keybinds.previous_machine),
                     "previous machine",
                 ),
+                entry(
+                    binding_label(&keybinds.toggle_active_muted),
+                    "show/hide muted in Active",
+                ),
                 entry(binding_label(&keybinds.copy_mode), "copy mode"),
                 entry(binding_label(&keybinds.zoom), "zoom pane"),
                 entry(binding_label(&keybinds.resize_mode), "resize mode"),

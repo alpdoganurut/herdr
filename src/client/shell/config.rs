@@ -119,6 +119,7 @@ impl ClientShellState {
                 runs
             },
             remote_expanded_runs,
+            active_muted: self.active_muted,
         };
         if let Err(error) = preferences::store(path, preferences) {
             self.set_endpoint_error(error);
@@ -195,6 +196,7 @@ impl ClientShellConfig {
             sidebar_context_usage: config.ui.sidebar_context_usage,
             perf_readout: config.ui.perf_readout,
             mark_seen: config.ui.mark_seen,
+            sidebar_active_muted: config.ui.sidebar_active_muted,
             tab_agent_glyphs: config.ui.tab_agent_glyphs.clone(),
             tab_agent_glyph_colors: crate::config::resolve_tab_agent_glyph_colors(
                 &config.ui.tab_agent_glyph_colors,
@@ -446,6 +448,7 @@ impl ClientShellConfig {
                 self.sidebar_context_usage = ui.sidebar_context_usage;
                 self.perf_readout = ui.perf_readout;
                 self.mark_seen = ui.mark_seen;
+                self.sidebar_active_muted = ui.sidebar_active_muted;
                 self.tab_agent_glyphs = ui.tab_agent_glyphs.clone();
                 diagnostics.extend(crate::config::tab_agent_glyph_color_diagnostics(
                     &ui.tab_agent_glyph_colors,

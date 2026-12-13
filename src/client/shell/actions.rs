@@ -31,6 +31,10 @@ impl ClientShellState {
             crate::input::KeybindMatch::Action(crate::input::KeybindAction::SidebarSearch) => {
                 self.toggle_sidebar_search(outcome);
             }
+            // Fork (Active muted): show or hide muted tabs in the Active block.
+            crate::input::KeybindMatch::Action(crate::input::KeybindAction::ToggleActiveMuted) => {
+                self.toggle_active_muted(outcome);
+            }
             // Fork (machine tabs): show the next or previous online machine.
             crate::input::KeybindMatch::Action(
                 action @ (crate::input::KeybindAction::NextMachine

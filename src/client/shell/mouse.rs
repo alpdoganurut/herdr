@@ -2005,6 +2005,11 @@ impl ClientShellState {
                 if self.sidebar_filter_right_press(point, outcome) {
                     return;
                 }
+                // Fork (Active muted): the Active header's menu.
+                if self.open_active_header_menu_at(point, mouse.column, mouse.row) {
+                    outcome.repaint = true;
+                    return;
+                }
                 // Fork (sidebar v2): an Active agents entry gets its tab's
                 // menu; sidebar v3: a Pinned or Scheduled entry likewise.
                 if let Some(tab_id) = self.sidebar_active_entry_at(point) {

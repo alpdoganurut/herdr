@@ -218,6 +218,7 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # sidebar_search = "prefix+f"       # "tabs" layout: type to filter the tab list (Esc clears, Enter focuses the first match)
 # next_machine = "prefix+m"         # with saved machines: show the next online one (Local counts), wrapping
 # previous_machine = ""             # unbound; the same, backward
+# toggle_active_muted = ""          # unbound; "tabs" layout: show or hide muted tabs in the Active block (this client)
 # focus_pane_left = "prefix+h"
 # focus_pane_down = "prefix+j"
 # focus_pane_up = "prefix+k"
@@ -359,6 +360,11 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # to it (Enter delivered to one of its panes; typing or pasting alone does not) or mark
 # it read (tab menu "Mark as read", keys.mark_tab_seen / keys.toggle_tab_seen).
 # mark_seen = "focus"
+
+# Whether the "tabs" sidebar's Active block lists muted tabs: "show" or "hide" (its header
+# then counts them). The starting value: a click on the header's mute chip, its right-click
+# menu or keys.toggle_active_muted flip it for this client, which remembers the choice.
+# sidebar_active_muted = "show"
 
 # Terminal width at or below which Herdr uses the mobile single-column layout.
 # Increase this for foldables, tablets, or wide phone terminals.

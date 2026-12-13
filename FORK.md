@@ -516,6 +516,7 @@ src/app/agent_change_dir/tests.rs
 src/app/tab_seen.rs
 src/client/shell/tab_seen.rs
 src/client/shell/tests/tab_seen.rs
+src/client/shell/tests/active_muted.rs
 
 ## 2. Owned fields on upstream structs (E0063 in upstream-authored literals: insert the default)
 | struct | field | default |
@@ -997,6 +998,17 @@ src/client/shell/tests/tab_seen.rs
 | Keybinds | toggle_tab_seen | crate::config::ActionKeybinds::default() |
 | EndpointAgentPresentation | server_seen | false |
 | ClientContextMenuTarget::Tab | seen_item | None |
+| UiConfig | sidebar_active_muted | crate::config::SidebarActiveMutedConfig::Show |
+| ClientShellConfig | sidebar_active_muted | crate::config::SidebarActiveMutedConfig::Show |
+| KeysConfig | toggle_active_muted | BindingConfig::default() |
+| KeysConfigOverlay (src/config/model.rs) | toggle_active_muted | None |
+| Keybinds | toggle_active_muted | empty_action!() |
+| ClientShellState | active_muted | preferences.active_muted |
+| ClientChromePreferences | active_muted | None |
+| ShellHitMap | sidebar_active_muted_chip | Rect::default() |
+| ActiveView (fork-owned type) | hide_muted | false (Pinned and Scheduled always false) |
+| Sections (fork-owned type) | active_hide_muted | false |
+| SidebarModel (fork-owned type) | active_muted | 0 |
 
 Companion launcher, phase B: ClientShellLayout's two fields come from `ClientShellConfig::layout_with_browser` (the upstream `layout` keeps its signature and passes no band and no strip); an upstream literal of ClientShellLayout (E0063) takes `Rect::default()` for both.
 Session header: ClientShellLayout.session_header is carved by `layout_with_browser` in the `tabs` layout only (the pane area's bottom row, the screen's last, before the view strip, which that layout no longer draws); an upstream literal takes `Rect::default()`.
@@ -1354,6 +1366,10 @@ ResponseResult::AgentChangeDirAccepted   [src/api/schema/response.rs, directly a
 KeybindAction::MarkTabSeen, KeybindAction::MarkTabUnseen, KeybindAction::ToggleTabSeen   [src/input/keybindings.rs, directly after ToggleTabImportant in that order; seen on reply: keys.mark_tab_seen / mark_tab_unseen / toggle_tab_seen, sent as tab.set_seen by the client (src/client/shell/tab_seen.rs); internal]
 Method::TabSetSeen   [src/api/schema.rs, define_operations! row directly after TabSetDnd; seen on reply; wire "tab.set_seen"]
 ClientContextMenuAction::MarkRead, ClientContextMenuAction::MarkUnread   [src/client/shell/state.rs, last after RemoveFromGroup; seen on reply: the tab menu's Mark as read / Mark as unread (tab.set_seen); internal]
+KeybindAction::ToggleActiveMuted   [src/input/keybindings.rs, directly after PreviousMachine; Active muted: keys.toggle_active_muted, client-only (record_binding); internal]
+ClientContextMenuTarget::ActiveHeader { muted_shown }   [src/client/shell/state.rs, last after Coordinator; Active muted: the tabs sidebar's Active header menu; internal]
+ClientContextMenuAction::ToggleActiveMuted   [src/client/shell/state.rs, last after MarkUnread; Active muted: the Active header menu's Show muted tabs toggle (client-only); internal]
+SidebarActiveMutedConfig {Show, Hide}   [src/config/model.rs, fork-owned enum directly after MarkSeenConfig's impl; Active muted: ui.sidebar_active_muted and the client preference's "show" / "hide"; append-closed for the saved client-shell JSON]
 
 ## 5. Owned API methods and digests
 Since the ee5bfb50 sync, an entry's "api_method_name arm", "request_changes_ui" and "CLIENT_SHELL_METHODS" mean the method's row in the `operations::define_operations!` table in src/api/schema.rs: its wire name, changes_ui flag and client_shell flag (upstream 241b99cd folded the three lists into that table).
@@ -1546,6 +1562,7 @@ ui.perf_readout (perf watch: bool, default false; UiConfig.perf_readout directly
 agents.release_suspended_terminals (suspended release: bool, default true; AgentsConfig.release_suspended_terminals in the fork-owned src/config/agents.rs directly after program_status (struct and Default); config-reference.json directly after agents.program_status, before the agents.handoff.* entries; DEFAULT_CONFIG comment lines directly after `# program_status = true`; read at restore (App::try_new, App::new_from_handoff) and by the live release pass from App.agents_config, so a reload applies to the next pass; not settable through agents.settings.set)
 messages.sources.name, messages.sources.targets, messages.sources.token_file, messages.sources.rate_per_10m (external sources: `[[messages.sources]]`, MessagesConfig { sources: Vec<MessageSourceConfig> } in the fork-owned src/config/messages.rs; name required (config::valid_source_name: 1..=32 of a-z 0-9 . _ -, starting with a letter or digit, no ".."), targets required (agent names, pane ids, tab ids or labels, role:<role>; `group:` and empty entries are diagnostics), token_file optional (default `<config dir>/sources/<name>.token`, `~` expanded), rate_per_10m optional (1..=300, default 30); a bad name, a duplicate name or no usable target is a diagnostic (MessagesConfig::diagnostics, chained last in Config::collect_diagnostics and after the theme diagnostics in load_live_config_from_str) and the entry stays unusable; `"messages"` in KNOWN_TOP_LEVEL_CONFIG_KEYS directly after `"keys"`, a live section applied to App.external_sources; config-reference.json group (id `messages`, title External message sources) directly after the notes group, one row per entry field (scripts/config_reference_check.py ARRAY_TABLE_SUBTREES); DEFAULT_CONFIG: a commented `[[messages.sources]]` block directly after the `[notes]` block; not in configuration.mdx).
 ui.mark_seen, keys.mark_tab_seen, keys.mark_tab_unseen, keys.toggle_tab_seen (seen on reply: `mark_seen` "focus" | "reply", default "focus" (upstream behaviour), MarkSeenConfig in src/config/model.rs directly before AgentPanelSortConfig, UiConfig.mark_seen directly after sidebar_context_usage (struct and Default), applied live to AppState.mark_seen (the config reload's [ui] block, after set_render_fps) and ClientShellConfig.mark_seen (from_config, the live [ui] apply); the three keys unset, KeysConfig / KeysConfigOverlay / Keybinds directly after toggle_tab_important in every list; config-reference.json: ui.mark_seen directly after ui.sidebar_context_usage, the keys directly after keys.toggle_tab_important; DEFAULT_CONFIG: `# mark_seen = "focus"` (with its comment) directly after `# sidebar_context_usage = true`, the key comments directly after `# toggle_tab_important`; documented in docs/fork/CONFIG.md, not in configuration.mdx).
+ui.sidebar_active_muted, keys.toggle_active_muted (Active muted: `sidebar_active_muted` "show" | "hide", default "show", any other value an invalid `[ui]` diagnostic; SidebarActiveMutedConfig in src/config/model.rs directly after MarkSeenConfig's impl (re-exported from src/config.rs), UiConfig.sidebar_active_muted directly after mark_seen (struct and Default); ClientShellConfig.sidebar_active_muted (from_config, the live [ui] apply) is only the starting value: ClientShellState.active_muted (the client's toggle, saved as ClientChromePreferences.active_muted "show" / "hide") wins once set; the key unset, KeysConfig / KeysConfigOverlay / Keybinds directly after previous_machine in every list, keybind help "show/hide muted in Active" after "previous machine"; config-reference.json: ui.sidebar_active_muted directly after ui.mark_seen, keys.toggle_active_muted directly after keys.previous_machine; DEFAULT_CONFIG: `# sidebar_active_muted = "show"` (with its comment) directly after `# mark_seen = "focus"`, `# toggle_active_muted = ""` directly after `# previous_machine = ""`; documented in docs/fork/CONFIG.md and docs/fork/config.html, not in configuration.mdx).
 
 ## 7. Per-file merge rules
 docs/next/CHANGELOG.md  take-theirs: fork entries live in section 11
@@ -2258,6 +2275,21 @@ scripts/config_reference_check.py  additive: external sources: ARRAY_TABLE_SUBTR
 src/platform/mod.rs  additive: external sources: `mod secret_files;` (with its doc line) and its `pub(crate) use secret_files::{…}` directly after `mod client_state;`; process_ancestry_to_root, ancestry_to_root and process_is_herdr directly before the stall-attribution comment; the fork_ancestry_to_root_needs_a_complete_walk test directly before `#[cfg(all(test, unix))] mod tests`
 src/coordinator/messages.rs  fork-owned: external sources: id_unix_ms directly before base36, latest_outcome before delivered_to_waiter, the fork_id_time_tests module directly before `mod tests`
 scripts/test_config_reference_check.py  additive: external sources: test_listed_array_of_tables_documents_each_entry_field directly before test_unlisted_vec_of_struct_subtree_is_an_error
+src/client/shell/state.rs  additive: Active muted: ClientShellConfig.sidebar_active_muted directly after mark_seen; ShellHitMap.sidebar_active_muted_chip last after sidebar_scheduled_more; ClientShellState.active_muted the last field (new() reads preferences.active_muted directly after active_agents_folded); ClientContextMenuTarget::ActiveHeader last after Coordinator; ClientContextMenuAction::ToggleActiveMuted last after MarkUnread
+src/client/shell/preferences.rs  additive: Active muted: ClientChromePreferences.active_muted last after remote_expanded_runs (serde default, skip_serializing_if none; "show" / "hide")
+src/client/shell/config.rs  additive: Active muted: from_config and apply_live_config copy ui.sidebar_active_muted directly after mark_seen; persist_chrome_preferences writes active_muted last
+src/client/shell/composition.rs  additive: Active muted: active_view sets hide_muted (active_muted_hidden()), pins_view and scheduled_view false; ensure_tabs_sidebar_model passes sidebar_sections(&self.config, self.active_view())
+src/client/shell/context_menu.rs  mid-logic: Active muted: items lists ClientContextMenuTarget::ActiveHeader as one "Show muted tabs" toggle (GLYPH_ON / GLYPH_OFF) directly after the Coordinator arm; activate_context_menu_item's target match calls toggle_active_muted for it directly after the Coordinator arm
+src/client/shell/mouse.rs  additive: Active muted: the right press calls open_active_header_menu_at directly before sidebar_active_entry_at
+src/client/shell/actions.rs  additive: Active muted: record_binding's ToggleActiveMuted arm (toggle_active_muted) directly after SidebarSearch
+src/config/model.rs  additive: Active muted: SidebarActiveMutedConfig directly after MarkSeenConfig's impl; UiConfig.sidebar_active_muted directly after mark_seen (struct and Default); keys.toggle_active_muted directly after previous_machine in KeysConfig, KeysConfigOverlay, the deserializer's apply_field!, copy_effective_action_field! and Default
+src/config/keybinds.rs  additive: Active muted: Keybinds.toggle_active_muted directly after previous_machine (struct, empty_action!, apply_action!); the test toggle_active_muted_is_unbound_by_default_and_resolves_when_bound directly before the seen-on-reply keys test
+src/config.rs  additive: Active muted: SidebarActiveMutedConfig in the model re-export, directly before SidebarCollapsedModeConfig
+src/config/io.rs  additive: Active muted: the test load_live_config_parses_sidebar_active_muted directly before load_live_config_parses_coordinator_section
+src/input/keybindings.rs  additive: Active muted: KeybindAction::ToggleActiveMuted directly after PreviousMachine, and in resolve_non_indexed_action directly after it
+src/input/keybind_help.rs  additive: Active muted: "show/hide muted in Active" directly after "previous machine"
+src/main.rs  additive: Active muted: DEFAULT_CONFIG `# toggle_active_muted = ""` directly after `# previous_machine = ""`, `# sidebar_active_muted = "show"` (with its comment) directly after `# mark_seen = "focus"`
+src/client/shell/tests/mod.rs  additive: Active muted: `mod active_muted;` (with its doc line) directly before `mod agent_cards;`
 
 ## 8. Extended surfaces (upstream touch forces human review in the report, even when green)
 src/client/shell/notifications.rs  mid-logic: render_notification_card (and the fork's fold line) narrows `area` through toast_area_beside_dock directly after its content width, so a right-anchored toast that fits ends one column left of an open info dock; render_visible_notification and render_mobile_notification_banner swap the drawn `●` for notification_glyph (reminder marker, `✓` finished, `×` needs attention) via put_notification_glyph after the upstream render; render_notification_card and render_mobile_notice_banner are unchanged; Finished uses palette.green (was blue)
@@ -3860,6 +3892,13 @@ MarkTabUnseen
 ToggleTabSeen
 client_input_replies
 attach_input_replies
+SidebarActiveMutedConfig
+sidebar_active_muted
+sidebar_active_muted_chip
+toggle_active_muted
+ToggleActiveMuted
+active_muted_hidden
+open_active_header_menu_at
 
 ## 10. Fork smoke tests (run by name in the gate)
 server::headless::tests::tab_geometry_tests::fork_smoke_single_client_resize_reflows_only_the_shown_tab
@@ -4132,10 +4171,13 @@ app::tab_seen::tests::fork_smoke_reply_mode_focus_paths_leave_the_tab_unseen
 app::tab_seen::tests::fork_smoke_reply_marks_the_whole_tab_seen_only_in_reply_mode
 client::shell::endpoint_agent_state::tests::fork_smoke_reply_mode_shows_the_servers_seen_state_and_never_acknowledges_the_surface
 server::headless::tests::agents_model_smoke::fork_smoke_an_enter_in_reply_mode_marks_the_tab_seen_and_reaches_the_client
+client::shell::tests::active_muted::fork_smoke_a_chip_click_hides_muted_tabs_rebuilds_once_and_keeps_the_fold
+client::shell::tests::active_muted::fork_smoke_the_config_starts_hidden_and_the_toggle_is_saved_and_wins_after_a_restart
 
 ## 11. Fork changelog (moved out of docs/next/CHANGELOG.md)
 A user-facing feature or fix that changes what herdr+ offers also updates the showcase page `docs/fork/herdr-plus.html` (self-contained, no network resources, no personal data; mockups follow the current code), in the same change.
 ### Added
+- Muted tabs in the Active block, one click away: while some tab in the tabs sidebar's Active block has its notifications muted, the block's header ends with a chip, the muted mark and how many (`▾ Active  9 󰂛4`). Click it to hide the muted tabs from Active, click again to bring them back; the chip turns the accent colour while they are hidden and keeps counting them, the header count then counts the entries shown, and the header stays even when every active tab is muted. A click elsewhere on the header still folds the block. The same toggle is in the header's right-click menu (**Show muted tabs**) and on the unbound key `toggle_active_muted`. `[ui] sidebar_active_muted = "hide"` starts hidden (default `"show"`); once toggled, the client remembers its choice with its other sidebar state, over the config. The tab list, Pinned and Scheduled are unchanged. The filter runs when the sidebar model rebuilds, not per frame.
 - Read on reply (opt-in, `[ui] mark_seen = "reply"`; the default `"focus"` keeps upstream's behaviour): a finished agent's tab keeps its finished dot when you only pass over it (next/previous tab, a click, a notification jump, the window regaining focus, or it finishing while you are on it). It counts as read once you submit input to it (Enter delivered to one of its panes; typing, pasting and Shift/Alt/Ctrl+Enter do not) or mark it read: the tab menu's **Mark as read** / **Mark as unread** (whichever applies) and the keys `mark_tab_seen`, `mark_tab_unseen` and `toggle_tab_seen` (all unbound; e.g. `toggle_tab_seen = "cmd+enter"`), through the new `tab.set_seen`. Mark as unread only brings the dot back for idle agents. While a tab stays unread, important-tab reminders keep firing for it when it is not focused and autosuspend does not park its agent.
 - Agent count in the sidebar footer: the `tabs` sidebar's status footer (`ui.tab_bar_right`) shows, right-aligned on its bottom row directly above `menu`, how many agents of the shown machine run and how many are suspended (`●9 ◌3`: the running dot green, the suspended icon of `ui.status_indicators` in its status colour, numbers dim; a half only above 0). Running is every agent pane that is not suspended (working, idle, blocked, done, or `unknown` while its state is not read yet, e.g. a launch in progress), so the two halves add up to the agents `agents_list` counts; the coordinator counts like any agent, as there; shells are not agents. It counts every group and fixed row of the machine the sidebar shows, regardless of folds and filters. The count only takes the cells the status text leaves (a 2-cell gap, the 1-cell margin): on a narrow sidebar the suspended half goes first, then the whole count, and the status text never loses a cell. Without status text there is no footer row and no count. The counts come from the client snapshot, tallied once per sidebar model rebuild (`SidebarModel::agent_count`), so a frame does no per-pane work for it.
 - External message sources: a local program that is not a herdr pane (first user: a Slack relay run by launchd) can message agents as itself once you register it in config.toml (`[[messages.sources]] name = "slack-relay"`, `targets = ["lead-3", "role:triage"]`). `herdr message token slack-relay` writes its token file (mode 600, printing only the path); the program runs `herdr message send --as slack-relay --to role:triage "deploy failed"` (text from arguments, `-` or `--text-file`, `--data` quoted as untrusted content, `--quiet`, `--json`, one exit code per error class), `herdr message status` (queued, stored, delivered, expired or failed) and `herdr message notify` (a card labelled with the source). Agents see `herdr+ message <id> from slack-relay (external source, not your user)` and an envelope that says so, never you or a teammate. Delivery is the agents' own (typed in when free, else queued for 2 h; quiet and do not disturb store it), but never urgent, never pasted and never a wake-up: a suspended agent is refused so the program can send a card instead. Calls from inside a herdr pane or under any herdr process are refused, and so is every call herdr cannot trace to the root (macOS and Linux only); any program of yours can read the token, so a source is trusted no more than an agent. 30 messages and cards per 10 minutes per source by default, 16 waiting at once, text 2 KiB and data 4 KiB. New socket methods `messages.send_external`, `messages.status`, `messages.notify_external`.

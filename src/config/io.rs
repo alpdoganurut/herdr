@@ -1030,6 +1030,42 @@ model = "opus"
         assert_eq!(loaded.invalid_sections, vec!["news".to_string()]);
     }
 
+    /// Fork (Active muted): `ui.sidebar_active_muted` reads "show" (the
+    /// default) or "hide"; any other value is a diagnostic and keeps the
+    /// current `[ui]` settings.
+    #[test]
+    fn load_live_config_parses_sidebar_active_muted() {
+        use crate::config::SidebarActiveMutedConfig;
+        let loaded = load_live_config_from_str("[ui]\n").unwrap();
+        assert_eq!(
+            loaded.config.ui.sidebar_active_muted,
+            SidebarActiveMutedConfig::Show
+        );
+        let loaded = load_live_config_from_str("[ui]\nsidebar_active_muted = \"hide\"\n").unwrap();
+        assert_eq!(
+            loaded.config.ui.sidebar_active_muted,
+            SidebarActiveMutedConfig::Hide
+        );
+        assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+        assert!(loaded.invalid_sections.is_empty());
+
+        let loaded = load_live_config_from_str("[ui]\nsidebar_active_muted = \"later\"\n").unwrap();
+        assert_eq!(loaded.invalid_sections, vec!["ui".to_string()]);
+        assert!(
+            loaded
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("unknown variant `later`")
+                    && line.contains("keeping current ui settings")),
+            "{:?}",
+            loaded.diagnostics
+        );
+        assert_eq!(
+            loaded.config.ui.sidebar_active_muted,
+            SidebarActiveMutedConfig::Show
+        );
+    }
+
     #[test]
     fn load_live_config_parses_coordinator_section() {
         let loaded = load_live_config_from_str(

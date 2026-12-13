@@ -15,6 +15,7 @@ Most fork sidebar features need the `tabs` sidebar layout. It is the default; `[
 |---|---|---|---|
 | Tabs sidebar layout (needed by the rows below) | on (`"tabs"`; upstream's default is `"spaces"`) | `[ui] sidebar_layout = "spaces"` | Only under `spaces`, as the one-way hint row in coordinator settings that switches to `tabs` |
 | Active block (blocked, working, finished agents) | on | `[ui] sidebar_active_agents = false` | Yes, indicators |
+| Muted tabs in the Active block | shown | One click on the header's mute chip (`󰂛4`), the header's right-click menu (**Show muted tabs**) or key `toggle_active_muted` (unbound); starting value `[ui] sidebar_active_muted = "hide"` | No; this client remembers the toggle |
 | Pinned block | on | `[ui] sidebar_pinned_agents = false` | Yes, indicators |
 | Scheduled block (tabs with a reminder) | on | `[ui] sidebar_scheduled_agents = false` | Yes, indicators |
 | Suspended-run folding (3+ suspended tabs in a row fold into "N suspended") | on | `[ui] sidebar_collapse_suspended = false` | Yes, indicators ("fold suspended runs") |
@@ -26,6 +27,21 @@ Most fork sidebar features need the `tabs` sidebar layout. It is the default; `[
 | Machine row (with saved SSH machines: the machines at the top of the sidebar) | shown from two machines on | `herdr machine add`, `herdr machine disable`; keys `next_machine` (default `prefix+m`), `previous_machine` (unbound) | n/a |
 
 The search query and recency chip belong to the client only. They are never saved: a restart or a new client lists every tab again.
+
+### Muted tabs in the Active block
+
+A tab whose notifications are muted (tab menu **Mute notifications**, `herdr tab mute`, `agents_mute`) is listed in the Active block like any other by default. While some active tab is muted, the block's header ends with a chip: the muted mark (`ui.tab_agent_glyphs.muted`, default `󰂛`) and how many active tabs are muted, `▾ Active  9 󰂛4`.
+
+| State | Header | Entries |
+|---|---|---|
+| Shown (default) | `▾ Active        9 󰂛4`: the chip dim (`overlay0`); the count counts every entry | Muted tabs listed in their place |
+| Hidden | `▾ Active        5 󰂛4`: the chip in the theme accent, its number the tabs left out; the count counts the entries shown | Muted tabs left out. When every active tab is muted, the header stays (`0 󰂛4`) so the chip can bring them back |
+
+- **Click the chip** to flip between the two; a click elsewhere on the header still folds the block. **Right-click the header** for the same toggle (**Show muted tabs**, ● while shown). **`toggle_active_muted`** (unbound) does it from the keyboard.
+- `[ui] sidebar_active_muted = "show" | "hide"` (default `"show"`) is the starting value. Once you toggle, this client keeps your choice in its sidebar state (next to the folded blocks and the dragged widths, `~/.local/state/herdr/client-shell/*.json`, one file per server) and it wins over the config after a restart or a config reload. It is per client: another client of the same server keeps its own.
+- Folded, the header keeps the chip; its status marks then cover the entries shown.
+- No chip while no active tab is muted. On a narrow sidebar the dim chip drops before it would cut the title; the lit one stays while the title keeps 3 cells (folded, the last status marks give way to it first).
+- Only the Active block filters: the tab list, Pinned and Scheduled always show muted tabs (with the muted mark in the row's gutter).
 
 ### Machine row
 
@@ -369,6 +385,7 @@ Bind a key with `[keys] <action> = "prefix+x"` (the prefix is `ctrl+b`), or seve
 | `sidebar_search` | `prefix+f` | Focuses or leaves the tabs sidebar search field |
 | `next_machine` | `prefix+m` | With saved machines: shows the next connected one (Local counts), wrapping |
 | `previous_machine` | unbound | The same, backward |
+| `toggle_active_muted` | unbound | Tabs layout: shows or hides muted tabs in the Active block (this client; remembered) |
 | `tab_history_back` | `cmd+[`, `alt+,` | Previously focused tab, browser-style |
 | `tab_history_forward` | `cmd+]`, `alt+.` | Forward again after going back |
 | `toggle_info_pane` | unbound | Shows or hides the focused tab's notes pane |

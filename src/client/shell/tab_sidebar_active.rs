@@ -64,9 +64,28 @@ pub(super) fn active_cap(content_height: u16) -> u16 {
 }
 
 /// The rows the block takes (its rule, header, entry lines, `+N more`);
-/// 0 while disabled or empty.
+/// 0 while disabled or empty. Fork (Active muted): while every active tab
+/// is a hidden muted one, the rule and the header stay (2), so the chip
+/// that brings them back stays too.
 pub(super) fn active_block_rows(model: &SidebarModel, view: ActiveView, cap: u16) -> u16 {
+    if model.active.is_empty() {
+        return if view.enabled && hidden_muted(model, view) > 0 {
+            2
+        } else {
+            0
+        };
+    }
     section_rows(model.active.len(), view, cap, EXPANDED_CAP)
+}
+
+/// Fork (Active muted): the muted tabs the block leaves out (0 while they
+/// are shown).
+pub(super) fn hidden_muted(model: &SidebarModel, view: ActiveView) -> u16 {
+    if view.hide_muted {
+        model.active_muted
+    } else {
+        0
+    }
 }
 
 /// The rows a section block takes for `entries` entries at line cap `cap`
@@ -168,7 +187,10 @@ pub(super) fn render_active_block(
     state: &ShellRenderState<'_>,
     hits: &mut ShellHitMap,
 ) {
-    if rect.is_empty() || !view.enabled || model.active.is_empty() {
+    if rect.is_empty()
+        || !view.enabled
+        || (model.active.is_empty() && hidden_muted(model, view) == 0)
+    {
         return;
     }
     let palette = &config.palette;
@@ -176,6 +198,13 @@ pub(super) fn render_active_block(
     let Some((header, lines)) = section_frame(buffer, rect, view.folded, palette) else {
         return;
     };
+    // Fork (Active muted): the muted chip while some active tab is muted,
+    // lit while they are hidden.
+    let chip = (model.active_muted > 0).then(|| HeaderChip {
+        glyph: super::tab_mutes::mute_mark(config).0,
+        count: model.active_muted,
+        lit: view.hide_muted,
+    });
     let right = if view.folded {
         let mut marks = HeaderMarks::default();
         for class in [
@@ -194,17 +223,18 @@ pub(super) fn render_active_block(
     } else {
         HeaderRight::Count(model.active.len())
     };
-    render_section_header(
+    hits.sidebar_active_muted_chip = render_section_header(
         buffer,
         header,
         ACTIVE_TITLE,
         view.folded,
         right,
+        chip,
         matches!(hover, Some(SidebarHover::ActiveHeader)),
         palette,
     );
     hits.sidebar_active_header = header;
-    if lines == 0 {
+    if lines == 0 || model.active.is_empty() {
         return;
     }
     let (shown, overflow) = line_plan(model.active.len(), view.expanded, lines);
@@ -318,18 +348,34 @@ pub(super) fn hover_band(buffer: &mut Buffer, row: Rect, palette: &Palette) {
     );
 }
 
+/// Fork (Active muted): a clickable chip at a section header's right end:
+/// `glyph` and `count`, accent while `lit`, else dim.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HeaderChip<'c> {
+    pub(super) glyph: &'c str,
+    pub(super) count: u16,
+    pub(super) lit: bool,
+}
+
 /// A section header: ` ▾ <title> … <count> ` (open) or
 /// ` ▸ <title> … <count> <marks> ` (folded); the hovered header has the bar
-/// and a brighter title.
+/// and a brighter title. Fork (Active muted): a `chip` ends at `cw - 2`
+/// (where the folded marks end without one), the count and the marks move
+/// left of it with one blank cell between; it is left out when the title
+/// would lose cells to it (a lit chip only below 3 title cells, after the
+/// folded marks gave way from the last). Returns
+/// the drawn chip's rect (empty without one).
+#[allow(clippy::too_many_arguments)] // the header's inputs; a struct would only rename them
 pub(super) fn render_section_header(
     buffer: &mut Buffer,
     row: Rect,
     title: &str,
     folded: bool,
     right: HeaderRight<'_>,
+    chip: Option<HeaderChip<'_>>,
     hovered: bool,
     palette: &Palette,
-) {
+) -> Rect {
     let cw = row.width;
     if hovered {
         put_text(
@@ -352,51 +398,100 @@ pub(super) fn render_section_header(
     );
     // The right side: the entry count (open) or the marks (folded); the
     // title keeps what is left.
-    let count_at = |buffer: &mut Buffer, entries: usize, last: u16| {
-        let mut count = StackStr::<8>::new();
-        let _ = write!(count, "{}", entries.min(9_999_999));
-        let width = display_width(count.as_str());
-        let x = (last + 1).saturating_sub(width);
+    let (marks, entries) = match right {
+        HeaderRight::Marks(marks, entries) => (marks, entries),
+        HeaderRight::Count(entries) => (HeaderMarks::default(), entries),
+    };
+    let mut marks = marks.as_slice();
+    let mut count = StackStr::<8>::new();
+    let _ = write!(count, "{}", entries.min(9_999_999));
+    let count_width = display_width(count.as_str());
+    // (the first mark's x, the count's x) with a chip `chip_width` cells
+    // wide (0: none) ending at cw - 2 and `present` marks.
+    let layout = |chip_width: u16, present: u16| {
+        let (marks_last, count_last) = if chip_width == 0 {
+            // The count's last cell is cw - 4 without marks.
+            (cw.saturating_sub(2), cw.saturating_sub(4))
+        } else {
+            let edge = cw.saturating_sub(1 + chip_width).saturating_sub(2);
+            (edge, edge)
+        };
+        if present == 0 {
+            (0, (count_last + 1).saturating_sub(count_width))
+        } else {
+            // The count, then one blank cell, then the marks.
+            let first = marks_last.saturating_sub(present.saturating_sub(1) * 2);
+            (
+                first,
+                (first.saturating_sub(2) + 1).saturating_sub(count_width),
+            )
+        }
+    };
+    let mut chip_text = StackStr::<24>::new();
+    let mut chip_width = 0;
+    if let Some(chip) = chip {
+        let _ = write!(chip_text, "{}{}", chip.glyph, chip.count.min(999));
+        let width = display_width(chip_text.as_str());
+        let title_width = display_width(title);
+        let need = if chip.lit {
+            title_width.min(3)
+        } else {
+            title_width
+        };
+        // A lit chip (muted tabs hidden) is never silently dropped for the
+        // folded marks: the last marks go first.
+        let mut present = marks.len();
+        loop {
+            let (_, count_x) = layout(width, present as u16);
+            if count_x.saturating_sub(4) >= need && cw > width + 1 {
+                chip_width = width;
+                marks = &marks[..present];
+                break;
+            }
+            if !chip.lit || present == 0 {
+                break;
+            }
+            present -= 1;
+        }
+    }
+    let (first, right_x) = layout(chip_width, marks.len() as u16);
+    let mut x = first;
+    for (glyph, color) in marks {
         put_text(
             buffer,
             row.x + x,
             row.y,
-            width,
-            count.as_str(),
-            Style::default().fg(palette.overlay0),
+            1,
+            glyph,
+            Style::default().fg(*color),
         );
-        x
-    };
-    let right_x = match right {
-        HeaderRight::Marks(marks, entries) => {
-            let marks = marks.as_slice();
-            if marks.is_empty() {
-                // The count's last cell is cw - 4, as when open.
-                count_at(buffer, entries, cw.saturating_sub(4))
+        x += 2;
+    }
+    put_text(
+        buffer,
+        row.x + right_x,
+        row.y,
+        count_width,
+        count.as_str(),
+        Style::default().fg(palette.overlay0),
+    );
+    let mut chip_rect = Rect::default();
+    if let (Some(chip), true) = (chip, chip_width > 0) {
+        let chip_x = cw.saturating_sub(1 + chip_width);
+        put_text(
+            buffer,
+            row.x + chip_x,
+            row.y,
+            chip_width,
+            chip_text.as_str(),
+            Style::default().fg(if chip.lit {
+                palette.accent
             } else {
-                let present = marks.len() as u16;
-                let first = cw
-                    .saturating_sub(2)
-                    .saturating_sub(present.saturating_sub(1) * 2);
-                let mut x = first;
-                for (glyph, color) in marks {
-                    put_text(
-                        buffer,
-                        row.x + x,
-                        row.y,
-                        1,
-                        glyph,
-                        Style::default().fg(*color),
-                    );
-                    x += 2;
-                }
-                // The count, then one blank cell, then the marks.
-                count_at(buffer, entries, first.saturating_sub(2))
-            }
-        }
-        // The count's last cell is cw - 4.
-        HeaderRight::Count(entries) => count_at(buffer, entries, cw.saturating_sub(4)),
-    };
+                palette.overlay0
+            }),
+        );
+        chip_rect = Rect::new(row.x + chip_x, row.y, chip_width, 1);
+    }
     let title_style = Style::default()
         .fg(if hovered {
             palette.text
@@ -412,6 +507,7 @@ pub(super) fn render_section_header(
         title,
         title_style,
     );
+    chip_rect
 }
 
 /// The folded header's mark of a class: its status icon in its colour, the
@@ -856,14 +952,57 @@ impl ClientShellState {
         .map(|(_, tab_id)| tab_id.clone())
     }
 
-    /// A left press on the Active block: the header folds it, the
-    /// overflow row expands or shrinks it, an entry jumps to its tab. Never
-    /// starts a drag. Returns whether the press was the block's.
+    /// Fork (Active muted): whether the Active block leaves muted tabs out:
+    /// this client's choice once toggled, else `ui.sidebar_active_muted`.
+    pub(super) fn active_muted_hidden(&self) -> bool {
+        self.active_muted
+            .unwrap_or(self.config.sidebar_active_muted)
+            == crate::config::SidebarActiveMutedConfig::Hide
+    }
+
+    /// Fork (Active muted): show or hide muted tabs in the Active block (the
+    /// header's chip, its menu, `keys.toggle_active_muted`). This client
+    /// only; remembered with its sidebar state. The model refilters once.
+    pub(super) fn toggle_active_muted(&mut self, outcome: &mut ClientShellInput) {
+        let current = self
+            .active_muted
+            .unwrap_or(self.config.sidebar_active_muted);
+        self.active_muted = Some(current.toggled());
+        self.sidebar_model.mark_dirty();
+        self.persist_chrome_preferences(outcome);
+        outcome.repaint = true;
+    }
+
+    /// Fork (Active muted): a right press on the Active header opens its
+    /// menu (Show muted tabs). Returns whether the press was the header's.
+    pub(super) fn open_active_header_menu_at(&mut self, point: (u16, u16), x: u16, y: u16) -> bool {
+        if !super::contains(self.hits.sidebar_active_header, point) {
+            return false;
+        }
+        self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+            target: ClientContextMenuTarget::ActiveHeader {
+                muted_shown: !self.active_muted_hidden(),
+            },
+            x,
+            y,
+            highlighted: 0,
+        }));
+        true
+    }
+
+    /// A left press on the Active block: the muted chip (fork) shows or
+    /// hides muted tabs, the rest of the header folds it, the overflow row
+    /// expands or shrinks it, an entry jumps to its tab. Never starts a
+    /// drag. Returns whether the press was the block's.
     pub(super) fn sidebar_active_press(
         &mut self,
         point: (u16, u16),
         outcome: &mut ClientShellInput,
     ) -> bool {
+        if super::contains(self.hits.sidebar_active_muted_chip, point) {
+            self.toggle_active_muted(outcome);
+            return true;
+        }
         if super::contains(self.hits.sidebar_active_header, point) {
             self.active_agents_folded = Some(!self.active_agents_folded.unwrap_or(false));
             outcome.repaint = true;
@@ -960,6 +1099,91 @@ mod tests {
         assert_eq!(line_plan(3, true, 3), (3, None));
         assert_eq!(line_plan(3, false, 0), (0, None));
         assert_eq!(line_plan(3, false, 1), (0, Some(3)));
+    }
+
+    /// Fork (Active muted): the header of `width` cells with `entries` and
+    /// a chip of `count` (`lit` or dim), as text, and the chip's rect.
+    fn header_with_chip(
+        width: u16,
+        entries: usize,
+        count: u16,
+        lit: bool,
+        folded: bool,
+    ) -> (String, Rect) {
+        let config = ClientShellConfig::from_config(&crate::config::Config::default());
+        let row = Rect::new(0, 0, width, 1);
+        let mut buffer = Buffer::empty(row);
+        let mut marks = HeaderMarks::default();
+        marks.push("B", Color::Reset);
+        marks.push("D", Color::Reset);
+        let right = if folded {
+            HeaderRight::Marks(marks, entries)
+        } else {
+            HeaderRight::Count(entries)
+        };
+        let chip = HeaderChip {
+            glyph: "M",
+            count,
+            lit,
+        };
+        let rect = render_section_header(
+            &mut buffer,
+            row,
+            ACTIVE_TITLE,
+            folded,
+            right,
+            Some(chip),
+            false,
+            &config.palette,
+        );
+        let text = (0..width)
+            .map(|x| buffer[(x, 0)].symbol().to_string())
+            .collect();
+        (text, rect)
+    }
+
+    #[test]
+    fn the_muted_chip_ends_at_cw_minus_2_with_the_count_left_of_it() {
+        // Open: count, one blank, the chip, then the margin cell.
+        let (text, rect) = header_with_chip(30, 9, 4, false, false);
+        assert_eq!(text, " \u{25BE} Active                9 M4 ");
+        assert_eq!((rect.x, rect.width), (27, 2));
+        let (lit, lit_rect) = header_with_chip(30, 9, 4, true, false);
+        assert_eq!(lit, text, "the same cells lit");
+        assert_eq!(lit_rect, rect);
+        // Folded: count, blank, the marks at stride 2, blank, the chip.
+        let (text, rect) = header_with_chip(30, 9, 12, true, true);
+        assert_eq!(text, " \u{25B8} Active           9 B D M12 ");
+        assert_eq!((rect.x, rect.width), (26, 3));
+    }
+
+    #[test]
+    fn a_narrow_header_drops_the_dim_chip_first_and_keeps_a_lit_one() {
+        // 13 cells: the dim chip would cut the title, so it goes and the
+        // header draws as without one (the title then truncated anyway).
+        let (text, rect) = header_with_chip(13, 9, 4, false, false);
+        assert_eq!(rect, Rect::default());
+        assert_eq!(text, " \u{25BE} Acti\u{2026} 9   ");
+        // Lit (muted tabs hidden), it stays while the title keeps 3 cells.
+        let (text, rect) = header_with_chip(13, 9, 4, true, false);
+        assert_eq!((rect.x, rect.width), (10, 2));
+        assert_eq!(text, " \u{25BE} Act\u{2026} 9 M4 ");
+        // Too narrow even for that: no chip.
+        let (_, rect) = header_with_chip(10, 9, 4, true, false);
+        assert_eq!(rect, Rect::default());
+    }
+
+    #[test]
+    fn a_narrow_folded_header_sheds_marks_before_a_lit_chip() {
+        // 14 cells folded with two marks: the lit chip needs one mark gone.
+        let (text, rect) = header_with_chip(14, 9, 4, true, true);
+        assert_eq!((rect.x, rect.width), (11, 2));
+        assert!(text.ends_with("9 B M4 "), "{text:?}");
+        assert!(text.starts_with(" \u{25B8} Ac"), "{text:?}");
+        // The dim chip goes instead and the marks stay.
+        let (text, rect) = header_with_chip(14, 9, 4, false, true);
+        assert_eq!(rect, Rect::default());
+        assert!(text.ends_with("9 B D "), "{text:?}");
     }
 
     #[test]

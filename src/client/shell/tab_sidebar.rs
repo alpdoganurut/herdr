@@ -228,7 +228,7 @@ pub(super) fn render_tab_sidebar_with(
                 mutes: state.tab_mutes,
                 quiet: state.quiet,
                 fixed_ids: fixed_tab_ids,
-                sections: sidebar_sections(config),
+                sections: sidebar_sections(config, state.active_view),
                 expanded_runs: Some(state.expanded_runs),
                 filter: state.sidebar_filter,
                 now: Some(state.now),
@@ -699,14 +699,19 @@ pub(super) fn render_tab_sidebar_with(
     coordinator_rect
 }
 
-/// The `ui.sidebar_*_agents` toggles as the model's sections.
-pub(super) fn sidebar_sections(config: &ClientShellConfig) -> super::sidebar_model::Sections {
+/// The `ui.sidebar_*_agents` toggles as the model's sections; fork (Active
+/// muted): the Active view's muted filter.
+pub(super) fn sidebar_sections(
+    config: &ClientShellConfig,
+    active: super::sidebar_model::ActiveView,
+) -> super::sidebar_model::Sections {
     super::sidebar_model::Sections {
         active: config.sidebar_active_agents,
         pins: config.sidebar_pinned_agents,
         scheduled: config.sidebar_scheduled_agents,
         suspended_runs: config.sidebar_collapse_suspended,
         context_usage: config.sidebar_context_usage,
+        active_hide_muted: active.hide_muted,
     }
 }
 

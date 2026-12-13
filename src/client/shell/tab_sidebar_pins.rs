@@ -91,6 +91,7 @@ pub(super) fn render_pins_block(
         PINS_TITLE,
         view.folded,
         right,
+        None,
         matches!(hover, Some(SidebarHover::PinsHeader)),
         palette,
     );

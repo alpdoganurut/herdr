@@ -177,6 +177,9 @@ pub(crate) struct ActiveView {
     pub(crate) folded: bool,
     /// Showing more than the cap (`+N more` clicked; client-only).
     pub(crate) expanded: bool,
+    /// Fork (Active muted): muted tabs are left out of the block
+    /// (`ui.sidebar_active_muted` or this client's toggle; Active only).
+    pub(crate) hide_muted: bool,
 }
 
 /// The Pinned and Scheduled blocks' view state (sidebar v3), like Active's.
@@ -193,6 +196,9 @@ pub(crate) struct Sections {
     pub(crate) suspended_runs: bool,
     /// Fork: `ui.sidebar_context_usage`, tabs carry their agents' context use.
     pub(crate) context_usage: bool,
+    /// Fork (Active muted): the Active list leaves muted tabs out
+    /// (`ActiveView::hide_muted`).
+    pub(crate) active_hide_muted: bool,
 }
 
 impl Default for Sections {
@@ -203,6 +209,7 @@ impl Default for Sections {
             scheduled: true,
             suspended_runs: true,
             context_usage: true,
+            active_hide_muted: false,
         }
     }
 }
@@ -364,6 +371,10 @@ pub(crate) struct SidebarModel {
     pub(crate) active_classes: u8,
     /// Some active entry has running subagents.
     pub(crate) any_subagents_active: bool,
+    /// Fork (Active muted): the muted tabs that qualify for the Active
+    /// block, listed in `active` or left out (`Sections::active_hide_muted`);
+    /// the header's chip shows it.
+    pub(crate) active_muted: u16,
     /// Fork (sidebar v3): Pinned entries (indices into `snapshot.tabs`):
     /// pinned list tabs in snapshot order; empty when the block is disabled.
     pub(crate) pins: Vec<u32>,
@@ -421,6 +432,7 @@ impl SidebarModel {
             active: Vec::new(),
             active_classes: 0,
             any_subagents_active: false,
+            active_muted: 0,
             pins: Vec::new(),
             pins_classes: 0,
             scheduled: Vec::new(),
@@ -667,9 +679,12 @@ impl SidebarModel {
         // The Active list: blocked, then live voice, then working together
         // with every tab running subagents (idle or finished), then finished;
         // within a tier the longest in its state first (`active_tier`).
+        // Fork (Active muted): muted tabs are counted, and left out while
+        // hidden (the header's chip counts them).
         self.active.clear();
         self.active_classes = 0;
         self.any_subagents_active = false;
+        self.active_muted = 0;
         if sections.active {
             for (index, (tab, facts)) in snapshot.tabs.iter().zip(&self.tabs).enumerate() {
                 if facts.fixed {
@@ -679,6 +694,12 @@ impl SidebarModel {
                 else {
                     continue;
                 };
+                if facts.muted {
+                    self.active_muted = self.active_muted.saturating_add(1);
+                    if sections.active_hide_muted {
+                        continue;
+                    }
+                }
                 self.active.push(ActiveEntry {
                     tab: index as u32,
                     class,

@@ -44,6 +44,10 @@ pub(crate) struct ClientShellConfig {
     /// the server's seen state (`done` vs `idle`) instead of acknowledging
     /// the agents it puts on screen (endpoint_agent_state.rs).
     pub(super) mark_seen: crate::config::MarkSeenConfig,
+    /// Fork (Active muted): `ui.sidebar_active_muted`, whether the Active
+    /// block lists muted tabs until this client toggles it
+    /// (`ClientShellState::active_muted`).
+    pub(super) sidebar_active_muted: crate::config::SidebarActiveMutedConfig,
     pub(super) tab_agent_glyphs: std::collections::BTreeMap<String, String>,
     pub(super) tab_agent_glyph_colors:
         std::collections::BTreeMap<String, Option<ratatui::style::Color>>,
@@ -280,6 +284,9 @@ pub(super) struct ShellHitMap {
     pub(super) sidebar_scheduled_rows: Vec<(Rect, String)>,
     /// Fork (sidebar v3): the Scheduled `+N more` / `show fewer` row.
     pub(super) sidebar_scheduled_more: Rect,
+    /// Fork (Active muted): the Active header's muted chip (empty while it
+    /// is not drawn).
+    pub(super) sidebar_active_muted_chip: Rect,
 }
 
 #[derive(Clone)]
@@ -869,6 +876,9 @@ pub(super) enum ClientContextMenuAction {
     MarkRead,
     /// Fork (seen on reply), tab menu: "Mark as unread" (`tab.set_seen`).
     MarkUnread,
+    /// Fork (Active muted), Active header menu: show or hide muted tabs in
+    /// the block (client-only).
+    ToggleActiveMuted,
 }
 
 /// The tab menu's swatch row: the tab's color captured when the menu opened
@@ -989,6 +999,9 @@ pub(super) enum ClientContextMenuTarget {
     Coordinator {
         items: Vec<super::coordinator::CoordinatorMenuItem>,
     },
+    /// Fork (Active muted): the tabs sidebar's Active header; `muted_shown`
+    /// is whether the block listed muted tabs when the menu opened.
+    ActiveHeader { muted_shown: bool },
 }
 
 #[derive(Debug)]
@@ -1609,6 +1622,10 @@ pub(crate) struct ClientShellState {
     /// Fork (perf watch): the `[ui] perf_readout` corner readout
     /// (`perf_readout.rs`; client-only).
     pub(super) perf_readout: super::perf_readout::PerfReadoutState,
+    /// Fork (Active muted): this client's show/hide of muted tabs in the
+    /// Active block (`None` until toggled: `ui.sidebar_active_muted`
+    /// applies; persisted).
+    pub(super) active_muted: Option<crate::config::SidebarActiveMutedConfig>,
 }
 
 pub(super) fn product_announcement_state(
@@ -1675,6 +1692,7 @@ impl ClientShellState {
         let browser_dock_percent = preferences.browser_dock_percent;
         let browser_dock_default = config.browser_dock_width;
         let active_agents_folded = preferences.active_agents_folded;
+        let active_muted = preferences.active_muted;
         let pinned_agents_folded = preferences.pinned_agents_folded;
         let scheduled_agents_folded = preferences.scheduled_agents_folded;
         let expanded_runs = preferences.expanded_runs.iter().cloned().collect();
@@ -1851,6 +1869,7 @@ impl ClientShellState {
             tab_history: super::tab_history::TabHistory::default(),
             agent_context: HashMap::new(),
             perf_readout: super::perf_readout::PerfReadoutState::default(),
+            active_muted,
         }
     }
 

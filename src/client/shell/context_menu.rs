@@ -401,6 +401,15 @@ impl ClientContextMenuOverlay {
             ClientContextMenuTarget::Coordinator { items } => {
                 super::coordinator_shell::coordinator_menu_items(items)
             }
+            // Fork (Active muted): one toggle; the dot shows the state when
+            // the menu opened.
+            ClientContextMenuTarget::ActiveHeader { muted_shown } => vec![item(
+                "Show muted tabs",
+                Action::ToggleActiveMuted,
+                if *muted_shown { GLYPH_ON } else { GLYPH_OFF },
+                Section::Lead,
+                Kind::Toggle(*muted_shown),
+            )],
             ClientContextMenuTarget::Pane {
                 source_pane_id,
                 has_manual_label,
@@ -942,6 +951,11 @@ impl ClientShellState {
             }
             ClientContextMenuTarget::Coordinator { .. } => {
                 self.activate_coordinator_context_action(action, outcome)
+            }
+            ClientContextMenuTarget::ActiveHeader { .. } => {
+                if action == ClientContextMenuAction::ToggleActiveMuted {
+                    self.toggle_active_muted(outcome);
+                }
             }
             ClientContextMenuTarget::Tab {
                 team: Some(team), ..

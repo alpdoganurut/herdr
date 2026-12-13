@@ -338,7 +338,7 @@ footer{max-width:1180px;margin:0 auto;padding:2rem 1.25rem 3rem;border-top:1px s
           <div class="hdr"><span><span class="re">◉</span> <span class="t b">endpoint-compat…</span></span><span><span class="ac">T</span>  B <span class="ac">◨</span>  ≡</span></div>
         </div>
         <p>The block after <code>Browser</code> counts the tab's open pages. On a narrow window the row shortens instead of wrapping: the group goes first, then the name, then the view tabs shrink to <code>T</code> <code>B</code>.</p></div>
-      <div class="card"><h3><span class="g">▾</span>Active · Pinned · Scheduled</h3><p><b>Active</b>: blocked, working, subagent-running and just-finished tabs, the ones that need you first. <b>Pinned</b>: tabs you pin from the menu. <b>Scheduled</b>: tabs with a reminder and the time to the next one. Folded blocks still show their count.</p></div>
+      <div class="card"><h3><span class="g">▾</span>Active · Pinned · Scheduled</h3><p><b>Active</b>: blocked, working, subagent-running and just-finished tabs, the ones that need you first. <b>Pinned</b>: tabs you pin from the menu. <b>Scheduled</b>: tabs with a reminder and the time to the next one. Folded blocks still show their count. Muted tabs can leave Active with one click on its header's mute chip, which then counts them in the accent colour.</p></div>
       <div class="card"><h3><span class="g">◌</span>Suspended runs fold</h3><p>Three or more suspended tabs in a row become one <code>◌ N suspended ▸</code> row. Hover lists them. Off in Settings → Indicators (<code>fold suspended runs</code>).</p></div>
       <div class="card"><h3><span class="g">●</span>Agent count</h3><p>The status footer's bottom row, right above <code>menu</code>, counts the shown machine's agents: <code>●9 ◌3</code>, running and suspended, every group included. On a narrow sidebar the count gives way before your status text does.</p></div>
       <div class="card"><h3><span class="g">%</span>Context use</h3><p>Shows when an agent is running out of room: a percentage on the row and in the session header from 75% (yellow, red from 90%).</p></div>
@@ -387,10 +387,10 @@ footer{max-width:1180px;margin:0 auto;padding:2rem 1.25rem 3rem;border-top:1px s
         <tr><td class="m ye">⚭2</td><td>Two subagents still running</td></tr>
         <tr><td class="m ye">84%</td><td>Context window use (red from 90%)</td></tr>
       </table></div>
-      <div class="term solo" style="width:100%" role="img" aria-label="Folded blocks with counts">
-        <div class="bar">folded blocks keep their count</div>
+      <div class="term solo" style="width:100%" role="img" aria-label="Folded blocks with counts; Active hides two muted tabs">
+        <div class="bar">folded blocks keep their count; Active's chip hides muted tabs</div>
         <div class="sb">
-          <div class="r c"><span><span class="o1">▸</span> <span class="s0 b">Active</span>  <span class="o0">3</span> <span class="re">●</span> <span class="ye">●</span></span><span></span></div>
+          <div class="r c"><span><span class="o1">▸</span> <span class="s0 b">Active</span>  <span class="o0">3</span> <span class="re">●</span> <span class="ye">●</span></span><span class="ac"><svg class="ic" viewBox="0 0 16 16" aria-label="muted"><path d="M4 11.5h8l-1.2-1.6V7a2.8 2.8 0 0 0-5.6 0v2.9zM6.8 13.3a1.3 1.3 0 0 0 2.4 0M2.5 2.5l11 11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>2 </span></div>
           <div class="r c"><span><span class="o1">▸</span> <span class="s0 b">Pinned</span>  <span class="o0">2</span> <span class="ye">●</span> <span class="gr">○</span></span><span></span></div>
           <div class="r c"><span><span class="o1">▾</span> <span class="s0 b">Scheduled</span></span><span class="o0">1  </span></div>
           <div class="r c"><span>  <span class="o0">◑</span> <span class="pu">notes</span> <span class="o0">Planni… 1h</span></span><span>in 1h00</span></div>

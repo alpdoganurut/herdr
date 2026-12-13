@@ -132,6 +132,30 @@ impl MarkSeenConfig {
     }
 }
 
+/// Fork (Active muted): `ui.sidebar_active_muted`, whether the "tabs" sidebar's Active block
+/// lists muted tabs (`tab.set_muted`). The starting value: the block header's chip, its menu
+/// and `keys.toggle_active_muted` change it per client (remembered with the client's sidebar
+/// state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarActiveMutedConfig {
+    /// Muted tabs are listed like any other.
+    #[default]
+    Show,
+    /// Muted tabs are left out; the header's chip counts them.
+    Hide,
+}
+
+impl SidebarActiveMutedConfig {
+    /// The other value (the toggle).
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Show => Self::Hide,
+            Self::Hide => Self::Show,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentPanelSortConfig {
@@ -620,6 +644,9 @@ pub struct KeysConfig {
     pub next_machine: BindingConfig,
     /// Show the previous online machine. Unset by default.
     pub previous_machine: BindingConfig,
+    /// Fork (Active muted): show or hide muted tabs in the "tabs" sidebar's Active block
+    /// (this client; remembered). Unset by default.
+    pub toggle_active_muted: BindingConfig,
     /// Enter keyboard copy mode for the focused pane. Default: "prefix+[".
     pub copy_mode: BindingConfig,
     /// Focus the pane to the left. Default: "prefix+h".
@@ -801,6 +828,8 @@ pub(crate) struct KeysConfigOverlay {
     next_machine: Option<BindingConfig>,
     previous_machine: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    toggle_active_muted: Option<BindingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     copy_mode: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     focus_pane_left: Option<BindingConfig>,
@@ -957,6 +986,7 @@ impl<'de> Deserialize<'de> for KeysConfig {
         apply_field!(sidebar_search);
         apply_field!(next_machine);
         apply_field!(previous_machine);
+        apply_field!(toggle_active_muted);
         apply_field!(copy_mode);
         apply_field!(focus_pane_left);
         apply_field!(focus_pane_down);
@@ -1085,6 +1115,7 @@ impl KeysConfig {
         copy_effective_action_field!(sidebar_search, keybinds.sidebar_search);
         copy_effective_action_field!(next_machine, keybinds.next_machine);
         copy_effective_action_field!(previous_machine, keybinds.previous_machine);
+        copy_effective_action_field!(toggle_active_muted, keybinds.toggle_active_muted);
         copy_effective_action_field!(copy_mode, keybinds.copy_mode);
         copy_effective_action_field!(focus_pane_left, keybinds.focus_pane_left);
         copy_effective_action_field!(focus_pane_down, keybinds.focus_pane_down);
@@ -1304,6 +1335,11 @@ pub struct UiConfig {
     /// Enter keypress delivered to one of its panes) or mark it read (tab menu "Mark as read",
     /// keys.mark_tab_seen / keys.toggle_tab_seen). Default: "focus".
     pub mark_seen: MarkSeenConfig,
+    /// Fork (Active muted): whether the "tabs" sidebar's Active block lists muted tabs:
+    /// "show" or "hide" (the header's chip then counts them). The starting value: the
+    /// header's chip, its right-click menu and keys.toggle_active_muted change it for this
+    /// client, which remembers the choice. Default: "show".
+    pub sidebar_active_muted: SidebarActiveMutedConfig,
     /// Terminal width at or below which Herdr uses the mobile single-column layout. Default: 64.
     pub mobile_width_threshold: u16,
     /// Capture mouse input for Herdr's mouse UI. Default: true.
@@ -1539,6 +1575,7 @@ impl Default for KeysConfig {
             sidebar_search: BindingConfig::one("prefix+f"),
             next_machine: BindingConfig::one("prefix+m"),
             previous_machine: BindingConfig::default(),
+            toggle_active_muted: BindingConfig::default(),
             copy_mode: BindingConfig::one("prefix+["),
             focus_pane_left: BindingConfig::one("prefix+h"),
             focus_pane_down: BindingConfig::one("prefix+j"),
@@ -1600,6 +1637,7 @@ impl Default for UiConfig {
             sidebar_collapse_suspended: true,
             sidebar_context_usage: true,
             mark_seen: MarkSeenConfig::Focus,
+            sidebar_active_muted: SidebarActiveMutedConfig::Show,
             mobile_width_threshold: DEFAULT_MOBILE_WIDTH_THRESHOLD,
             mouse_capture: true,
             copy_on_select: true,
