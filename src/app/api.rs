@@ -936,6 +936,9 @@ impl App {
         self.note_agent_times_event(&event.event);
         // Fork: agents' context use follows moves and closes (O(1)).
         self.note_agent_context_event(&event.event);
+        // Fork (timers): agents' schedules follow moves and closes, and an
+        // agent that went away or was suspended takes its own.
+        self.note_agent_timers_event(&event.event);
         // Fork: agent cards follow their pane (O(cards), nothing without cards).
         if matches!(
             event.event,
@@ -1388,6 +1391,9 @@ impl App {
             Method::PaneReportSubagent(params) => {
                 return self.handle_pane_report_subagent(request.id, params)
             }
+            Method::PaneReportTimers(params) => {
+                return self.handle_pane_report_timers(request.id, params)
+            }
             Method::SessionClosedList(_) => return self.handle_session_closed_list(request.id),
             Method::SessionClosedReopen(params) => {
                 return self.handle_session_closed_reopen(request.id, params)
@@ -1618,6 +1624,7 @@ impl App {
                 return self.handle_agents_set_quiet(request.id, params)
             }
             Method::AgentsShow(params) => return self.handle_agents_show(request.id, params),
+            Method::AgentsTimers(params) => return self.handle_agents_timers(request.id, params),
             Method::AgentPrompt(_) => {
                 return responses::encode_error(
                     request.id,
@@ -1687,7 +1694,10 @@ impl App {
                 return self.handle_pane_report_agent(request.id, params);
             }
             Method::PaneReportAgentSession(params) => {
-                return self.handle_pane_report_agent_session(request.id, params);
+                let response = self.handle_pane_report_agent_session(request.id, params);
+                // Fork (timers): a new session has none of the old one's.
+                self.sync_agent_timers();
+                return response;
             }
             Method::PaneReportMetadata(params) => {
                 return self.handle_pane_report_metadata(request.id, params);

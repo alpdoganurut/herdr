@@ -591,6 +591,8 @@ impl HeadlessServer {
         let mut quiet_frame = super::quiet::PassFrame::default();
         // Fork: agents' context use, likewise.
         let mut agent_context_frame = super::agent_context::PassFrame::default();
+        // Fork (timers): agents' schedules and waits, likewise.
+        let mut agent_timers_frame = super::agent_timers::PassFrame::default();
         // Fork: a notes reveal, framed at most once per pass.
         let mut notes_reveal_frame = super::notes_reveal::PassFrame::default();
         // Fork (compact bar): the newest placement action, read once per pass.
@@ -850,6 +852,16 @@ impl HeadlessServer {
                     &mut agent_context_frame,
                 ) {
                     warn!(client_id, err = %err, "failed to send agent context");
+                    broken_clients.push(client_id);
+                    continue;
+                }
+                if let Err(err) = super::agent_timers::sync_client(
+                    &self.app,
+                    &self.client_shell_boot_id,
+                    client,
+                    &mut agent_timers_frame,
+                ) {
+                    warn!(client_id, err = %err, "failed to send agent timers");
                     broken_clients.push(client_id);
                     continue;
                 }

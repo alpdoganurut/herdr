@@ -1073,6 +1073,16 @@ pub struct AppState {
     /// was known, by moves and closes (`endpoint.agent-context.v1`); `0`
     /// until the first value.
     pub(crate) agent_context_view_rev: u64,
+    /// Fork (timers): bumped when an agent's schedules or waits changed and,
+    /// once any was pushed, by moves and closes (`endpoint.agent-timers.v1`);
+    /// `0` until the first change.
+    pub(crate) agent_timers_view_rev: u64,
+    /// Fork (timers): the sum of the terminals' timer generations last seen
+    /// (src/app/agent_timers.rs).
+    pub(crate) agent_timers_generation_sum: u64,
+    /// Fork (timers): when the soonest listed fire passes (the next fires
+    /// are recomputed and pushed then).
+    pub(crate) agent_timers_deadline: Option<std::time::Instant>,
     /// Fork (agents v2): the next look at agents-model closes in flight.
     pub(crate) agents_close_deadline: Option<std::time::Instant>,
     /// Fork (seen on reply): `ui.mark_seen`. In `Reply` mode focusing a tab
@@ -1437,6 +1447,9 @@ impl AppState {
             tab_mutes_view_rev: 0,
             agent_times_view_rev: 0,
             agent_context_view_rev: 0,
+            agent_timers_view_rev: 0,
+            agent_timers_generation_sum: 0,
+            agent_timers_deadline: None,
             agents_close_deadline: None,
             mark_seen: crate::config::MarkSeenConfig::Focus,
         }

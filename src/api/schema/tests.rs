@@ -402,6 +402,8 @@ fn pane_report_subagent_request_round_trips() {
             background_task_ids: None,
             waiting_on: None,
             description: None,
+            crons: None,
+            task_details: None,
         }),
     };
     let json = serde_json::to_value(&report).unwrap();
@@ -478,6 +480,91 @@ fn pane_report_subagent_request_round_trips() {
     assert!(serde_json::to_value(&report).unwrap()["params"]
         .get("waiting_on")
         .is_none());
+}
+
+// Fork (timers): the session crons and task details ride on a snapshot or
+// `tasks`; a request without them (older hooks) leaves both absent.
+#[test]
+fn pane_report_subagent_carries_session_crons_and_task_details() {
+    let snapshot: Request = serde_json::from_str(
+        r#"{"id":"s","method":"pane.report_subagent","params":{"pane_id":"p_1","agent":"claude","event":"snapshot","background_task_ids":["bz9","cron:9d64"],"crons":[{"id":"9d64","schedule":"6 15 * * *","recurring":false,"prompt":"look at lane R","loop":true}],"task_details":[{"id":"bz9","type":"shell","description":"sleep 200","command":"sleep 200"}]}}"#,
+    )
+    .unwrap();
+    let Method::PaneReportSubagent(params) = &snapshot.method else {
+        panic!("{snapshot:?}");
+    };
+    let crons = params.crons.as_deref().unwrap();
+    assert!(crons[0].is_loop);
+    assert_eq!(crons[0].schedule, "6 15 * * *");
+    let details = params.task_details.as_deref().unwrap();
+    assert_eq!(details[0].kind.as_deref(), Some("shell"));
+    let json = serde_json::to_value(&snapshot).unwrap();
+    assert_eq!(json["params"]["crons"][0]["loop"], true);
+    assert_eq!(json["params"]["task_details"][0]["type"], "shell");
+    let plain: Request = serde_json::from_str(
+        r#"{"id":"s","method":"pane.report_subagent","params":{"pane_id":"p_1","agent":"claude","event":"snapshot"}}"#,
+    )
+    .unwrap();
+    let json = serde_json::to_value(&plain).unwrap();
+    assert!(json["params"].get("crons").is_none());
+    assert!(json["params"].get("task_details").is_none());
+}
+
+#[test]
+fn pane_report_timers_and_agents_timers_round_trip() {
+    let created: Request = serde_json::from_str(
+        r#"{"id":"t","method":"pane.report_timers","params":{"pane_id":"p_1","agent":"claude","event":"created","jobs":[{"id":"ca70578d","cron":"*/30 * * * *","human":"Every 30 minutes","prompt":"check","recurring":true,"next_fire_at_ms":1797163911699}]}}"#,
+    )
+    .unwrap();
+    let Method::PaneReportTimers(params) = &created.method else {
+        panic!("{created:?}");
+    };
+    assert_eq!(params.event, TimerReportEvent::Created);
+    assert_eq!(params.jobs[0].next_fire_at_ms, Some(1_797_163_911_699));
+    let wake: Request = serde_json::from_str(
+        r#"{"id":"t","method":"pane.report_timers","params":{"pane_id":"p_1","agent":"claude","event":"wakeup","wake":{"scheduled_for_ms":1797163560000,"reason":"check lane R merge"}}}"#,
+    )
+    .unwrap();
+    let Method::PaneReportTimers(params) = &wake.method else {
+        panic!("{wake:?}");
+    };
+    assert_eq!(
+        params.wake.as_ref().map(|wake| wake.scheduled_for_ms),
+        Some(1_797_163_560_000)
+    );
+    assert_eq!(
+        serde_json::from_value::<Request>(serde_json::to_value(&wake).unwrap()).unwrap(),
+        wake
+    );
+    let all: Request =
+        serde_json::from_str(r#"{"id":"t","method":"agents.timers","params":{}}"#).unwrap();
+    assert!(matches!(
+        &all.method,
+        Method::AgentsTimers(AgentsTimersParams { target: None })
+    ));
+    let result = ResponseResult::AgentTimers {
+        agents: vec![AgentTimersInfo {
+            pane_id: "w1:p1".into(),
+            tab_id: "w1:t1".into(),
+            workspace_id: "w1".into(),
+            name: None,
+            crons: vec![AgentTimerCron {
+                id: Some("ca70578d".into()),
+                kind: AgentTimerKind::Loop,
+                schedule: "*/30 * * * *".into(),
+                human: Some("every 30m".into()),
+                next_fire_at_ms: Some(1),
+                approx: true,
+                prompt: None,
+                reason: None,
+            }],
+            waits: Vec::new(),
+        }],
+    };
+    let json = serde_json::to_value(&result).unwrap();
+    assert_eq!(json["type"], "agent_timers");
+    assert_eq!(json["agents"][0]["crons"][0]["kind"], "loop");
+    assert_eq!(json["agents"][0]["crons"][0]["approx"], true);
 }
 
 #[test]

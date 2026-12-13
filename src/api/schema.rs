@@ -27,6 +27,8 @@ pub mod server;
 pub mod session;
 pub mod tabs;
 pub mod team;
+/// Fork (timers): agents' schedules and waits.
+pub mod timers;
 pub mod workspaces;
 pub mod worktrees;
 
@@ -64,6 +66,11 @@ pub use tabs::*;
 pub use team::{
     TeamActor, TeamContextParams, TeamGetParams, TeamInfo, TeamJoinParams, TeamMakeParams,
     TeamMemberInfo, TeamPaneParams, TeamSetPurposeParams, TeamSetRoleParams, TeamWorkspaceParams,
+};
+pub use timers::{
+    AgentTimerCron, AgentTimerKind, AgentTimerWait, AgentTimersInfo, AgentTimersSummary,
+    AgentsTimersParams, BackgroundTaskReport, PaneReportTimersParams, SessionCronReport,
+    TimerJobReport, TimerReportEvent, TimerWakeReport,
 };
 pub use workspaces::*;
 pub use worktrees::*;
@@ -181,6 +188,8 @@ operations::define_operations! {
     /// Fork (seen on reply): mark a tab's agents read or unread.
     TabSetSeen(TabSetSeenParams) => "tab.set_seen", true, true;
     PaneReportSubagent(PaneReportSubagentParams) => "pane.report_subagent", true, false;
+    /// Fork (timers): a Claude scheduling tool ran (its PostToolUse hook).
+    PaneReportTimers(PaneReportTimersParams) => "pane.report_timers", true, false;
     SessionClosedList(EmptyParams) => "session.closed_list", false, true;
     SessionClosedReopen(ClosedSessionTarget) => "session.closed_reopen", true, true;
     SessionClosedRemove(ClosedSessionTarget) => "session.closed_remove", false, true;
@@ -308,6 +317,10 @@ operations::define_operations! {
     /// (the herdr_agents agents_show tool). The headless server handles it
     /// (src/server/headless/agents_show.rs). Not client-shell.
     AgentsShow(agents_model::AgentsShowParams) => "agents.show", true, false;
+    /// Fork (timers): agents' schedules (crons, loops, wakes) and waits.
+    /// Not client-shell: client shells get the `endpoint.agent-timers.v1`
+    /// push.
+    AgentsTimers(timers::AgentsTimersParams) => "agents.timers", false, false;
     /// Fork (remote browser): the helper on the user's Mac offers its
     /// browser; the connection becomes the link (src/browser/link.rs, on
     /// the connection thread). Not client-shell.

@@ -985,7 +985,11 @@ fn install_claude_writes_hook_and_updates_settings() {
         (!cfg!(windows)).then_some(1)
     );
     assert!(settings["hooks"].get("PermissionRequest").is_none());
-    assert!(settings["hooks"].get("PostToolUse").is_none());
+    // Fork (timers): one PostToolUse entry, the timers action.
+    assert_eq!(
+        settings["hooks"]["PostToolUse"].as_array().map(Vec::len),
+        (!cfg!(windows)).then_some(1)
+    );
     assert!(settings["hooks"].get("PostToolUseFailure").is_none());
     // Fork: the subagent hooks (claude_subagent_hooks), one entry each.
     assert_eq!(
@@ -1080,7 +1084,11 @@ fn install_claude_is_idempotent_for_hook_entries() {
         (!cfg!(windows)).then_some(1)
     );
     assert!(settings["hooks"].get("PermissionRequest").is_none());
-    assert!(settings["hooks"].get("PostToolUse").is_none());
+    // Fork (timers): one PostToolUse entry, the timers action.
+    assert_eq!(
+        settings["hooks"]["PostToolUse"].as_array().map(Vec::len),
+        (!cfg!(windows)).then_some(1)
+    );
     assert!(settings["hooks"].get("PostToolUseFailure").is_none());
     // Fork: the subagent hooks (claude_subagent_hooks), one entry each.
     assert_eq!(

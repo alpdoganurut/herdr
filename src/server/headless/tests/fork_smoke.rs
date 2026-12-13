@@ -747,6 +747,204 @@ async fn claude_subagent_hooks_reach_the_client_shell_snapshot() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Fork (timers): the shipped hook asset's `timers` action (PostToolUse of
+/// Claude's scheduling tools) and the Stop's `session_crons` and
+/// `background_tasks` details, captured from Claude Code 2.1.346 (session
+/// fields dropped, times moved to now): CronCreate's exact next fire,
+/// ScheduleWakeup's reason matched to the `loop` one-shot the Stop lists,
+/// the shell as a wait, and `agents.timers` / the push revision following.
+/// Other tools send nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_timers_hooks_report_schedules_waits_and_exact_fires() {
+    let dir = std::env::temp_dir().join(format!("hfs-timers-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let (mut server, _rx) = server_with_claude(Some(SESSION_ID));
+    let terminal_id = root_terminal_id(&server);
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .set_detected_state(Some(Agent::Claude), AgentState::Working);
+    let pane_id = server
+        .app
+        .public_pane_id(0, root_pane(&server))
+        .expect("public pane id");
+    let now_ms = crate::agent_timers::unix_now_ms();
+    let loop_fire = now_ms + 8 * 60_000 + 11_699;
+    let post = |tool: &str, input: serde_json::Value, response: serde_json::Value| {
+        serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": tool,
+            "tool_input": input,
+            "tool_response": response,
+            "tool_use_id": "toolu_01",
+            "duration_ms": 0,
+        })
+    };
+    let request = run_claude_hook_asset(
+        &dir,
+        &pane_id,
+        "timers",
+        post(
+            "CronCreate",
+            serde_json::json!({"cron": "*/30 * * * *", "prompt": "check build status and post a summary", "recurring": true}),
+            serde_json::json!({
+                "id": "ca70578d", "humanSchedule": "Every 30 minutes", "recurring": true,
+                "durable": false, "nextFireAt": loop_fire as f64 + 0.0325, "maxAgeMs": 2_592_000_000_u64,
+            }),
+        ),
+    );
+    let Method::PaneReportTimers(params) = &request.method else {
+        panic!("unexpected hook request: {request:?}");
+    };
+    assert_eq!(
+        params.jobs[0].next_fire_at_ms,
+        Some(loop_fire),
+        "the float's whole ms"
+    );
+    assert_eq!(
+        params.jobs[0].cron.as_deref(),
+        Some("*/30 * * * *"),
+        "from the input"
+    );
+    let response = api(&mut server, request.method);
+    assert!(response.get("error").is_none(), "{response}");
+    let rev = server.app.state.agent_timers_view_rev;
+    assert!(rev > 0, "clients hear of it");
+
+    let wake_at = now_ms + 20 * 60_000;
+    let request = run_claude_hook_asset(
+        &dir,
+        &pane_id,
+        "timers",
+        post(
+            "ScheduleWakeup",
+            serde_json::json!({"delaySeconds": 1200, "reason": "check lane R merge", "prompt": "look at lane R", "noop": true}),
+            serde_json::json!({"scheduledFor": wake_at, "clampedDelaySeconds": 1200, "wasClamped": false}),
+        ),
+    );
+    api(&mut server, request.method);
+    // Another tool sends nothing.
+    assert!(claude_hook_asset_request(
+        &dir,
+        &pane_id,
+        "timers",
+        post(
+            "Bash",
+            serde_json::json!({"command": "ls"}),
+            serde_json::json!({"stdout": ""})
+        ),
+    )
+    .is_none());
+
+    // The Stop lists the wake's one-shot (local minute) and a shell.
+    let offset = crate::agent_timers::local_offset_secs();
+    let minutes = ((wake_at / 1000) as i64 + offset).rem_euclid(86_400) / 60;
+    let requests = claude_hook_asset_requests(
+        &dir,
+        &pane_id,
+        "stop",
+        serde_json::json!({
+            "hook_event_name": "Stop",
+            "session_id": SESSION_ID,
+            "stop_hook_active": false,
+            "background_tasks": [
+                {"id": "bz9rq9e6t", "type": "shell", "status": "running",
+                 "description": "cargo nextest run lane_r", "command": "cargo nextest run lane_r"},
+            ],
+            "session_crons": [
+                {"id": "ca70578d", "schedule": "*/30 * * * *", "recurring": true,
+                 "prompt": "check build status and post a summary"},
+                {"id": "9d6441d2", "schedule": format!("{} {} * * *", minutes % 60, minutes / 60),
+                 "recurring": false, "prompt": "look at lane R", "loop": true},
+            ],
+        }),
+    );
+    assert_eq!(requests.len(), 2, "the turn's end, then the snapshot");
+    let Method::PaneReportSubagent(params) = &requests[1].method else {
+        panic!("unexpected hook request: {:?}", requests[1]);
+    };
+    assert_eq!(params.crons.as_ref().map(Vec::len), Some(2));
+    assert_eq!(
+        params
+            .task_details
+            .as_ref()
+            .and_then(|details| details[0].kind.as_deref()),
+        Some("shell")
+    );
+    for request in requests {
+        api(&mut server, request.method);
+    }
+    assert!(server.app.state.agent_timers_view_rev > rev);
+
+    let response = api(
+        &mut server,
+        Method::AgentsTimers(crate::api::schema::AgentsTimersParams::default()),
+    );
+    let agent = &response["result"]["agents"][0];
+    assert_eq!(agent["pane_id"], pane_id);
+    assert_eq!(agent["crons"][0]["id"], "ca70578d");
+    assert_eq!(agent["crons"][0]["kind"], "loop");
+    assert_eq!(agent["crons"][0]["next_fire_at_ms"], loop_fire);
+    assert_eq!(agent["crons"][0]["human"], "Every 30 minutes");
+    assert_eq!(agent["crons"][1]["id"], "9d6441d2");
+    assert_eq!(agent["crons"][1]["kind"], "wake");
+    assert_eq!(agent["crons"][1]["reason"], "check lane R merge");
+    assert_eq!(agent["crons"][1]["next_fire_at_ms"], wake_at);
+    assert_eq!(agent["waits"][0]["kind"], "shell");
+    assert_eq!(agent["waits"][0]["description"], "cargo nextest run lane_r");
+    let info = api(
+        &mut server,
+        Method::AgentGet(crate::api::schema::AgentTarget {
+            target: pane_id.clone(),
+        }),
+    );
+    assert_eq!(info["result"]["agent"]["timers"]["loops"], 1);
+    assert_eq!(info["result"]["agent"]["timers"]["wakes"], 1);
+    assert_eq!(info["result"]["agent"]["timers"]["waits"], 1);
+    assert_eq!(
+        info["result"]["agent"]["timers"]["next_fire_at_ms"],
+        loop_fire
+    );
+
+    // CronDelete, then a Stop with nothing left: the agent is gone from the
+    // list.
+    let request = run_claude_hook_asset(
+        &dir,
+        &pane_id,
+        "timers",
+        post(
+            "CronDelete",
+            serde_json::json!({"id": "ca70578d"}),
+            serde_json::json!({"id": "ca70578d"}),
+        ),
+    );
+    api(&mut server, request.method);
+    for request in claude_hook_asset_requests(
+        &dir,
+        &pane_id,
+        "stop",
+        serde_json::json!({
+            "hook_event_name": "Stop", "session_id": SESSION_ID,
+            "background_tasks": [], "session_crons": [],
+        }),
+    ) {
+        api(&mut server, request.method);
+    }
+    let response = api(
+        &mut server,
+        Method::AgentsTimers(crate::api::schema::AgentsTimersParams::default()),
+    );
+    assert_eq!(response["result"]["agents"], serde_json::json!([]));
+
+    shutdown_test_runtimes(&mut server);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A subagent resumed with SendMessage starts a background shell and ends
 /// its turn waiting on it (captured from Claude Code 2.1.337, ids
 /// shortened; the session cron is synthetic): its SubagentStop carries the

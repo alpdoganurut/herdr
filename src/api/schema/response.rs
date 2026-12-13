@@ -622,6 +622,11 @@ pub enum ResponseResult {
         projection_revision: u64,
     },
     Ok {},
+    /// Fork (timers): `agents.timers`, the agents with a schedule or a
+    /// wait (or the one target), in workspace and pane order.
+    AgentTimers {
+        agents: Vec<super::timers::AgentTimersInfo>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

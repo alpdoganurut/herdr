@@ -797,6 +797,17 @@ pub struct PaneReportSubagentParams {
     /// `background_tasks` entry for it), for messages that name it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Fork (timers): `snapshot` and `tasks`: the session's crons (Claude's
+    /// `session_crons`: id, expression, recurring, prompt, loop), replacing
+    /// the pane's list. Absent leaves the list alone; an older server
+    /// ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crons: Option<Vec<super::timers::SessionCronReport>>,
+    /// Fork (timers): `snapshot` and `tasks`: the details (type,
+    /// description, command) of the background tasks
+    /// `background_task_ids` lists. An older server ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_details: Option<Vec<super::timers::BackgroundTaskReport>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

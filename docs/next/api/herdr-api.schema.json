@@ -2894,6 +2894,50 @@
           ],
           "type": "object"
         },
+        "AgentsTimersParams": {
+          "description": "`agents.timers`: one agent's (`target`: a pane id, agent name or other\nagent target), else every agent with a schedule or a wait.",
+          "properties": {
+            "target": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "BackgroundTaskReport": {
+          "description": "One background task's details from a Stop or SubagentStop hook's\n`background_tasks` (`pane.report_subagent` `task_details`): a shell, a\nmonitor, a workflow or another type; subagents are not listed here.",
+          "properties": {
+            "command": {
+              "description": "The command it runs (capped at 200 characters).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "description": "Claude's task type (`shell`, `monitor`, `workflow`, ...).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
         "BrowserBatchStep": {
           "description": "One step of a batch: the operation plus, when it needs one, its tab\n(`use`, `close`, `focus`, or a step meant for another tab).",
           "oneOf": [
@@ -7694,6 +7738,16 @@
                 "null"
               ]
             },
+            "crons": {
+              "description": "Fork (timers): `snapshot` and `tasks`: the session's crons (Claude's\n`session_crons`: id, expression, recurring, prompt, loop), replacing\nthe pane's list. Absent leaves the list alone; an older server\nignores it.",
+              "items": {
+                "$ref": "#/schemas/request/$defs/SessionCronReport"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "description": {
               "description": "Fork: `stop` with waiting tasks: the subagent's description (Claude's\n`background_tasks` entry for it), for messages that name it.",
               "type": [
@@ -7719,6 +7773,16 @@
               },
               "type": "array"
             },
+            "task_details": {
+              "description": "Fork (timers): `snapshot` and `tasks`: the details (type,\ndescription, command) of the background tasks\n`background_task_ids` lists. An older server ignores it.",
+              "items": {
+                "$ref": "#/schemas/request/$defs/BackgroundTaskReport"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "waiting_on": {
               "description": "Fork: `stop`: the in-flight background tasks (from\n`background_task_ids`) this subagent started itself, read from its\ntranscript; while any of them still runs the subagent stays counted\nas waiting on it. Present (possibly empty) when the hook could read\nthe transcript; absent otherwise, and then a `stop` that carries\n`background_task_ids` attributes the tasks it newly lists to this\nsubagent. Absent from hooks before this field; an older server\nignores it.",
               "items": {
@@ -7728,6 +7792,51 @@
                 "array",
                 "null"
               ]
+            }
+          },
+          "required": [
+            "pane_id",
+            "agent",
+            "event"
+          ],
+          "type": "object"
+        },
+        "PaneReportTimersParams": {
+          "description": "`pane.report_timers`: a Claude scheduling tool ran in the pane's agent\n(its PostToolUse hook, Claude integration v18).",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "event": {
+              "$ref": "#/schemas/request/$defs/TimerReportEvent"
+            },
+            "id": {
+              "description": "`deleted`: the job's id.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "jobs": {
+              "description": "`created`: the new job; `listed`: every job.",
+              "items": {
+                "$ref": "#/schemas/request/$defs/TimerJobReport"
+              },
+              "type": "array"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "wake": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/TimerWakeReport"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`wakeup`: the one-shot."
             }
           },
           "required": [
@@ -8589,6 +8698,38 @@
           ],
           "type": "object"
         },
+        "SessionCronReport": {
+          "description": "One session cron from a Stop or SubagentStop hook's `session_crons`\n(`pane.report_subagent` `crons`): CronCreate jobs, `/loop` intervals and\nScheduleWakeup one-shots (`loop: true`).",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "loop": {
+              "description": "Claude's `loop` flag (a ScheduleWakeup one-shot of a self-paced\n`/loop`).",
+              "type": "boolean"
+            },
+            "prompt": {
+              "description": "The prompt it runs (the hook caps it at 200 characters).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "recurring": {
+              "default": false,
+              "type": "boolean"
+            },
+            "schedule": {
+              "default": "",
+              "description": "The cron expression (five fields, the agent's local time).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
         "SourceToken": {
           "description": "The source's token, never printed.",
           "type": "string"
@@ -9416,6 +9557,102 @@
           },
           "required": [
             "workspace_id"
+          ],
+          "type": "object"
+        },
+        "TimerJobReport": {
+          "description": "A cron job from CronCreate's or CronList's tool response.",
+          "properties": {
+            "cron": {
+              "description": "The cron expression (CronCreate's input, CronList's `cron`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "human": {
+              "description": "Claude's `humanSchedule` (\"Every 30 minutes\").",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "next_fire_at_ms": {
+              "description": "Claude's `nextFireAt`, Unix milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "prompt": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "recurring": {
+              "description": "Absent means one-shot (CronList leaves `recurring` out for those).",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "TimerReportEvent": {
+          "description": "What a `pane.report_timers` reports (the tool whose PostToolUse ran).",
+          "oneOf": [
+            {
+              "const": "created",
+              "description": "CronCreate: one job (`jobs[0]`) with its exact next fire.",
+              "type": "string"
+            },
+            {
+              "const": "listed",
+              "description": "CronList: every job of the session, replacing the list.",
+              "type": "string"
+            },
+            {
+              "const": "deleted",
+              "description": "CronDelete: the job `id` is gone.",
+              "type": "string"
+            },
+            {
+              "const": "wakeup",
+              "description": "ScheduleWakeup: a one-shot at `wake.scheduled_for_ms` (Claude names\nno id; herdr matches it to the session cron the next report lists).",
+              "type": "string"
+            }
+          ]
+        },
+        "TimerWakeReport": {
+          "description": "A ScheduleWakeup call: its `scheduledFor` and its input's prompt and\nreason.",
+          "properties": {
+            "prompt": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "scheduled_for_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "scheduled_for_ms"
           ],
           "type": "object"
         },
@@ -11024,6 +11261,23 @@
           "type": "object"
         },
         {
+          "description": "Fork (timers): a Claude scheduling tool ran (its PostToolUse hook).",
+          "properties": {
+            "method": {
+              "const": "pane.report_timers",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneReportTimersParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "method": {
               "const": "session.closed_list",
@@ -12424,6 +12678,23 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/AgentsShowParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Fork (timers): agents' schedules (crons, loops, wakes) and waits.\nNot client-shell: client shells get the `endpoint.agent-timers.v1`\npush.",
+          "properties": {
+            "method": {
+              "const": "agents.timers",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentsTimersParams"
             }
           },
           "required": [
@@ -14133,6 +14404,17 @@
                 "null"
               ]
             },
+            "timers": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentTimersSummary"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fork (timers): how many loops, crons, one-shot wakes and waits the\nagent has, and its soonest fire (details: `agents.timers`). Absent\nwhen it has none or while it is suspended."
+            },
             "title": {
               "type": [
                 "string",
@@ -14473,6 +14755,197 @@
               "type": "string"
             }
           ]
+        },
+        "AgentTimerCron": {
+          "description": "One scheduled entry of an agent.",
+          "properties": {
+            "approx": {
+              "description": "`next_fire_at_ms` was computed from the expression in the server's\nlocal time, not reported by Claude (Claude jitters recurring jobs by\nup to a few minutes). Absent when exact.",
+              "type": "boolean"
+            },
+            "human": {
+              "description": "A readable schedule: Claude's own when it said one, else herdr's\n(\"every 30m\", \"daily 09:00\").",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "description": "Claude's job id; absent for a wake herdr saw scheduled but no list\nhas named yet.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/schemas/success_response/$defs/AgentTimerKind"
+            },
+            "next_fire_at_ms": {
+              "description": "When it fires next, Unix milliseconds; absent when unknown. A\none-shot that is due and has not run yet keeps its past time.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "prompt": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reason": {
+              "description": "ScheduleWakeup's reason.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "schedule": {
+              "default": "",
+              "description": "The cron expression (the agent's local time); empty when unknown.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        "AgentTimerKind": {
+          "description": "A scheduled entry's kind: an interval loop (`/loop 10m`, any every-N\nminutes or hours cron), another recurring cron expression, or a one-shot\nwake (ScheduleWakeup, a one-shot CronCreate).",
+          "oneOf": [
+            {
+              "enum": [
+                "loop",
+                "cron",
+                "wake"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A kind this client does not know.",
+              "type": "string"
+            }
+          ]
+        },
+        "AgentTimerWait": {
+          "description": "One thing an agent waits on: a background task (shell, monitor,\nworkflow, ...) or a subagent waiting on its own background task.",
+          "properties": {
+            "command": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "description": "Claude's task type (`shell`, `monitor`, `workflow`, ...) or\n`subagent`; `task` when Claude named none.",
+              "type": "string"
+            },
+            "since_ms": {
+              "description": "When herdr first saw it, Unix milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "since_ms"
+          ],
+          "type": "object"
+        },
+        "AgentTimersInfo": {
+          "description": "`agents.timers`: one agent's schedules and waits.",
+          "properties": {
+            "crons": {
+              "default": [],
+              "description": "Soonest first; entries without a time last.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/AgentTimerCron"
+              },
+              "type": "array"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "tab_id": {
+              "type": "string"
+            },
+            "waits": {
+              "default": [],
+              "description": "Oldest first.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/AgentTimerWait"
+              },
+              "type": "array"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "tab_id",
+            "workspace_id"
+          ],
+          "type": "object"
+        },
+        "AgentTimersSummary": {
+          "description": "`AgentInfo.timers`: counts and the soonest fire, for lists.",
+          "properties": {
+            "crons": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "loops": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "next_fire_approx": {
+              "type": "boolean"
+            },
+            "next_fire_at_ms": {
+              "description": "The soonest next fire, Unix milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "waits": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "wakes": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
         },
         "AgentTranscriptBackupPass": {
           "description": "A finished native transcript backup pass, as reported by\n`agent.transcripts`.",
@@ -24026,6 +24499,26 @@
               },
               "required": [
                 "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Fork (timers): `agents.timers`, the agents with a schedule or a\nwait (or the one target), in workspace and pane order.",
+              "properties": {
+                "agents": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/AgentTimersInfo"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "agent_timers",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "agents"
               ],
               "type": "object"
             }

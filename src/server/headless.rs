@@ -77,6 +77,9 @@ use crate::server::terminal_attach::paste_payload_for_runtime;
 /// Fork: agents' context use (the `endpoint.agent-context.v1` push).
 pub mod agent_context;
 pub mod agent_notices;
+/// Fork (timers): agents' schedules and waits (the
+/// `endpoint.agent-timers.v1` push).
+pub mod agent_timers;
 /// Fork (sidebar v2): the `endpoint.agent-times.v1` push.
 pub mod agent_times;
 /// Fork (agents show): `agents.show` moves the foreground client shell.
@@ -3586,6 +3589,8 @@ impl HeadlessServer {
         changed |= self.app.handle_codex_session_probe(now);
         // Fork: agents' context use from their session files (off-thread reads).
         changed |= self.app.handle_agent_context_probe(now);
+        // Fork (timers): a listed fire passed: next fires again, pushed.
+        changed |= self.app.handle_agent_timers_deadline(now);
         // fork (stall attribution)
         crate::perf::server::scheduled(crate::perf::step::ScheduledTask::AgentHandoff);
         // Fork: handoff, then compact, runs (about once a second while one is on).

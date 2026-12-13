@@ -48,6 +48,7 @@ fn client_shell_projection(
             // change's projection; it is not part of the pair.
             if kind != crate::server::headless::agent_times::AGENT_TIMES_KIND
                 && kind != crate::server::headless::agent_context::AGENT_CONTEXT_KIND
+                && kind != crate::server::headless::agent_timers::AGENT_TIMERS_KIND
             {
                 break (kind, data);
             }

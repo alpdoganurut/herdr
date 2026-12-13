@@ -13,7 +13,7 @@ trap 'rm -f "$hook_input_file"' EXIT HUP INT TERM
 cat >"$hook_input_file" 2>/dev/null || true
 
 case "$action" in
-  session|subagent|stop|turn|precompact|browser) ;;
+  session|subagent|stop|turn|precompact|browser|timers) ;;
   *) exit 0 ;;
 esac
 
@@ -434,11 +434,108 @@ if action == "precompact":
         report_compact("pre")
     raise SystemExit(0)
 
+
+# Text for herdr: a non-empty string cut to `limit` characters, else None.
+def capped(value, limit):
+    if isinstance(value, str) and value.strip():
+        return value[:limit]
+    return None
+
+
+# Unix milliseconds from Claude's times (floats with a fraction for
+# jittered jobs); None for anything else.
+def unix_ms(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return None
+    return int(value)
+
+
+# A CronCreate or CronList job for pane.report_timers; the tool input fills
+# what CronCreate's response leaves out (its expression and prompt).
+def timer_job(entry, tool_input=None):
+    tool_input = tool_input if isinstance(tool_input, dict) else {}
+    job_id = entry.get("id")
+    if not isinstance(job_id, str) or not job_id:
+        return None
+    job = {"id": job_id[:128]}
+    cron = capped(entry.get("cron"), 64) or capped(tool_input.get("cron"), 64)
+    if cron:
+        job["cron"] = cron
+    human = capped(entry.get("humanSchedule"), 64)
+    if human:
+        job["human"] = human
+    prompt = capped(entry.get("prompt"), 200) or capped(tool_input.get("prompt"), 200)
+    if prompt:
+        job["prompt"] = prompt
+    recurring = entry.get("recurring")
+    if recurring is None:
+        recurring = tool_input.get("recurring")
+    if recurring is True:
+        job["recurring"] = True
+    next_fire = unix_ms(entry.get("nextFireAt"))
+    if next_fire:
+        job["next_fire_at_ms"] = next_fire
+    return job
+
+
+# Claude's scheduling tools ran (PostToolUse of CronCreate, CronList,
+# CronDelete, ScheduleWakeup): their exact next fire times, which the Stop
+# hook's session_crons lack, for herdr's Timers (pane.report_timers, Claude
+# integration v18). ScheduleWakeup names no id: herdr matches it to the
+# one-shot the next list names. A server without the method answers with an
+# error, which is ignored.
+if action == "timers":
+    tool_name = hook_input.get("tool_name")
+    tool_input = hook_input.get("tool_input")
+    tool_input = tool_input if isinstance(tool_input, dict) else {}
+    response = hook_input.get("tool_response")
+    if hook_event_name != "PostToolUse" or not isinstance(response, dict):
+        raise SystemExit(0)
+    params = {"pane_id": pane_id, "agent": "claude"}
+    if tool_name == "CronCreate":
+        job = timer_job(response, tool_input)
+        if job is None:
+            raise SystemExit(0)
+        params["event"] = "created"
+        params["jobs"] = [job]
+    elif tool_name == "CronList":
+        jobs = response.get("jobs")
+        if not isinstance(jobs, list):
+            raise SystemExit(0)
+        params["event"] = "listed"
+        params["jobs"] = [
+            job for job in (timer_job(entry) for entry in jobs if isinstance(entry, dict))
+            if job is not None
+        ][:64]
+    elif tool_name == "CronDelete":
+        job_id = response.get("id") or tool_input.get("id")
+        if not isinstance(job_id, str) or not job_id:
+            raise SystemExit(0)
+        params["event"] = "deleted"
+        params["id"] = job_id[:128]
+    elif tool_name == "ScheduleWakeup":
+        scheduled_for = unix_ms(response.get("scheduledFor"))
+        if not scheduled_for:
+            raise SystemExit(0)
+        wake = {"scheduled_for_ms": scheduled_for}
+        for key in ("prompt", "reason"):
+            value = capped(tool_input.get(key), 200)
+            if value:
+                wake[key] = value
+        params["event"] = "wakeup"
+        params["wake"] = wake
+    else:
+        raise SystemExit(0)
+    send({"id": request_id, "method": "pane.report_timers", "params": params})
+    raise SystemExit(0)
+
 # Claude's in-flight background work from a Stop or SubagentStop hook input
 # (`background_tasks`, `session_crons`; the whole session's either way):
 # the subagent ids (entries of type "subagent" with an agent_type) and
 # every other entry and session cron as background task ids (`cron:<id>`
-# for a cron). None without `background_tasks` (an older Claude Code).
+# for a cron), then (timers) the session crons' details (None without
+# `session_crons`) and the other entries' details. None without
+# `background_tasks` (an older Claude Code).
 # Claude lists only backgrounded work: a subagent waiting on its own
 # background work is not listed (Claude marks it completed), its shells,
 # monitors and workflows are; its SubagentStop says which are its own
@@ -449,6 +546,7 @@ def background_work():
         return None
     subagent_ids = []
     background_task_ids = []
+    task_details = []
     for task in background_tasks:
         if not isinstance(task, dict):
             continue
@@ -458,20 +556,42 @@ def background_work():
         if task.get("type") != "subagent":
             if len(background_task_ids) < 64:
                 background_task_ids.append(task_id[:128])
+                detail = {"id": task_id[:128]}
+                for key, limit in (("type", 32), ("description", 120), ("command", 200)):
+                    value = capped(task.get(key), limit)
+                    if value:
+                        detail[key] = value
+                task_details.append(detail)
             continue
         agent_type = task.get("agent_type")
         if isinstance(agent_type, str) and agent_type and len(subagent_ids) < 64:
             subagent_ids.append(task_id)
     session_crons = hook_input.get("session_crons")
+    crons = None
     if isinstance(session_crons, list):
+        crons = []
         for cron in session_crons:
             cron_id = cron.get("id") if isinstance(cron, dict) else None
             if isinstance(cron_id, str) and cron_id and len(background_task_ids) < 64:
                 background_task_ids.append(("cron:" + cron_id)[:128])
-    return subagent_ids, background_task_ids
+                entry = {
+                    "id": cron_id[:128],
+                    "schedule": capped(cron.get("schedule"), 64) or "",
+                    "recurring": cron.get("recurring") is True,
+                }
+                prompt = capped(cron.get("prompt"), 200)
+                if prompt:
+                    entry["prompt"] = prompt
+                if cron.get("loop") is True:
+                    entry["loop"] = True
+                crons.append(entry)
+    return subagent_ids, background_task_ids, crons, task_details
 
 
-def send_snapshot(subagent_ids, background_task_ids, event="snapshot"):
+# Fork (timers): a snapshot or `tasks` also carries the session crons
+# (`crons`, replacing herdr's list; left out without session_crons) and the
+# background tasks' details (`task_details`). An older server ignores both.
+def send_snapshot(subagent_ids, background_task_ids, crons=None, task_details=None, event="snapshot"):
     params = {
         "pane_id": pane_id,
         "agent": "claude",
@@ -481,6 +601,10 @@ def send_snapshot(subagent_ids, background_task_ids, event="snapshot"):
         params["subagent_ids"] = subagent_ids
     if background_task_ids:
         params["background_task_ids"] = background_task_ids
+    if crons is not None:
+        params["crons"] = crons
+    if task_details:
+        params["task_details"] = task_details
     send({
         "id": request_id,
         "method": "pane.report_subagent",

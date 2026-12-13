@@ -350,6 +350,11 @@ pub struct AgentInfo {
     /// it. Absent for a local agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_agent: Option<AgentRemoteInfo>,
+    /// Fork (timers): how many loops, crons, one-shot wakes and waits the
+    /// agent has, and its soonest fire (details: `agents.timers`). Absent
+    /// when it has none or while it is suspended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timers: Option<super::timers::AgentTimersSummary>,
     /// The current idle transition completed work, independently of who has viewed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_seq: Option<u64>,

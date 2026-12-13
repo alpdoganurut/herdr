@@ -449,6 +449,10 @@ pub struct TerminalState {
     /// lists none of its tasks, or with a start or stop of the subagent.
     /// Runtime only, with the lifecycle of `background_tasks`.
     waiting_subagents: HashMap<String, WaitingSubagent>,
+    /// Fork (timers): the agent's session crons, pending wakes and the
+    /// details of its background tasks (src/agent_timers.rs). Runtime only,
+    /// with the lifecycle of `background_tasks`.
+    agent_timers: crate::agent_timers::AgentTimers,
     /// Fork: the agent's voice mode as its screen shows it (detection
     /// signal `voice`). Runtime only, never persisted; set by the detector,
     /// `Off` when the pane has no agent. Holds automatic typing while on.
@@ -571,6 +575,7 @@ impl TerminalState {
             active_subagents: std::collections::HashSet::new(),
             background_tasks: std::collections::HashSet::new(),
             waiting_subagents: HashMap::new(),
+            agent_timers: crate::agent_timers::AgentTimers::default(),
             agent_voice: crate::detect::AgentVoice::Off,
             subagent_snapshot_seen: false,
             subagent_session: None,
@@ -3689,6 +3694,8 @@ pub enum SubagentReport<'a> {
 struct WaitingSubagent {
     tasks: Vec<String>,
     description: Option<String>,
+    /// Fork (timers): when herdr first saw it waiting, Unix milliseconds.
+    since_ms: u64,
 }
 
 /// Longest subagent description kept for messages.
@@ -3759,6 +3766,9 @@ impl TerminalState {
             self.revision = self.revision.saturating_add(1);
             self.note_subagent_session(was_empty);
         }
+        if was_waiting {
+            self.note_agent_timers_changed();
+        }
         changed
     }
 
@@ -3826,6 +3836,11 @@ impl TerminalState {
                     .map(str::trim)
                     .filter(|text| !text.is_empty())
                     .map(|text| text.chars().take(WAITING_DESCRIPTION_MAX_CHARS).collect()),
+                // Fork (timers): a wait that goes on keeps its first sighting.
+                since_ms: self
+                    .waiting_subagents
+                    .get(subagent_id)
+                    .map_or_else(crate::agent_timers::unix_now_ms, |waiting| waiting.since_ms),
             };
             changed |= self
                 .waiting_subagents
@@ -3835,6 +3850,7 @@ impl TerminalState {
         if changed {
             self.revision = self.revision.saturating_add(1);
             self.note_subagent_session(was_empty);
+            self.note_agent_timers_changed();
         }
         changed
     }
@@ -3851,6 +3867,7 @@ impl TerminalState {
         }
         self.revision = self.revision.saturating_add(1);
         self.note_subagent_session(false);
+        self.note_agent_timers_changed();
         true
     }
 
@@ -3924,8 +3941,12 @@ impl TerminalState {
         }
         self.background_tasks = next;
         self.revision = self.revision.saturating_add(1);
+        // Fork (timers): the tasks' details and first sightings follow.
+        self.agent_timers
+            .sync_task_ids(&self.background_tasks, crate::agent_timers::unix_now_ms());
         // Fork: a waiting subagent whose tasks all ended is gone.
         self.prune_waiting_subagents();
+        self.note_agent_timers_changed();
         true
     }
 
@@ -3982,14 +4003,22 @@ impl TerminalState {
     }
 
     fn clear_subagents(&mut self) {
+        let mut timers_changed = false;
         if !self.waiting_subagents.is_empty() {
             self.waiting_subagents.clear();
             self.revision = self.revision.saturating_add(1);
+            timers_changed = true;
         }
         self.clear_subagent_set();
         if !self.background_tasks.is_empty() {
             self.background_tasks.clear();
             self.revision = self.revision.saturating_add(1);
+            timers_changed = true;
+        }
+        // Fork (timers): the agent's schedules and wait details go with it.
+        timers_changed |= self.agent_timers.clear();
+        if timers_changed {
+            self.note_agent_timers_changed();
         }
     }
 
@@ -4001,6 +4030,114 @@ impl TerminalState {
             self.revision = self.revision.saturating_add(1);
         }
         self.note_subagent_session(false);
+    }
+
+    /// Fork (timers): the counts of the summary follow a change, and the
+    /// generation moves (the app pushes on a new generation sum).
+    fn note_agent_timers_changed(&mut self) {
+        let (loops, crons, wakes) = self.agent_timers.kind_counts();
+        let waits = self
+            .background_tasks
+            .iter()
+            .filter(|id| !id.starts_with("cron:"))
+            .count()
+            + self.waiting_subagents.len();
+        let has_schedules = self.agent_timers.has_schedules();
+        let summary = &mut self.agent_timers.summary;
+        summary.loops = loops;
+        summary.crons = crons;
+        summary.wakes = wakes;
+        summary.waits = u32::try_from(waits).unwrap_or(u32::MAX);
+        if !has_schedules {
+            summary.next_fire_at_ms = None;
+            summary.next_fire_approx = false;
+        }
+        self.agent_timers.touch();
+    }
+
+    /// Fork (timers): changes with every change to the agent's timers (a
+    /// clear included).
+    pub fn agent_timers_generation(&self) -> u64 {
+        self.agent_timers.generation()
+    }
+
+    /// Fork (timers): `AgentInfo.timers`; `None` without any or while
+    /// suspended. The soonest fire is as of the app's last refresh.
+    pub fn agent_timers_summary(&self) -> Option<crate::api::schema::AgentTimersSummary> {
+        if self.suspended_agent.is_some() {
+            return None;
+        }
+        let summary = self.agent_timers.summary;
+        (!summary.is_empty()).then_some(summary)
+    }
+
+    /// Fork (timers): apply a change to the agent's schedules or task
+    /// details; returns whether anything changed.
+    pub fn update_agent_timers(
+        &mut self,
+        change: impl FnOnce(&mut crate::agent_timers::AgentTimers) -> bool,
+    ) -> bool {
+        let changed = change(&mut self.agent_timers);
+        if changed {
+            self.revision = self.revision.saturating_add(1);
+            self.note_agent_timers_changed();
+        }
+        changed
+    }
+
+    /// Fork (timers): recompute the next fires at `now_ms`; returns the
+    /// soonest one ahead.
+    pub fn refresh_agent_timers(&mut self, now_ms: u64, offset_secs: i64) -> Option<u64> {
+        if !self.agent_timers.has_schedules() {
+            return None;
+        }
+        self.agent_timers.refresh(now_ms, offset_secs)
+    }
+
+    /// Fork (timers): the agent's schedules, soonest first (as of the last
+    /// refresh); empty while suspended.
+    pub fn agent_timer_crons(&self) -> Vec<crate::api::schema::AgentTimerCron> {
+        if self.suspended_agent.is_some() {
+            return Vec::new();
+        }
+        self.agent_timers.crons_view()
+    }
+
+    /// Fork (timers): what the agent waits on, oldest first: its background
+    /// tasks (session crons aside) and its subagents waiting on their own;
+    /// empty while suspended.
+    pub fn agent_timer_waits(&self) -> Vec<crate::api::schema::AgentTimerWait> {
+        if self.suspended_agent.is_some() {
+            return Vec::new();
+        }
+        let mut waits: Vec<crate::api::schema::AgentTimerWait> = self
+            .background_tasks
+            .iter()
+            .filter(|id| !id.starts_with("cron:"))
+            .map(|id| {
+                let task = self.agent_timers.task(id);
+                crate::api::schema::AgentTimerWait {
+                    id: id.clone(),
+                    kind: task
+                        .and_then(|task| task.kind.clone())
+                        .unwrap_or_else(|| "task".into()),
+                    description: task.and_then(|task| task.description.clone()),
+                    command: task.and_then(|task| task.command.clone()),
+                    since_ms: task.map_or(0, |task| task.since_ms),
+                }
+            })
+            .chain(self.waiting_subagents.iter().map(|(id, waiting)| {
+                crate::api::schema::AgentTimerWait {
+                    id: id.clone(),
+                    kind: "subagent".into(),
+                    description: waiting.description.clone(),
+                    command: None,
+                    since_ms: waiting.since_ms,
+                }
+            }))
+            .collect();
+        waits.sort_by(|left, right| (left.since_ms, &left.id).cmp(&(right.since_ms, &right.id)));
+        waits
     }
 }
 

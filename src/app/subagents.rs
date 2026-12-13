@@ -114,18 +114,32 @@ impl App {
             }
             SubagentEvent::Tasks => SubagentReport::Tasks(task_ids.unwrap_or_default()),
         };
+        // Fork (timers): the session's crons and the tasks' details ride on
+        // the snapshot and `tasks` reports (Claude integration v18).
+        let crons = params.crons.as_deref();
+        let details = params.task_details.as_deref();
+        let offset = crons.map(|_| crate::agent_timers::local_offset_secs());
         let update = self.state.update_terminal_state(pane_id, |terminal| {
             // A late report from an agent the pane no longer runs is dropped.
             if terminal.effective_known_agent() != Some(agent) {
                 return None;
             }
-            terminal.report_subagents_with_mutation(report)
+            let mutation = terminal.report_subagents_with_mutation(report);
+            if let (Some(crons), Some(offset)) = (crons, offset) {
+                terminal.update_agent_timers(|timers| timers.replace_crons(crons, offset));
+            }
+            if let Some(details) = details {
+                terminal.update_agent_timers(|timers| timers.apply_task_details(details));
+            }
+            mutation
         });
         if let Some(update) = update {
             self.refresh_new_herdr_toast_context_for_update(&update, &previous_toast);
             self.emit_pane_state_update(&update);
         }
         self.sync_toast_deadline(previous_toast);
+        // Fork (timers): clients hear of changed schedules or waits.
+        self.sync_agent_timers();
         encode_success(id, ResponseResult::Ok {})
     }
 }
@@ -178,6 +192,8 @@ mod tests {
                 background_task_ids: None,
                 waiting_on: None,
                 description: None,
+                crons: None,
+                task_details: None,
             }),
         })
     }
@@ -196,6 +212,8 @@ mod tests {
                 background_task_ids: None,
                 waiting_on: None,
                 description: None,
+                crons: None,
+                task_details: None,
             }),
         })
     }
@@ -214,6 +232,8 @@ mod tests {
                 background_task_ids: Some(tasks.iter().map(|id| id.to_string()).collect()),
                 waiting_on: None,
                 description: None,
+                crons: None,
+                task_details: None,
             }),
         })
     }
@@ -232,6 +252,8 @@ mod tests {
                 background_task_ids: Some(tasks.iter().map(|id| id.to_string()).collect()),
                 waiting_on: None,
                 description: None,
+                crons: None,
+                task_details: None,
             }),
         })
     }
@@ -303,6 +325,8 @@ mod tests {
                 background_task_ids: Some(tasks.iter().map(|id| id.to_string()).collect()),
                 waiting_on: waiting_on.map(|ids| ids.iter().map(|id| id.to_string()).collect()),
                 description: Some(format!("lane {subagent_id}")),
+                crons: None,
+                task_details: None,
             }),
         })
     }
@@ -440,6 +464,8 @@ mod tests {
                 background_task_ids: None,
                 waiting_on: Some(Vec::new()),
                 description: None,
+                crons: None,
+                task_details: None,
             }),
         });
         assert!(!response.contains("error"), "{response}");
@@ -915,6 +941,8 @@ mod tests {
                 background_task_ids: None,
                 waiting_on: None,
                 description: None,
+                crons: None,
+                task_details: None,
             }),
         });
         assert!(!response.contains("error"), "{response}");

@@ -59,6 +59,9 @@ pub(crate) mod agent_handoff;
 /// Fork (suspended history): an agent's last conversation from its native
 /// transcript (`agent.history`).
 pub(crate) mod agent_history;
+/// Fork (timers): agents' schedules and waits (`pane.report_timers`,
+/// `agents.timers`, `endpoint.agent-timers.v1`).
+pub(crate) mod agent_timers;
 /// Fork (sidebar v2): when each agent entered its state (`endpoint.agent-times.v1`).
 pub(crate) mod agent_times;
 mod creation;
@@ -743,6 +746,9 @@ impl App {
             tab_mutes_view_rev: 0,
             agent_times_view_rev: 0,
             agent_context_view_rev: 0,
+            agent_timers_view_rev: 0,
+            agent_timers_generation_sum: 0,
+            agent_timers_deadline: None,
             agents_close_deadline: None,
             mark_seen: config.ui.mark_seen,
         };

@@ -8,7 +8,9 @@
 //! subagent events, `stop` for the main agent's Stop, which reports the
 //! turn's end and whose `background_tasks` snapshot the running set, `turn`
 //! for UserPromptSubmit, a turn's start, `browser` for PreToolUse, the
-//! browser steering, with [`BROWSER_STEER_MATCHER`]), `uninstall` removes
+//! browser steering, with [`BROWSER_STEER_MATCHER`], `timers` for
+//! PostToolUse of Claude's scheduling tools, with [`TIMERS_MATCHER`]),
+//! `uninstall` removes
 //! the asset's commands for those actions again. User hooks and formatting outside
 //! the touched arrays are kept; the result is re-parsed and must equal the
 //! intended settings value, as the upstream edit does.
@@ -29,9 +31,13 @@ use super::config_edit::{hook_command_variants, is_matching_command_hook};
 pub(crate) const BROWSER_STEER_MATCHER: &str =
     "^(WebFetch|Bash|mcp__.*(playwright|puppeteer|chrome|browsermcp|browserbase|browser-use|browser_use).*)$";
 
+/// Fork (timers): the tools whose PostToolUse reports exact next fire
+/// times (`pane.report_timers`).
+pub(crate) const TIMERS_MATCHER: &str = "^(CronCreate|CronList|CronDelete|ScheduleWakeup)$";
+
 /// The hook events the fork adds, each with the asset action it runs and
 /// its matcher.
-pub(crate) const SUBAGENT_HOOKS: [(&str, &str, Option<&str>); 6] = [
+pub(crate) const SUBAGENT_HOOKS: [(&str, &str, Option<&str>); 7] = [
     ("SubagentStart", "subagent", None),
     ("SubagentStop", "subagent", None),
     ("Stop", "stop", None),
@@ -45,6 +51,9 @@ pub(crate) const SUBAGENT_HOOKS: [(&str, &str, Option<&str>); 6] = [
     // another browser or another browser MCP is denied once with what to
     // use instead (Claude integration v17).
     ("PreToolUse", "browser", Some(BROWSER_STEER_MATCHER)),
+    // Timers: Claude's scheduling tools ran; their responses carry the
+    // exact next fire times (Claude integration v18).
+    ("PostToolUse", "timers", Some(TIMERS_MATCHER)),
 ];
 const SUBAGENT_HOOK_TIMEOUT: u64 = 10;
 
@@ -397,6 +406,18 @@ mod tests {
             settings["hooks"]["PreToolUse"][0]["matcher"],
             BROWSER_STEER_MATCHER
         );
+        // Fork (timers): PostToolUse runs the timers action for Claude's
+        // scheduling tools only.
+        let timers = hook_command(hook_path, Some("timers"));
+        assert_eq!(
+            subagent_commands(&settings, "PostToolUse"),
+            std::slice::from_ref(&timers)
+        );
+        assert!(timers.ends_with(" timers"), "{timers}");
+        assert_eq!(
+            settings["hooks"]["PostToolUse"][0]["matcher"],
+            TIMERS_MATCHER
+        );
         assert!(subagent.ends_with(" subagent"), "{subagent}");
         assert!(stop.ends_with(" stop"), "{stop}");
         assert!(installed.contains("\"permissions\": {\"allow\": [\"Read\"]}"));
@@ -414,6 +435,7 @@ mod tests {
         assert!(settings["hooks"].get("UserPromptSubmit").is_none());
         assert!(settings["hooks"].get("PreCompact").is_none());
         assert!(settings["hooks"].get("PreToolUse").is_none());
+        assert!(settings["hooks"].get("PostToolUse").is_none());
         assert_eq!(subagent_commands(&settings, "SubagentStop"), ["echo keep"]);
         assert_eq!(
             subagent_commands(&settings, "Stop"),

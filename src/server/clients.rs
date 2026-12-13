@@ -206,6 +206,9 @@ pub(crate) struct ClientConnection {
     /// Fork: the agent-context view revision last sent
     /// (`endpoint.agent-context.v1`); `None` until the first payload.
     pub(crate) shell_agent_context_sent: Option<u64>,
+    /// Fork (timers): the agent-timers view revision last sent
+    /// (`endpoint.agent-timers.v1`); `None` until the first payload.
+    pub(crate) shell_agent_timers_sent: Option<u64>,
     /// Fork: the notes reveal revision last sent or, from the first render
     /// pass, the one current then (`endpoint.notes-reveal.v1`); `None`
     /// before it.
@@ -294,6 +297,7 @@ impl ClientConnection {
             shell_tab_mutes_sent: None,
             shell_quiet_sent: None,
             shell_agent_context_sent: None,
+            shell_agent_timers_sent: None,
             shell_notes_reveal_sent: None,
             shell_placement_action_sent: None,
             shell_view_cycle_sent: None,

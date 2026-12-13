@@ -16,6 +16,8 @@ mod agent_handoff;
 mod agent_history;
 mod agent_resume;
 mod agent_session_chain;
+/// Fork (timers): agents' schedules and waits (cron next fires, per-agent state).
+mod agent_timers;
 mod agent_view_eval;
 mod agent_wrap;
 mod agents_model;

@@ -229,6 +229,7 @@ mod tests {
             "tab.set_dnd",
             "tab.set_seen",
             "pane.report_subagent",
+            "pane.report_timers",
             "session.closed_reopen",
             "news.run",
             "news.open",

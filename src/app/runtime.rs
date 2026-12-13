@@ -175,6 +175,8 @@ impl App {
             self.agent_transcript_backup_deadline,
             self.next_codex_session_probe_deadline(),
             self.next_agent_context_probe_deadline(),
+            // Fork (timers): the soonest listed fire passes.
+            self.state.agent_timers_deadline,
             self.next_agent_handoff_deadline(),
             self.next_agent_autosuspend_deadline(),
             self.next_terminal_release_deadline(),

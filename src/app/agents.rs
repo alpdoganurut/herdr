@@ -457,6 +457,7 @@ impl App {
             remote_agent: terminal
                 .agent_remote()
                 .map(crate::api::schema::AgentRemoteInfo::from_origin),
+            timers: terminal.agent_timers_summary(),
             completion_seq: terminal.last_agent_completion_seq,
             cwd: pane.cwd,
             foreground_cwd: pane.foreground_cwd,
