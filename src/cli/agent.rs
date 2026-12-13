@@ -30,6 +30,7 @@ pub(super) fn run_agent_command(args: &[String]) -> std::io::Result<i32> {
         Some("handoff") => return agent_handoff(&args[1..]),
         Some("cd") => return agent_cd(&args[1..]),
         Some("transcripts") => return agent_transcripts(&args[1..]),
+        Some("timers") => return agent_timers(&args[1..]),
         Some("wrap") => return super::agent_wrap::run(&args[1..]),
         Some("notify") => return super::agent_notify::run(&args[1..]),
         _ => {}
@@ -78,6 +79,73 @@ pub(super) fn run_agent_command(args: &[String]) -> std::io::Result<i32> {
         Operation::Attach(params) => agent_attach(params),
         Operation::Explain(params) => agent_explain(params),
     }
+}
+
+const AGENT_TIMERS_USAGE: &str = "usage: herdr agent timers [TARGET] [--json]";
+
+/// Fork (timers): `herdr agent timers [TARGET] [--json]`'s arguments: the
+/// target (an agent name, pane id, tab id or tab label) and `--json`.
+/// `Err` holds the exit code (0 for help).
+fn parse_agent_timers_args(args: &[String]) -> Result<(Option<String>, bool), i32> {
+    let mut target = None;
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "help" | "--help" | "-h" => return Err(0),
+            flag if flag.starts_with('-') => return Err(2),
+            _ if target.is_some() => return Err(2),
+            value => target = Some(value.to_owned()),
+        }
+    }
+    Ok((target, json))
+}
+
+/// Fork (timers): agents' loops, crons, wakes and waits (`agents.timers`):
+/// plain text per agent, or the method's result with `--json`.
+fn agent_timers(args: &[String]) -> std::io::Result<i32> {
+    let (target, json) = match parse_agent_timers_args(args) {
+        Ok(parsed) => parsed,
+        Err(code) => {
+            eprintln!("{AGENT_TIMERS_USAGE}");
+            return Ok(code);
+        }
+    };
+    let response = super::send_request(&Request {
+        id: "cli:agents.timers".into(),
+        method: Method::AgentsTimers(crate::api::schema::AgentsTimersParams { target }),
+    })?;
+    if response.get("error").is_some() {
+        return super::print_response(&response);
+    }
+    let result = response.get("result").cloned().unwrap_or_default();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(0);
+    }
+    let agents: Vec<crate::api::schema::AgentTimersInfo> =
+        serde_json::from_value(result.get("agents").cloned().unwrap_or_default())
+            .map_err(std::io::Error::other)?;
+    println!(
+        "{}",
+        format_agent_timers(
+            &agents,
+            crate::agent_timers::unix_now_ms(),
+            crate::agent_timers::local_offset_secs()
+        )
+    );
+    Ok(0)
+}
+
+fn format_agent_timers(
+    agents: &[crate::api::schema::AgentTimersInfo],
+    now_ms: u64,
+    offset_secs: i64,
+) -> String {
+    if agents.is_empty() {
+        return "no agent has a loop, cron, wake or background wait".into();
+    }
+    crate::agent_timers::timers_text_lines(agents, now_ms, offset_secs).join("\n")
 }
 
 /// List the native transcript backups kept under the session directory.
@@ -1005,4 +1073,58 @@ fn agent_read(params: AgentReadParams) -> std::io::Result<i32> {
         method: Method::AgentRead(params),
     })?;
     super::print_read_response(&response)
+}
+
+#[cfg(test)]
+mod timers_tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn agent_timers_takes_one_optional_target_and_json() {
+        assert_eq!(parse_agent_timers_args(&[]), Ok((None, false)));
+        assert_eq!(
+            parse_agent_timers_args(&args(&["kr-lead", "--json"])),
+            Ok((Some("kr-lead".into()), true))
+        );
+        assert_eq!(
+            parse_agent_timers_args(&args(&["--json", "w1:t2"])),
+            Ok((Some("w1:t2".into()), true))
+        );
+        assert_eq!(parse_agent_timers_args(&args(&["a", "b"])), Err(2));
+        assert_eq!(parse_agent_timers_args(&args(&["--all"])), Err(2));
+        assert_eq!(parse_agent_timers_args(&args(&["--help"])), Err(0));
+        // `herdr agent help` lists it.
+        let help = super::super::spec::agent_command()
+            .bin_name("herdr agent")
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("timers"), "{help}");
+    }
+
+    #[test]
+    fn agent_timers_text_says_when_there_are_none_and_lists_agents() {
+        assert_eq!(
+            format_agent_timers(&[], 0, 0),
+            "no agent has a loop, cron, wake or background wait"
+        );
+        let agents: Vec<crate::api::schema::AgentTimersInfo> =
+            serde_json::from_value(serde_json::json!([{
+                "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1",
+                "tab_label": "kr-lead", "group_label": "Kingdom Road",
+                "crons": [{"id": "c1", "kind": "loop", "schedule": "*/30 * * * *",
+                    "human": "every 30m", "next_fire_at_ms": 1_797_171_300_000_u64,
+                    "prompt": "roll up lane reports"}],
+                "waits": [],
+            }]))
+            .unwrap();
+        let text = format_agent_timers(&agents, 1_797_169_920_000, 0);
+        assert_eq!(
+            text,
+            "kr-lead \u{00B7} Kingdom Road (w1:p1)\n  \u{27F3} loop   14:15  in 23m    every 30m  roll up lane reports"
+        );
+    }
 }

@@ -743,6 +743,155 @@ pub(crate) fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// A span for text output: `<1m`, `12m`, `1h13`, `2d3h`.
+fn span_text(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    match minutes {
+        0 => "<1m".into(),
+        1..=59 => format!("{minutes}m"),
+        60..=1439 => format!("{}h{:02}", minutes / 60, minutes % 60),
+        _ => format!("{}d{}h", minutes / 1440, (minutes % 1440) / 60),
+    }
+}
+
+/// `HH:MM` of Unix milliseconds at a local offset.
+fn clock_text(unix_ms: u64, offset_secs: i64) -> String {
+    let minutes = ((unix_ms / 1000) as i64 + offset_secs).rem_euclid(86_400) / 60;
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+/// The note the text adds when a time is approximate.
+pub(crate) const APPROX_NOTE: &str =
+    "~ = approximate: computed from the cron expression (Claude jitters recurring jobs by a few minutes)";
+
+/// `agents.timers` as plain text (`herdr agent timers`, the herdr_agents
+/// `agents_timers` tool): agents soonest fire first (waits only after),
+/// each a header line (`tab label · group (pane id)`, the agent name when
+/// it differs) and one line per schedule (kind, next time: `14:05`, `~14:05`
+/// when computed, `due` once passed; `in 3m`, the schedule, what it runs)
+/// and per wait (kind, since when and for how long, what). Times are
+/// `now_ms`'s machine's local time (`offset_secs`); a line explains `~`
+/// when one shows.
+pub(crate) fn timers_text_lines(
+    agents: &[crate::api::schema::AgentTimersInfo],
+    now_ms: u64,
+    offset_secs: i64,
+) -> Vec<String> {
+    let mut order: Vec<&crate::api::schema::AgentTimersInfo> = agents.iter().collect();
+    order.sort_by_key(|agent| {
+        let next = agent
+            .crons
+            .iter()
+            .filter_map(|cron| cron.next_fire_at_ms)
+            .min();
+        (next.is_none(), next)
+    });
+    let mut lines = Vec::new();
+    let mut approx = false;
+    for agent in order {
+        let label = agent
+            .tab_label
+            .as_deref()
+            .or(agent.name.as_deref())
+            .unwrap_or(agent.pane_id.as_str());
+        let mut header = label.to_owned();
+        if let Some(group) = agent.group_label.as_deref().filter(|g| !g.is_empty()) {
+            header.push_str(" \u{00B7} ");
+            header.push_str(group);
+        }
+        if let Some(name) = agent.name.as_deref().filter(|name| *name != label) {
+            header.push_str(&format!(" \u{2014} {name}"));
+        }
+        header.push_str(&format!(" ({})", agent.pane_id));
+        lines.push(header);
+        if agent.crons.is_empty() && agent.waits.is_empty() {
+            lines.push("  no schedules or waits".into());
+        }
+        for cron in &agent.crons {
+            let (glyph, kind) = match cron.kind {
+                AgentTimerKind::Loop => ("\u{27F3}", "loop"),
+                AgentTimerKind::Cron => ("\u{2731}", "cron"),
+                AgentTimerKind::Wake | AgentTimerKind::Unknown => ("\u{29D6}", "wake"),
+            };
+            let (time, rel) = match cron.next_fire_at_ms {
+                Some(at) if at <= now_ms => ("due".to_owned(), String::new()),
+                Some(at) => {
+                    approx |= cron.approx;
+                    (
+                        format!(
+                            "{}{}",
+                            if cron.approx { "~" } else { "" },
+                            clock_text(at, offset_secs)
+                        ),
+                        format!("in {}", span_text(at - now_ms)),
+                    )
+                }
+                None => ("?".to_owned(), String::new()),
+            };
+            let schedule = cron
+                .human
+                .clone()
+                .or_else(|| human_schedule(&cron.schedule, cron.kind != AgentTimerKind::Wake))
+                .or_else(|| (!cron.schedule.is_empty()).then(|| cron.schedule.clone()))
+                .unwrap_or_default();
+            let what = cron
+                .reason
+                .as_deref()
+                .or(cron.prompt.as_deref())
+                .and_then(|text| clean_text(text, 80))
+                .unwrap_or_default();
+            let mut line = format!("  {glyph} {kind}  {time:>6}  {rel:<8}");
+            for part in [schedule, what] {
+                if !part.is_empty() {
+                    line.push_str("  ");
+                    line.push_str(&part);
+                }
+            }
+            lines.push(line.trim_end().to_owned());
+        }
+        for wait in &agent.waits {
+            let glyph = if wait.kind == "subagent" {
+                "\u{26AD}"
+            } else {
+                "\u{22EF}"
+            };
+            let mut what = wait
+                .description
+                .clone()
+                .or_else(|| wait.command.clone())
+                .unwrap_or_else(|| wait.id.clone());
+            if let Some(command) = wait.command.as_deref() {
+                if wait
+                    .description
+                    .as_deref()
+                    .is_some_and(|text| text != command)
+                {
+                    what.push_str(" \u{00B7} ");
+                    what.push_str(command);
+                }
+            }
+            let since = if wait.since_ms > 0 {
+                format!(
+                    "since {} ({})",
+                    clock_text(wait.since_ms, offset_secs),
+                    span_text(now_ms.saturating_sub(wait.since_ms))
+                )
+            } else {
+                "since ?".into()
+            };
+            lines.push(format!(
+                "  {glyph} {:<8} {since}  {}",
+                wait.kind,
+                clean_text(&what, 120).unwrap_or_default()
+            ));
+        }
+    }
+    if approx {
+        lines.push(APPROX_NOTE.into());
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -977,6 +1126,83 @@ mod tests {
         assert_eq!(view.len(), 1);
         assert_eq!(view[0].reason.as_deref(), Some("r"));
         assert_eq!(view[0].id.as_deref(), Some("w1"));
+    }
+
+    #[test]
+    fn the_text_lists_agents_soonest_first_with_times_schedules_and_waits() {
+        use crate::api::schema::{AgentTimerCron, AgentTimerWait, AgentTimersInfo};
+        let info =
+            |pane: &str, crons: Vec<AgentTimerCron>, waits: Vec<AgentTimerWait>| AgentTimersInfo {
+                pane_id: pane.into(),
+                tab_id: "w1:t1".into(),
+                workspace_id: "w1".into(),
+                name: Some("kr-lead".into()),
+                tab_label: Some("kr-lead".into()),
+                group_label: Some("Kingdom Road".into()),
+                crons,
+                waits,
+            };
+        let cron = |kind, schedule: &str, at: Option<u64>, approx, prompt: &str| AgentTimerCron {
+            id: Some("c".into()),
+            kind,
+            schedule: schedule.into(),
+            human: None,
+            next_fire_at_ms: at,
+            approx,
+            prompt: Some(prompt.into()),
+            reason: None,
+        };
+        let agents = vec![
+            info(
+                "w1:p2",
+                Vec::new(),
+                vec![AgentTimerWait {
+                    id: "s1".into(),
+                    kind: "shell".into(),
+                    description: Some("run lane tests".into()),
+                    command: Some("cargo nextest run lane_r".into()),
+                    since_ms: NOW - 12 * 60_000,
+                }],
+            ),
+            info(
+                "w1:p1",
+                vec![
+                    cron(
+                        AgentTimerKind::Loop,
+                        "*/30 * * * *",
+                        Some(NOW + 23 * 60_000),
+                        true,
+                        "roll up lane reports",
+                    ),
+                    cron(
+                        AgentTimerKind::Wake,
+                        "",
+                        Some(NOW - 60_000),
+                        false,
+                        "check lane R merge",
+                    ),
+                ],
+                Vec::new(),
+            ),
+        ];
+        let lines = timers_text_lines(&agents, NOW, 0);
+        assert_eq!(lines[0], "kr-lead \u{00B7} Kingdom Road (w1:p1)");
+        assert_eq!(
+            lines[1],
+            "  \u{27F3} loop  ~14:15  in 23m    every 30m  roll up lane reports"
+        );
+        assert_eq!(
+            lines[2],
+            "  \u{29D6} wake     due            check lane R merge"
+        );
+        assert_eq!(lines[3], "kr-lead \u{00B7} Kingdom Road (w1:p2)");
+        assert_eq!(
+            lines[4],
+            "  \u{22EF} shell    since 13:40 (12m)  run lane tests \u{00B7} cargo nextest run lane_r"
+        );
+        assert_eq!(lines[5], APPROX_NOTE);
+        assert_eq!(span_text(73 * 60_000), "1h13");
+        assert_eq!(span_text(3 * 86_400_000 + 3_600_000), "3d1h");
     }
 
     #[test]

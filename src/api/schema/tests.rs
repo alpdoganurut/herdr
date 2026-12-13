@@ -548,6 +548,8 @@ fn pane_report_timers_and_agents_timers_round_trip() {
             tab_id: "w1:t1".into(),
             workspace_id: "w1".into(),
             name: None,
+            tab_label: None,
+            group_label: None,
             crons: vec![AgentTimerCron {
                 id: Some("ca70578d".into()),
                 kind: AgentTimerKind::Loop,

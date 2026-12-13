@@ -260,6 +260,8 @@ mod tests {
                 tab_id: "w1:t1".into(),
                 workspace_id: "w1".into(),
                 name: None,
+                tab_label: None,
+                group_label: None,
                 crons: vec![
                     AgentTimerCron {
                         id: Some("a".into()),

@@ -113,8 +113,8 @@ pub struct PaneReportTimersParams {
     pub wake: Option<TimerWakeReport>,
 }
 
-/// `agents.timers`: one agent's (`target`: a pane id, agent name or other
-/// agent target), else every agent with a schedule or a wait.
+/// `agents.timers`: one agent's or one tab's (`target`: a pane id, agent
+/// name, tab id or tab label), else every agent with a schedule or a wait.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AgentsTimersParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,6 +190,11 @@ pub struct AgentTimersInfo {
     pub workspace_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The tab's label and its group's, as the sidebar shows them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_label: Option<String>,
     /// Soonest first; entries without a time last.
     #[serde(default)]
     pub crons: Vec<AgentTimerCron>,

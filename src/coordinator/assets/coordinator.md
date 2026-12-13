@@ -233,7 +233,8 @@ are in <dir>/coordinator.md (agents_whoami prints the path): Read it again first
 
 ## Tool cheat sheet
 Read freely: agents_whoami · agents_list (group=, team=, all=true) · agents_get · agents_read · agents_messages ·
-agents_wait_for_message · agents_wait · agents_actions · agents_notes_read.
+agents_wait_for_message · agents_wait · agents_actions · agents_timers (loops, crons, wakes, waits; ~ =
+approximate) · agents_notes_read.
 Your user's request only (refused in non-user turns): agents_send_message (except answering the message that
 started the turn) · agents_open_tab · agents_rename_tab · agents_move_to_group · agents_create_group ·
 agents_team (make, purpose) · agents_set_meta · agents_close_tab · agents_reopen_tab · agents_suspend ·

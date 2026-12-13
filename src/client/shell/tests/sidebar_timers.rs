@@ -52,6 +52,8 @@ fn info(tab: &str, crons: Vec<AgentTimerCron>, waits: Vec<AgentTimerWait>) -> Ag
         tab_id: tab.into(),
         workspace_id: String::new(),
         name: None,
+        tab_label: None,
+        group_label: None,
         crons,
         waits,
     }

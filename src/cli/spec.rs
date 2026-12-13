@@ -304,8 +304,8 @@ fn notification_command() -> Command {
 }
 
 pub(super) fn agent_command() -> Command {
-    // Fork: wrap, notify, suspend, activate, restart, handoff and transcripts
-    // (run by src/cli/agent.rs before the upstream bindings parse).
+    // Fork: wrap, notify, suspend, activate, restart, handoff, transcripts
+    // and timers (run by src/cli/agent.rs before the upstream bindings parse).
     super::agent::command()
         .subcommand(
             Command::new("wrap")
@@ -385,6 +385,16 @@ pub(super) fn agent_command() -> Command {
                 .arg(json_flag())
                 .after_help(
                     "Reads the backup store under the session directory (agent-transcripts/) directly; no server is needed. Each row shows the agent, session id, size, backup time, and whether the agent's own transcript file is currently present or missing. Backups are written for open and suspended agent panes while session.backup_agent_transcripts is enabled and are never deleted by Herdr.",
+                ),
+        )
+        .subcommand(
+            Command::new("timers")
+                .about("List agents' loops, crons, one-shot wakes and the background work they wait on")
+                .override_usage("herdr agent timers [TARGET] [--json]")
+                .arg(Arg::new("target").value_name("TARGET"))
+                .arg(json_flag())
+                .after_help(
+                    "Without TARGET: every agent of this server with a schedule or a wait, soonest fire first. TARGET is an agent name, pane id, tab id or tab label (a tab lists its agents). Each agent: its tab label and group, then one line per schedule (kind, next fire in local time, `~` when herdr computed it from the cron expression because Claude jitters recurring jobs, `due` once passed; the schedule; the prompt or wake reason) and per wait (shell, monitor, workflow, a subagent waiting on its own task; since when; what). --json prints the agents.timers result. Claude Code agents report these through the Claude integration (v18: reinstall for exact next fire times).",
                 ),
         )
 }

@@ -167,7 +167,7 @@ your notes are your user's page: change them only when they ask (or via /plus:no
 
 const TOOL_LINE: &str = "tools: agents_whoami agents_notify agents_list agents_get agents_read agents_messages \
 agents_wait_for_message agents_wait agents_send_message agents_notes_read agents_notes_write \
-agents_set_meta agents_actions agents_rename_tab (team) agents_move_to_group (team) \
+agents_set_meta agents_actions agents_timers agents_rename_tab (team) agents_move_to_group (team) \
 agents_open_tab (team) agents_reopen_tab (team) agents_suspend (team, never yourself) agents_activate (team) agents_restart (team, never yourself) agents_change_dir (team, never yourself) agents_mute (team) agents_dnd (team) agents_reorder_tab (team) agents_reorder_group (coordinator, your user's request) agents_team (your user's request) agents_create_group (your user's request) \
 agents_show (your user's request) agents_close_tab (your user's request); (team) = your team, or your own tab when you are in none";
 
@@ -185,7 +185,7 @@ your notes are your user's page: change them only when they ask (or via /plus:no
 const TEAM_TOOL_LINE: &str = TOOL_LINE;
 
 /// Every herdr_agents tool, in `tools/list` order.
-pub const TOOL_NAMES: [&str; 31] = [
+pub const TOOL_NAMES: [&str; 32] = [
     "agents_whoami",
     "agents_notify",
     "agents_list",
@@ -199,6 +199,8 @@ pub const TOOL_NAMES: [&str; 31] = [
     "agents_notes_write",
     "agents_set_meta",
     "agents_actions",
+    // Fork (timers): agents' loops, crons, wakes and waits (read).
+    "agents_timers",
     "agents_open_tab",
     "agents_rename_tab",
     "agents_create_group",
@@ -731,6 +733,7 @@ impl<A: Api> Session<A> {
             "agents_wait" => return self.reporting_wait(caller, || self.wait_agent(caller, args)),
             "agents_notes_read" => return self.notes_read(caller, args),
             "agents_actions" => return self.actions(args),
+            "agents_timers" => return self.timers(args),
             "agents_unmanage" => {
                 return Err(err(
                     "unsupported",
@@ -2719,6 +2722,30 @@ impl<A: Api> Session<A> {
         ))
     }
 
+    // ----- timers (fork) ------------------------------------------------------
+
+    /// `agents.timers` as text: every agent with a schedule or a wait, or
+    /// one target's (any group; no screen content).
+    fn timers(&self, args: &Value) -> ToolResult {
+        let target = str_arg(args, "target")?;
+        let result = self.api.call(Method::AgentsTimers(
+            crate::api::schema::AgentsTimersParams { target },
+        ))?;
+        let agents: Vec<crate::api::schema::AgentTimersInfo> = typed(result, "agents")?;
+        let mut rows = crate::agent_timers::timers_text_lines(
+            &agents,
+            crate::agent_timers::unix_now_ms(),
+            crate::agent_timers::local_offset_secs(),
+        );
+        if rows.is_empty() {
+            rows.push("no agent has a loop, cron, wake or background wait".to_string());
+        }
+        Ok(Reply::new(
+            cap_head(rows, None),
+            json!({ "agents": agents }),
+        ))
+    }
+
     // ----- notes (fork, info pane) -------------------------------------------
 
     /// Whose notes a notes tool works on: the caller's own, or with `target`
@@ -3844,6 +3871,8 @@ pub fn tools() -> Vec<Value> {
                 "target": string("Only actions on this tab or pane"),
                 "actor": string("Only actions by this agent (name or pane id) or `user`"),
             }), &[]) }),
+        json!({ "name": "agents_timers", "description": "Agents' Claude loops, crons and one-shot wakes (next fire in local time, schedule, prompt or reason) and the background work each waits on (shells, monitors, workflows, subagents waiting on their own task; since when). Every agent with any, soonest fire first, or one target's (any group). Times marked ~ are approximate (computed from the cron expression; Claude jitters recurring jobs by a few minutes); `due` has passed and not run yet.",
+            "inputSchema": schema(json!({ "target": target }), &[]) }),
         json!({ "name": "agents_open_tab", "description": format!("Open a tab and optionally start a Claude or Codex agent in it. In your team's group, on your own judgment (a new teammate, named by its role, starting with the roster); anywhere else it needs your user's request. Placement: group = an existing group (label, id or number; a label no group has creates one), new_group, or priority=true (the top space, ungrouped). Without them the tab opens in your own group; the coordinator must choose. Outside a turn your user started, opens and reopens are capped ({} per agent per hour, {} per team per 24 h; agents_whoami shows the usage); in a turn your user started they are not capped.", crate::agents_model::limits::SPAWNS_PER_HOUR, crate::agents_model::limits::TEAM_OPENS_PER_DAY),
             "inputSchema": schema(json!({
                 "group": string("Group label, id or number; a label no group has creates one"),
@@ -4162,6 +4191,7 @@ mod tests {
                             | "agents.directory"
                             | "agents.read"
                             | "agents.actions"
+                            | "agents.timers"
                             | "agents.queued"
                             | "agents.inbox"
                             | "agent.get"
@@ -4643,6 +4673,20 @@ mod tests {
                         code: Some("outside_team".into()), detail: None, closed_ids: vec![] }
                 ] })),
                 Method::AgentsCheck(_) => Ok(json!({ "type": "agents_check", "allowed": true })),
+                Method::AgentsTimers(params) => {
+                    if params.target.as_deref() == Some("nobody") {
+                        return Err(not_found());
+                    }
+                    Ok(json!({ "type": "agent_timers", "agents": [{
+                        "pane_id": "w2:p3", "tab_id": "w2:t3", "workspace_id": "w2",
+                        "name": "rev", "tab_label": "review", "group_label": "demo",
+                        "crons": [{ "id": "c1", "kind": "loop", "schedule": "*/30 * * * *",
+                            "human": "every 30m", "next_fire_at_ms": crate::agent_timers::unix_now_ms() + 1_410_000,
+                            "approx": true, "prompt": "roll up lane reports" }],
+                        "waits": [{ "id": "s1", "kind": "shell", "description": "cargo test",
+                            "since_ms": crate::agent_timers::unix_now_ms() - 720_000 }],
+                    }] }))
+                }
                 Method::AgentGet(target) => {
                     let fake = self.pane(&target.target).ok_or_else(not_found)?;
                     Ok(json!({ "agent": { "pane_id": fake.pane, "agent_status": fake.status } }))
@@ -4810,7 +4854,7 @@ mod tests {
             .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 31);
+        assert_eq!(tools.len(), 32);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, TOOL_NAMES, "listed in TOOL_NAMES order");
         for tool in &tools {
@@ -4842,6 +4886,7 @@ mod tests {
             ),
             ("agents_set_meta", json!({ "note": "busy with the API" })),
             ("agents_actions", json!({ "limit": 5 })),
+            ("agents_timers", json!({})),
             ("agents_open_tab", json!({ "label": "scratch" })),
             (
                 "agents_rename_tab",
@@ -4902,6 +4947,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Fork (timers): agents_timers is a read tool for any caller: one
+    // header per agent, its schedules and waits, and the `~` note.
+    #[test]
+    fn agents_timers_lists_schedules_and_waits_as_text() {
+        let (dir, world) = world("mcp-timers");
+        let mut s = session(&world, "w2:p4", Verdict::Verified);
+        let out = call(&mut s, "agents_timers", json!({ "target": "rev" }));
+        assert!(!out.is_error, "{}", out.text);
+        let text = out.text.as_str();
+        assert!(
+            text.contains("review \u{00B7} demo \u{2014} rev (w2:p3)"),
+            "{text}"
+        );
+        assert!(text.contains("\u{27F3} loop  ~"), "{text}");
+        assert!(
+            text.contains("in 23m    every 30m  roll up lane reports"),
+            "{text}"
+        );
+        assert!(text.contains("\u{22EF} shell    since "), "{text}");
+        assert!(text.contains("(12m)  cargo test"), "{text}");
+        assert!(text.contains(crate::agent_timers::APPROX_NOTE), "{text}");
+        let calls = world.calls_of("agents.timers");
+        let Method::AgentsTimers(params) = &calls[0] else {
+            panic!("{calls:?}");
+        };
+        assert_eq!(params.target.as_deref(), Some("rev"));
+        let out = call(&mut s, "agents_timers", json!({ "target": "nobody" }));
+        assert!(out.is_error, "{}", out.text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn this_server_never_writes_the_turn_marker_or_the_registry() {
         // §6: the server's agents.send_message is the only writer of the
@@ -4917,7 +4993,7 @@ mod tests {
     #[test]
     fn close_and_reopen_are_the_only_tools_not_preapproved() {
         let approved: Vec<&str> = preapproved_tools().collect();
-        assert_eq!(approved.len(), 29);
+        assert_eq!(approved.len(), 30);
         for tool in TOOL_NAMES {
             assert_eq!(
                 approved.contains(&tool),
@@ -5190,7 +5266,7 @@ mod tests {
         let list = s
             .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 31);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 32);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5205,6 +5281,7 @@ mod tests {
             ("agents_messages", json!({})),
             ("agents_notes_read", json!({ "target": "fixer" })),
             ("agents_actions", json!({})),
+            ("agents_timers", json!({})),
         ] {
             let out = call(&mut s, name, args);
             assert!(!out.is_error, "{name}: {}", out.text);
@@ -5221,6 +5298,7 @@ mod tests {
                     | "agents_wait"
                     | "agents_notes_read"
                     | "agents_actions"
+                    | "agents_timers"
                     | "agents_unmanage"
             ) {
                 continue;

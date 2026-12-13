@@ -27,8 +27,25 @@ use crate::api::schema::{
 };
 use crate::layout::PaneId;
 
-use super::api::responses::{encode_error, encode_error_body, encode_success};
+use super::api::responses::{encode_error, encode_success};
 use super::App;
+
+/// Which agents `agents.timers` lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimersFilter {
+    /// One pane, listed even without any.
+    Pane(usize, PaneId),
+    /// One tab's agents with timers.
+    Tab(usize, usize),
+}
+
+impl TimersFilter {
+    fn ws_idx(self) -> usize {
+        match self {
+            Self::Pane(ws_idx, _) | Self::Tab(ws_idx, _) => ws_idx,
+        }
+    }
+}
 
 impl App {
     pub(super) fn handle_pane_report_timers(
@@ -107,9 +124,12 @@ impl App {
     ) -> String {
         self.refresh_agent_timers(Instant::now());
         let only = match params.target.as_deref().map(str::trim) {
-            Some(target) if !target.is_empty() => match self.resolve_agent_target(target) {
-                Ok(resolved) => Some((resolved.ws_idx, resolved.pane_id)),
-                Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
+            Some(target) if !target.is_empty() => match self.resolve_model_tab(target) {
+                Ok(resolved) => Some(match resolved.pane_id {
+                    Some(pane_id) => TimersFilter::Pane(resolved.ws_idx, pane_id),
+                    None => TimersFilter::Tab(resolved.ws_idx, resolved.tab_idx),
+                }),
+                Err(err) => return encode_error(id, &err.code, err.message),
             },
             _ => None,
         };
@@ -121,25 +141,30 @@ impl App {
         )
     }
 
-    /// The agents with a schedule or a wait (or the one pane `only`, listed
-    /// even without any), in workspace and pane order, with the next fires
-    /// of the last refresh.
-    pub(crate) fn agent_timers_infos(&self, only: Option<(usize, PaneId)>) -> Vec<AgentTimersInfo> {
+    /// The agents with a schedule or a wait, in workspace and pane order,
+    /// with the next fires of the last refresh: all, one tab's, or one pane
+    /// (listed even without any).
+    pub(crate) fn agent_timers_infos(&self, only: Option<TimersFilter>) -> Vec<AgentTimersInfo> {
         let mut infos = Vec::new();
         for (ws_idx, workspace) in self.state.workspaces.iter().enumerate() {
-            if only.is_some_and(|(target_ws, _)| target_ws != ws_idx) {
+            if only.is_some_and(|filter| filter.ws_idx() != ws_idx) {
                 continue;
             }
             for (tab_idx, tab) in workspace.tabs.iter().enumerate() {
+                if matches!(only, Some(TimersFilter::Tab(_, target)) if target != tab_idx) {
+                    continue;
+                }
                 for (pane_id, pane) in tab.panes.iter() {
-                    if only.is_some_and(|(_, target)| target != *pane_id) {
+                    let listed_alone =
+                        matches!(only, Some(TimersFilter::Pane(_, target)) if target == *pane_id);
+                    if matches!(only, Some(TimersFilter::Pane(..))) && !listed_alone {
                         continue;
                     }
                     let Some(terminal) = self.state.terminals.get(&pane.attached_terminal_id)
                     else {
                         continue;
                     };
-                    if only.is_none() && terminal.agent_timers_summary().is_none() {
+                    if !listed_alone && terminal.agent_timers_summary().is_none() {
                         continue;
                     }
                     let (Some(public_pane), Some(tab_id)) = (
@@ -153,6 +178,10 @@ impl App {
                         tab_id,
                         workspace_id: workspace.id.clone(),
                         name: terminal.agent_name.clone(),
+                        tab_label: Some(self.tab_label(ws_idx, tab_idx))
+                            .filter(|label| !label.is_empty()),
+                        group_label: Some(self.group_label(ws_idx))
+                            .filter(|label| !label.is_empty()),
                         crons: terminal.agent_timer_crons(),
                         waits: terminal.agent_timer_waits(),
                     });
@@ -476,7 +505,19 @@ mod tests {
                 target: Some("nobody".into()),
             }),
         });
-        assert!(response.contains("agent_not_found"), "{response}");
+        assert!(response.contains("\"not_found\""), "{response}");
+        // A tab id: its agents with timers, with the labels.
+        let tab_id = app.public_tab_id(0, 0).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&app.handle_api_request(Request {
+            id: "q".into(),
+            method: Method::AgentsTimers(AgentsTimersParams {
+                target: Some(tab_id.clone()),
+            }),
+        }))
+        .unwrap();
+        assert_eq!(json["result"]["agents"][0]["tab_id"], tab_id);
+        assert!(json["result"]["agents"][0]["tab_label"].is_string());
+        assert!(json["result"]["agents"][0]["group_label"].is_string());
     }
 
     #[test]

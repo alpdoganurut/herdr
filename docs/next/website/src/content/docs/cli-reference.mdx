@@ -371,6 +371,7 @@ herdr agent cd <target> <dir>
 herdr agent explain <target> [--json|--verbose]
 herdr agent explain --file PATH --agent LABEL [--json|--verbose]
 herdr agent transcripts [--json]
+herdr agent timers [target] [--json]
 ```
 
 Agent targets are either a unique live agent name or the pane ID that currently hosts the agent. Terminal IDs and bare agent-kind labels are not agent targets. Agents started through `agent start` require a name; manually launched agents remain unnamed and use their pane ID.
@@ -390,6 +391,8 @@ A successful start returns only after the expected agent owns the same terminal 
 `agent cd` moves an idle Claude Code agent's session to another directory with Claude's own `/cd`: Herdr types `/cd <dir>` (`<dir>` made absolute against the current directory) and returns once it is typed. When Claude confirms the move, the pane's directory becomes `<dir>` (`pane get` and `agent get` report it as `cwd`), and later suspends, restarts and restores resume the agent there; if Claude refuses (or you decline its trust question), a notice says why and the pane's directory stays. Without an answer within 10 seconds a notice says it is not confirmed yet (not while Claude's trust question waits for you), and Herdr still applies a confirmation within 5 minutes. Herdr changes no Claude configuration: local MCP servers and untracked project files stay with the old directory (the `plus:cd` skill checks them and lists the commands to run). Only a local, idle Claude Code agent is moved: other agents (`agent_not_movable`), a suspended one (`agent_suspended`: activate it first), a working or blocked one, one you are typing in, and a missing directory (`change_dir_cwd_invalid`) are refused. Inside an agent it is checked as that agent, like `agent restart`.
 
 `agent transcripts` lists the native transcript backups Herdr keeps for open and suspended agent panes under the session directory (`agent-transcripts/`): agent, session id, size, backup time, and whether the agent's own transcript file is currently `present` or `missing`. It reads the store directly, so it works without a running server and is not forwarded to a saved machine. Add `--json` for machine-readable output. See [Session state](/docs/session-state/) for how backups are refreshed and put back before a resume.
+
+`agent timers` lists agents' Claude loops, crons and one-shot wakes and the background work each waits on (`agents.timers`): without a target every agent of the server that has any, soonest fire first; a target (an agent name, pane ID, tab ID or tab label; a tab lists its agents) narrows it. Each agent gets a header (tab label · group, the agent name when it differs, the pane ID), one line per schedule (kind, next fire in local time, `~` when Herdr computed it from the cron expression, `due` once passed, the time left, the schedule, the prompt or wake reason) and one per wait (kind, since when and for how long, description and command). `--json` prints the method's result. Exact times need Claude integration v18's PostToolUse hook (reinstall).
 
 `agent send-keys` sends logical terminal keys such as `enter`, `up`, `esc`, or `ctrl+c`. Herdr validates every key before writing any bytes. `agent read` reads the resolved terminal stream, and `agent rename` names an already detected agent.
 

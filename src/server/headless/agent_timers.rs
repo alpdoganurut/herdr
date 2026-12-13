@@ -118,6 +118,8 @@ mod tests {
                 tab_id: "w1:t1".into(),
                 workspace_id: "w1".into(),
                 name: Some("kr-lead".into()),
+                tab_label: None,
+                group_label: None,
                 crons: vec![AgentTimerCron {
                     id: Some("ca70578d".into()),
                     kind: AgentTimerKind::Loop,

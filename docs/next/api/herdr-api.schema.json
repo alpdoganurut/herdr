@@ -2895,7 +2895,7 @@
           "type": "object"
         },
         "AgentsTimersParams": {
-          "description": "`agents.timers`: one agent's (`target`: a pane id, agent name or other\nagent target), else every agent with a schedule or a wait.",
+          "description": "`agents.timers`: one agent's or one tab's (`target`: a pane id, agent\nname, tab id or tab label), else every agent with a schedule or a wait.",
           "properties": {
             "target": {
               "type": [
@@ -14878,6 +14878,12 @@
               },
               "type": "array"
             },
+            "group_label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "name": {
               "type": [
                 "string",
@@ -14889,6 +14895,13 @@
             },
             "tab_id": {
               "type": "string"
+            },
+            "tab_label": {
+              "description": "The tab's label and its group's, as the sidebar shows them.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "waits": {
               "default": [],
