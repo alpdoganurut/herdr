@@ -84,6 +84,8 @@ pub(crate) struct TimersOverlayRender {
     pub(crate) hits: Vec<(Rect, TimersOverlayHit)>,
     /// The overlay's most useful scroll (its lines past the panel).
     pub(crate) max_scroll: u16,
+    /// The overlay body's height (a Page key's step).
+    pub(crate) page: u16,
     /// When a shown time next changes its text.
     pub(crate) deadline: Option<Instant>,
 }
@@ -264,10 +266,10 @@ fn render_popover(
 ) -> Option<TimersOverlayRender> {
     let agent = timers.and_then(|timers| timers.agent(pane_id));
     let screen = b.area;
-    let crons = agent.map_or(&[][..], |agent| agent.info.crons.as_slice());
+    let crons = agent.map_or(&[][..], |agent| agent.info.schedules.as_slice());
     let waits = agent.map_or(&[][..], |agent| agent.info.waits.as_slice());
-    let shown_crons = crons.len().min(POPOVER_ROWS);
-    let shown_waits = waits.len().min(POPOVER_ROWS);
+    let mut shown_crons = crons.len().min(POPOVER_ROWS);
+    let mut shown_waits = waits.len().min(POPOVER_ROWS);
     let section = |count: usize, shown: usize| -> usize {
         if count == 0 {
             0
@@ -275,12 +277,23 @@ fn render_popover(
             1 + shown + usize::from(count > shown)
         }
     };
-    // Title, sections, blank, buttons; borders.
-    let body = 1
-        + section(crons.len(), shown_crons)
-        + section(waits.len(), shown_waits)
-        + usize::from(agent.is_none())
-        + 2;
+    // Title, sections, blank, buttons; borders. A short terminal shows
+    // fewer rows (`+N more`): waits give way first, then schedules.
+    let body_rows = |crons_shown: usize, waits_shown: usize| {
+        1 + section(crons.len(), crons_shown)
+            + section(waits.len(), waits_shown)
+            + usize::from(agent.is_none())
+            + 2
+    };
+    let room = usize::from(screen.height).saturating_sub(2);
+    while body_rows(shown_crons, shown_waits) > room && shown_crons + shown_waits > 0 {
+        if shown_waits > 0 {
+            shown_waits -= 1;
+        } else {
+            shown_crons -= 1;
+        }
+    }
+    let body = body_rows(shown_crons, shown_waits);
     let height = u16::try_from(body + 2).unwrap_or(u16::MAX);
     let width = POPOVER_WIDTH.min(screen.width.saturating_sub(2));
     if width < 30 || screen.height < 6 {
@@ -469,6 +482,8 @@ fn render_popover(
         row += 1;
     }
     // The buttons.
+    // The buttons take the last inner row; a row past it was never drawn
+    // (the sizing above leaves them room).
     row = (row + 1).min(inner.bottom().saturating_sub(1));
     let button = Style::default().fg(p.subtext0);
     let primary = Style::default().fg(p.accent);
@@ -643,7 +658,7 @@ fn render_full(
     let mut fires: Vec<(Instant, &ClientTimerAgent, &AgentTimerCron, usize)> = Vec::new();
     let mut unknown: Vec<(&ClientTimerAgent, &AgentTimerCron, usize)> = Vec::new();
     for agent in &agents {
-        for (index, cron) in agent.info.crons.iter().enumerate() {
+        for (index, cron) in agent.info.schedules.iter().enumerate() {
             match agent.fires.get(index).copied().flatten() {
                 Some(fire) => fires.push((fire.at, agent, cron, index)),
                 None => unknown.push((agent, cron, index)),
@@ -666,22 +681,24 @@ fn render_full(
         lines.push(Line::Note("nothing fires in the next two hours"));
     } else {
         lines.push(Line::Columns(FIRE_COLUMNS));
+        // Due fires first in their own band, then one band per hour.
         let mut band: Option<i64> = None;
         for (at, agent, cron, index) in &next {
             if let Some(timers) = timers {
                 let (_, minutes) = timers.clock_at(*at);
                 let hour = minutes / 60;
-                if band != Some(hour) {
+                let key = if *at <= now { -1 } else { hour };
+                if band != Some(key) {
                     let (_, now_minutes) = timers.clock_at(now);
-                    let label = if hour == now_minutes / 60 && *at >= now {
-                        format!("before {:02}:00", (hour + 1) % 24)
-                    } else if *at < now {
+                    let label = if key == -1 {
                         "due".to_owned()
+                    } else if hour == now_minutes / 60 {
+                        format!("before {:02}:00", (hour + 1) % 24)
                     } else {
                         format!("{:02}:00 \u{2013} {:02}:00", hour, (hour + 1) % 24)
                     };
                     lines.push(Line::Band(label));
-                    band = Some(hour);
+                    band = Some(key);
                 }
             }
             lines.push(Line::Fire {
@@ -757,6 +774,7 @@ fn render_full(
     );
     let total = u16::try_from(lines.len()).unwrap_or(u16::MAX);
     render.max_scroll = total.saturating_sub(body.height);
+    render.page = body.height;
     let scroll = scroll.min(render.max_scroll);
     let right = body.right();
     let dim = Style::default().fg(p.overlay0);

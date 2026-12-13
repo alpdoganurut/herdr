@@ -887,14 +887,14 @@ async fn claude_timers_hooks_report_schedules_waits_and_exact_fires() {
     );
     let agent = &response["result"]["agents"][0];
     assert_eq!(agent["pane_id"], pane_id);
-    assert_eq!(agent["crons"][0]["id"], "ca70578d");
-    assert_eq!(agent["crons"][0]["kind"], "loop");
-    assert_eq!(agent["crons"][0]["next_fire_at_ms"], loop_fire);
-    assert_eq!(agent["crons"][0]["human"], "Every 30 minutes");
-    assert_eq!(agent["crons"][1]["id"], "9d6441d2");
-    assert_eq!(agent["crons"][1]["kind"], "wake");
-    assert_eq!(agent["crons"][1]["reason"], "check lane R merge");
-    assert_eq!(agent["crons"][1]["next_fire_at_ms"], wake_at);
+    assert_eq!(agent["schedules"][0]["id"], "ca70578d");
+    assert_eq!(agent["schedules"][0]["kind"], "loop");
+    assert_eq!(agent["schedules"][0]["next_fire_at_ms"], loop_fire);
+    assert_eq!(agent["schedules"][0]["human"], "Every 30 minutes");
+    assert_eq!(agent["schedules"][1]["id"], "9d6441d2");
+    assert_eq!(agent["schedules"][1]["kind"], "wake");
+    assert_eq!(agent["schedules"][1]["reason"], "check lane R merge");
+    assert_eq!(agent["schedules"][1]["next_fire_at_ms"], wake_at);
     assert_eq!(agent["waits"][0]["kind"], "shell");
     assert_eq!(agent["waits"][0]["description"], "cargo nextest run lane_r");
     let info = api(

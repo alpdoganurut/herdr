@@ -75,6 +75,9 @@ pub(super) struct ClientChromePreferences {
 pub(super) enum ScheduledTabPreference {
     Reminders,
     Timers,
+    /// A name a newer client wrote (read as Reminders).
+    #[serde(other)]
+    Unknown,
 }
 
 pub(super) fn path_for_local_endpoint(socket_path: &Path) -> PathBuf {

@@ -54,7 +54,7 @@ fn info(tab: &str, crons: Vec<AgentTimerCron>, waits: Vec<AgentTimerWait>) -> Ag
         name: None,
         tab_label: None,
         group_label: None,
-        crons,
+        schedules: crons,
         waits,
     }
 }
@@ -473,4 +473,110 @@ fn the_model_rebuilds_on_a_push_only_and_an_older_push_is_ignored() {
     state.compose(COLS, ROWS).expect("composed frame");
     assert_eq!(state.sidebar_model.builds, builds + 1);
     assert_eq!(timer_panes(&state), ["p_done"]);
+}
+
+// Audit: the popover and overlay show only the shown server boot's timers.
+#[test]
+fn the_overlay_ignores_timers_of_another_boot() {
+    let mut state = timers_state();
+    let mut stale = payload(7);
+    stale.boot_id = "boot-old".into();
+    state.agent_timers.insert(
+        ClientEndpointId::Local,
+        super::super::agent_timers::ClientAgentTimersState::from_payload(
+            stale,
+            Instant::now(),
+            SERVER_NOW,
+            0,
+        ),
+    );
+    let mut outcome = ClientShellInput::default();
+    state.open_timers_overlay(None, &mut outcome);
+    let frame = state.compose(COLS, ROWS).expect("composed frame");
+    let popup = state.hits.timers_overlay_popup;
+    let text: String = (popup.y..popup.bottom())
+        .map(|y| row_text(&frame, Rect::new(popup.x, y, popup.width, 1)) + "\n")
+        .collect();
+    assert!(!text.contains("roll up lane reports"), "{text}");
+    assert!(
+        text.contains("nothing fires in the next two hours"),
+        "{text}"
+    );
+}
+
+// Audit: due fires get their own band before the hour bands.
+#[test]
+fn due_fires_have_their_own_band_first() {
+    let mut state = active_state();
+    let mut due = payload(1);
+    due.agents[2].schedules[0].next_fire_at_ms = Some(SERVER_NOW - 60_000);
+    due.agents[2]
+        .schedules
+        .push(cron("soon", AgentTimerKind::Wake, "", 2, "soon after"));
+    assert!(state.receive_agent_timers(&ClientEndpointId::Local, due));
+    let mut outcome = ClientShellInput::default();
+    state.open_timers_overlay(None, &mut outcome);
+    let frame = state.compose(COLS, ROWS).expect("composed frame");
+    let popup = state.hits.timers_overlay_popup;
+    let lines: Vec<String> = (popup.y..popup.bottom())
+        .map(|y| row_text(&frame, Rect::new(popup.x, y, popup.width, 1)))
+        .collect();
+    let position = |needle: &str| {
+        lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} in\n{}", lines.join("\n")))
+    };
+    let due_band = lines
+        .iter()
+        .position(|line| {
+            line.trim_start_matches('\u{2502}')
+                .trim()
+                .starts_with("due")
+        })
+        .expect("a due band");
+    assert!(due_band < position("roll up lane reports"));
+    assert!(position("roll up lane reports") < position("soon after"));
+    let hour_band = lines
+        .iter()
+        .position(|line| line.contains("before ") || line.contains(":00 \u{2013} "))
+        .expect("an hour band");
+    assert!(position("roll up lane reports") < hour_band && hour_band < position("soon after"));
+}
+
+// Audit: on a short terminal the popover shows fewer rows (`+N more`) and
+// its buttons never overwrite one.
+#[test]
+fn a_short_terminal_clamps_the_popover() {
+    let mut state = timers_state();
+    let mut many = payload(2);
+    for index in 0..6 {
+        many.agents[2].schedules.push(cron(
+            &format!("x{index}"),
+            AgentTimerKind::Cron,
+            "0 9 * * 1-5",
+            200 + index,
+            &format!("row {index}"),
+        ));
+    }
+    assert!(state.receive_agent_timers(&ClientEndpointId::Local, many));
+    let rows = 12;
+    state.compose(COLS, rows).expect("composed frame");
+    let anchor = Rect::new(0, rows - 3, 30, 1);
+    let mut outcome = ClientShellInput::default();
+    state.open_timers_popover("p_work".into(), anchor, &mut outcome);
+    let frame = state.compose(COLS, rows).expect("composed frame");
+    let popup = state.hits.timers_overlay_popup;
+    assert!(popup.bottom() <= rows, "{popup:?}");
+    let lines: Vec<String> = (popup.y..popup.bottom())
+        .map(|y| row_text(&frame, Rect::new(popup.x, y, popup.width, 1)))
+        .collect();
+    let text = lines.join("\n");
+    assert!(text.contains("more in the overlay"), "{text}");
+    let buttons = lines
+        .iter()
+        .position(|line| line.contains("open tab"))
+        .expect("the buttons");
+    assert_eq!(buttons, lines.len() - 2, "the last inner row\n{text}");
+    assert!(!lines[buttons].contains("row "), "{text}");
 }

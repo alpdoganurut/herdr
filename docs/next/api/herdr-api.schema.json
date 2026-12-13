@@ -14870,14 +14870,6 @@
         "AgentTimersInfo": {
           "description": "`agents.timers`: one agent's schedules and waits.",
           "properties": {
-            "crons": {
-              "default": [],
-              "description": "Soonest first; entries without a time last.",
-              "items": {
-                "$ref": "#/schemas/success_response/$defs/AgentTimerCron"
-              },
-              "type": "array"
-            },
             "group_label": {
               "type": [
                 "string",
@@ -14892,6 +14884,14 @@
             },
             "pane_id": {
               "type": "string"
+            },
+            "schedules": {
+              "default": [],
+              "description": "Soonest first; entries without a time last.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/AgentTimerCron"
+              },
+              "type": "array"
             },
             "tab_id": {
               "type": "string"

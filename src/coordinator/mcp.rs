@@ -4680,7 +4680,7 @@ mod tests {
                     Ok(json!({ "type": "agent_timers", "agents": [{
                         "pane_id": "w2:p3", "tab_id": "w2:t3", "workspace_id": "w2",
                         "name": "rev", "tab_label": "review", "group_label": "demo",
-                        "crons": [{ "id": "c1", "kind": "loop", "schedule": "*/30 * * * *",
+                        "schedules": [{ "id": "c1", "kind": "loop", "schedule": "*/30 * * * *",
                             "human": "every 30m", "next_fire_at_ms": crate::agent_timers::unix_now_ms() + 1_410_000,
                             "approx": true, "prompt": "roll up lane reports" }],
                         "waits": [{ "id": "s1", "kind": "shell", "description": "cargo test",
@@ -4950,7 +4950,7 @@ mod tests {
     // Fork (timers): agents_timers is a read tool for any caller: one
     // header per agent, its schedules and waits, and the `~` note.
     #[test]
-    fn agents_timers_lists_schedules_and_waits_as_text() {
+    fn fork_smoke_agents_timers_lists_schedules_and_waits_as_text() {
         let (dir, world) = world("mcp-timers");
         let mut s = session(&world, "w2:p4", Verdict::Verified);
         let out = call(&mut s, "agents_timers", json!({ "target": "rev" }));

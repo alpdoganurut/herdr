@@ -41,24 +41,53 @@ pub(crate) const ID_MAX_LEN: usize = 128;
 pub(crate) const TIMER_LIMIT: usize = 64;
 const WAKE_LIMIT: usize = 16;
 
-/// `text` on one line (whitespace runs become one space), trimmed, at most
-/// `max` characters; `None` when empty.
+/// Bidirectional formatting characters, which could reorder what a
+/// terminal shows around them.
+fn is_bidi_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// `text` on one line (whitespace runs and control characters become one
+/// space, bidirectional controls go), trimmed, at most `max` characters;
+/// `None` when empty.
 pub(crate) fn clean_text(text: &str, max: usize) -> Option<String> {
+    let filtered: String = text
+        .chars()
+        .filter(|character| !is_bidi_control(*character))
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
     let mut out = String::new();
     let mut count = 0;
-    for word in text.split_whitespace() {
+    'words: for word in filtered.split_whitespace() {
         for (index, character) in std::iter::once(' ').chain(word.chars()).enumerate() {
             if index == 0 && out.is_empty() {
                 continue;
             }
             if count == max {
-                return Some(out);
+                break 'words;
             }
             out.push(character);
             count += 1;
         }
     }
-    (!out.is_empty()).then_some(out)
+    let out = out.trim_end();
+    (!out.is_empty()).then(|| out.to_owned())
+}
+
+/// A next fire: Unix milliseconds, and whether herdr computed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Fire {
+    pub(crate) at_ms: u64,
+    pub(crate) approx: bool,
 }
 
 /// A pending one-shot from ScheduleWakeup, until a list names its cron.
@@ -83,13 +112,24 @@ struct CronState {
     exact_ms: Option<u64>,
     /// ScheduleWakeup's reason.
     reason: Option<String>,
-    /// The cached next fire (`refresh`): time and whether approximate.
-    next: Option<(u64, bool)>,
+    /// The cached next fire (`refresh`).
+    next: Option<Fire>,
+    /// `schedule` parsed once.
+    expr: Option<CronExpr>,
+    /// A one-shot without Claude's exact time: its first computed fire,
+    /// kept (due once passed) until it goes or its schedule changes.
+    pinned_ms: Option<u64>,
 }
 
 impl CronState {
     fn kind(&self) -> AgentTimerKind {
         timer_kind(self.recurring, self.is_loop, &self.schedule)
+    }
+
+    /// The fire this entry stands for, without recomputing: Claude's exact
+    /// time, else a one-shot's pinned one.
+    fn known_fire(&self) -> Option<u64> {
+        self.exact_ms.or(self.pinned_ms.filter(|_| !self.recurring))
     }
 }
 
@@ -179,6 +219,7 @@ impl AgentTimers {
             }
             let previous = self.crons.iter().find(|cron| cron.id == id);
             let schedule = clean_text(&report.schedule, SCHEDULE_MAX_CHARS).unwrap_or_default();
+            let same_schedule = previous.is_some_and(|cron| cron.schedule == schedule);
             let mut entry = CronState {
                 id: id.to_owned(),
                 recurring: report.recurring,
@@ -191,6 +232,10 @@ impl AgentTimers {
                 exact_ms: previous.and_then(|cron| cron.exact_ms),
                 reason: previous.and_then(|cron| cron.reason.clone()),
                 next: previous.and_then(|cron| cron.next),
+                expr: CronExpr::parse(&schedule),
+                pinned_ms: previous
+                    .filter(|_| same_schedule)
+                    .and_then(|cron| cron.pinned_ms),
                 schedule,
             };
             if !entry.recurring && entry.reason.is_none() {
@@ -217,14 +262,16 @@ impl AgentTimers {
 
     /// CronCreate: add or update the job with its exact time.
     pub(crate) fn job_created(&mut self, job: &TimerJobReport) -> bool {
-        let Some(entry) = job_state(job, None) else {
+        let index = self
+            .crons
+            .iter()
+            .position(|cron| valid_id(&job.id) == Some(cron.id.as_str()));
+        let Some(entry) = job_state(job, index.map(|index| &self.crons[index])) else {
             return false;
         };
-        match self.crons.iter().position(|cron| cron.id == entry.id) {
-            Some(index) => {
-                let reason = self.crons[index].reason.take();
-                self.crons[index] = CronState { reason, ..entry };
-            }
+        match index {
+            Some(index) if self.crons[index] == entry => return false,
+            Some(index) => self.crons[index] = entry,
             None if self.crons.len() < TIMER_LIMIT => self.crons.push(entry),
             None => return false,
         }
@@ -236,6 +283,7 @@ impl AgentTimers {
     /// and a pending wake whose time and prompt match a one-shot names it.
     pub(crate) fn jobs_listed(&mut self, jobs: &[TimerJobReport]) -> bool {
         let mut next: Vec<CronState> = Vec::new();
+        let wakes_before = self.wakes.len();
         for job in jobs.iter().take(TIMER_LIMIT) {
             let previous = self.crons.iter().find(|cron| cron.id == job.id);
             let Some(mut entry) = job_state(job, previous) else {
@@ -254,9 +302,12 @@ impl AgentTimers {
             }
             next.push(entry);
         }
+        let changed = next != self.crons || self.wakes.len() != wakes_before;
         self.crons = next;
-        self.touch();
-        true
+        if changed {
+            self.touch();
+        }
+        changed
     }
 
     /// CronDelete: the job is gone.
@@ -270,8 +321,10 @@ impl AgentTimers {
         changed
     }
 
-    /// ScheduleWakeup: a one-shot whose cron id is not known yet.
-    pub(crate) fn wake_scheduled(&mut self, wake: &TimerWakeReport) -> bool {
+    /// ScheduleWakeup: a one-shot whose cron id is not known yet. A
+    /// self-paced loop's earlier one-shot (or pending wake) for the same
+    /// prompt whose time passed (`now_ms`) has fired: it goes.
+    pub(crate) fn wake_scheduled(&mut self, wake: &TimerWakeReport, now_ms: u64) -> bool {
         let pending = PendingWake {
             at_ms: wake.scheduled_for_ms,
             prompt: wake
@@ -283,6 +336,21 @@ impl AgentTimers {
                 .as_deref()
                 .and_then(|reason| clean_text(reason, PROMPT_MAX_CHARS)),
         };
+        let crons_before = self.crons.len();
+        let wakes_before = self.wakes.len();
+        self.crons.retain(|cron| {
+            cron.recurring
+                || !(cron.is_loop || prompts_match(&cron.prompt, &pending.prompt))
+                || cron
+                    .known_fire()
+                    .is_none_or(|at| at > now_ms || at == pending.at_ms)
+        });
+        self.wakes.retain(|earlier| {
+            earlier.at_ms > now_ms
+                || earlier.at_ms == pending.at_ms
+                || !prompts_match(&earlier.prompt, &pending.prompt)
+        });
+        let dropped = self.crons.len() != crons_before || self.wakes.len() != wakes_before;
         // A cron already listed for it (a CronList ran first) takes it.
         if let Some(cron) = self.crons.iter_mut().find(|cron| {
             !cron.recurring
@@ -290,14 +358,20 @@ impl AgentTimers {
                 && prompts_match(&cron.prompt, &pending.prompt)
         }) {
             if cron.reason == pending.reason {
-                return false;
+                if dropped {
+                    self.touch();
+                }
+                return dropped;
             }
             cron.reason = pending.reason;
             self.touch();
             return true;
         }
         if self.wakes.contains(&pending) {
-            return false;
+            if dropped {
+                self.touch();
+            }
+            return dropped;
         }
         if self.wakes.len() >= WAKE_LIMIT {
             self.wakes.remove(0);
@@ -383,33 +457,39 @@ impl AgentTimers {
     }
 
     /// Recompute every entry's next fire at `now_ms` (`offset_secs`: the
-    /// local UTC offset) and the soonest one; returns the soonest fire that
-    /// lies ahead (the next time a refresh changes something).
-    pub(crate) fn refresh(&mut self, now_ms: u64, offset_secs: i64) -> Option<u64> {
-        let mut soonest: Option<(u64, bool)> = None;
-        let mut ahead: Option<u64> = None;
+    /// local UTC offset) and the soonest one (the soonest ahead; a due one
+    /// only when none lies ahead). Returns the soonest fire ahead (the next
+    /// time a refresh changes something) and whether anything published
+    /// changed.
+    pub(crate) fn refresh(&mut self, now_ms: u64, offset_secs: i64) -> (Option<u64>, bool) {
+        let mut changed = false;
+        let mut fires: Vec<Fire> = Vec::new();
         for cron in &mut self.crons {
-            cron.next = next_fire(cron, now_ms, offset_secs);
-            if let Some((at, approx)) = cron.next {
-                if soonest.is_none_or(|(best, _)| at < best) {
-                    soonest = Some((at, approx));
-                }
-                if at > now_ms {
-                    ahead = Some(ahead.map_or(at, |best| best.min(at)));
-                }
+            let next = next_fire(cron, now_ms, offset_secs);
+            if !cron.recurring && cron.exact_ms.is_none() && cron.pinned_ms.is_none() {
+                cron.pinned_ms = next.map(|fire| fire.at_ms);
             }
+            changed |= cron.next != next;
+            cron.next = next;
+            fires.extend(next);
         }
-        for wake in &self.wakes {
-            if soonest.is_none_or(|(best, _)| wake.at_ms < best) {
-                soonest = Some((wake.at_ms, false));
-            }
-            if wake.at_ms > now_ms {
-                ahead = Some(ahead.map_or(wake.at_ms, |best| best.min(wake.at_ms)));
-            }
-        }
-        self.summary.next_fire_at_ms = soonest.map(|(at, _)| at);
-        self.summary.next_fire_approx = soonest.is_some_and(|(_, approx)| approx);
-        ahead
+        fires.extend(self.wakes.iter().map(|wake| Fire {
+            at_ms: wake.at_ms,
+            approx: false,
+        }));
+        let ahead = fires
+            .iter()
+            .filter(|fire| fire.at_ms > now_ms)
+            .min_by_key(|fire| fire.at_ms)
+            .copied();
+        let soonest = ahead.or_else(|| fires.iter().min_by_key(|fire| fire.at_ms).copied());
+        let next_fire_at_ms = soonest.map(|fire| fire.at_ms);
+        let next_fire_approx = soonest.is_some_and(|fire| fire.approx);
+        changed |= (self.summary.next_fire_at_ms, self.summary.next_fire_approx)
+            != (next_fire_at_ms, next_fire_approx);
+        self.summary.next_fire_at_ms = next_fire_at_ms;
+        self.summary.next_fire_approx = next_fire_approx;
+        (ahead.map(|fire| fire.at_ms), changed)
     }
 
     /// The schedules, soonest first (entries without a time last), from
@@ -426,8 +506,8 @@ impl AgentTimers {
                     .human
                     .clone()
                     .or_else(|| human_schedule(&cron.schedule, cron.recurring)),
-                next_fire_at_ms: cron.next.map(|(at, _)| at),
-                approx: cron.next.is_some_and(|(_, approx)| approx),
+                next_fire_at_ms: cron.next.map(|fire| fire.at_ms),
+                approx: cron.next.is_some_and(|fire| fire.approx),
                 prompt: cron.prompt.clone(),
                 reason: cron.reason.clone(),
             })
@@ -463,14 +543,17 @@ fn prompts_match(left: &Option<String>, right: &Option<String>) -> bool {
 /// its id, whose reason carries over).
 fn job_state(job: &TimerJobReport, previous: Option<&CronState>) -> Option<CronState> {
     let id = valid_id(&job.id)?;
+    let schedule = job
+        .cron
+        .as_deref()
+        .and_then(|cron| clean_text(cron, SCHEDULE_MAX_CHARS))
+        .or_else(|| previous.map(|cron| cron.schedule.clone()))
+        .unwrap_or_default();
     Some(CronState {
         id: id.to_owned(),
-        schedule: job
-            .cron
-            .as_deref()
-            .and_then(|cron| clean_text(cron, SCHEDULE_MAX_CHARS))
-            .or_else(|| previous.map(|cron| cron.schedule.clone()))
-            .unwrap_or_default(),
+        expr: CronExpr::parse(&schedule),
+        pinned_ms: None,
+        schedule,
         recurring: job.recurring,
         is_loop: previous.is_some_and(|cron| cron.is_loop),
         prompt: job
@@ -481,16 +564,17 @@ fn job_state(job: &TimerJobReport, previous: Option<&CronState>) -> Option<CronS
         human: job
             .human
             .as_deref()
-            .and_then(|human| clean_text(human, SCHEDULE_MAX_CHARS)),
+            .and_then(|human| clean_text(human, SCHEDULE_MAX_CHARS))
+            .or_else(|| previous.and_then(|cron| cron.human.clone())),
         exact_ms: job.next_fire_at_ms,
         reason: previous.and_then(|cron| cron.reason.clone()),
-        next: None,
+        next: previous.and_then(|cron| cron.next),
     })
 }
 
 /// Whether a pending wake is the one-shot `entry` (same prompt when both
-/// have one, the expression's minute and hour equal to the wake's local
-/// time).
+/// have one, the expression's minute and hour within a minute of the
+/// wake's local time).
 fn wake_matches_schedule(wake: &PendingWake, entry: &CronState, offset_secs: i64) -> bool {
     if !prompts_match(&wake.prompt, &entry.prompt) {
         return false;
@@ -504,21 +588,36 @@ fn wake_matches_schedule(wake: &PendingWake, entry: &CronState, offset_secs: i64
     };
     let local = (wake.at_ms / 1000) as i64 + offset_secs;
     let minute_of_day = local.rem_euclid(86_400) / 60;
-    minute_of_day == hour * 60 + minute
+    matches!(
+        (minute_of_day - (hour * 60 + minute)).rem_euclid(1440),
+        0 | 1 | 1439
+    )
 }
 
 /// An entry's next fire at `now_ms`: Claude's exact time while it lies
-/// ahead (a one-shot keeps it once due: it has not run yet), else computed
-/// from the expression (approximate).
-fn next_fire(cron: &CronState, now_ms: u64, offset_secs: i64) -> Option<(u64, bool)> {
+/// ahead (a one-shot keeps it once due: it has not run yet), a one-shot's
+/// pinned first computed fire, else computed from the expression
+/// (approximate).
+fn next_fire(cron: &CronState, now_ms: u64, offset_secs: i64) -> Option<Fire> {
     match cron.exact_ms {
-        Some(exact) if exact > now_ms || !cron.recurring => return Some((exact, false)),
+        Some(exact) if exact > now_ms || !cron.recurring => {
+            return Some(Fire {
+                at_ms: exact,
+                approx: false,
+            })
+        }
         _ => {}
     }
-    let expression = CronExpr::parse(&cron.schedule)?;
-    expression
-        .next_after(now_ms, offset_secs)
-        .map(|at| (at, true))
+    if let Some(pinned) = cron.pinned_ms.filter(|_| !cron.recurring) {
+        return Some(Fire {
+            at_ms: pinned,
+            approx: true,
+        });
+    }
+    cron.expr?.next_after(now_ms, offset_secs).map(|at| Fire {
+        at_ms: at,
+        approx: true,
+    })
 }
 
 /// A recurring job is a loop when Claude flags it or it fires every N
@@ -636,15 +735,15 @@ impl CronExpr {
         })
     }
 
+    /// Vixie cron's rule: when either day field starts with `*` both masks
+    /// apply (`*/2` keeps its step); when both are restricted, either one.
     fn day_matches(&self, date: time::Date) -> bool {
         let day = self.days & (1 << date.day()) != 0;
         let weekday = self.weekdays & (1 << date.weekday().number_days_from_sunday()) != 0;
-        match (self.days_any, self.weekdays_any) {
-            (true, true) => true,
-            (true, false) => weekday,
-            (false, true) => day,
-            // Both restricted: either one (cron's rule).
-            (false, false) => day || weekday,
+        if self.days_any || self.weekdays_any {
+            day && weekday
+        } else {
+            day || weekday
         }
     }
 
@@ -720,27 +819,24 @@ fn parse_field(text: &str, min: u32, max: u32, names: &[&str]) -> Option<(u64, b
         let mut current = from;
         while current <= to {
             mask |= 1 << current;
-            current += step;
+            let Some(after) = current.checked_add(step) else {
+                break;
+            };
+            current = after;
         }
     }
     Some((mask, any))
 }
 
-/// The local UTC offset now, in whole minutes (as seconds).
+/// The local UTC offset now, in whole minutes (as seconds; the
+/// coordinator's helper).
 pub(crate) fn local_offset_secs() -> i64 {
-    let now_ms = unix_now_ms();
-    crate::platform::local_datetime()
-        .map(|local| local.assume_utc().unix_timestamp() - (now_ms / 1000) as i64)
-        .map(|seconds| (seconds as f64 / 60.0).round() as i64 * 60)
-        .unwrap_or(0)
+    crate::coordinator::watch::local_offset_s()
 }
 
 /// Unix milliseconds now.
 pub(crate) fn unix_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+    crate::codex_sessions::now_unix_ms()
 }
 
 /// A span for text output: `<1m`, `12m`, `1h13`, `2d3h`.
@@ -780,7 +876,7 @@ pub(crate) fn timers_text_lines(
     let mut order: Vec<&crate::api::schema::AgentTimersInfo> = agents.iter().collect();
     order.sort_by_key(|agent| {
         let next = agent
-            .crons
+            .schedules
             .iter()
             .filter_map(|cron| cron.next_fire_at_ms)
             .min();
@@ -804,10 +900,10 @@ pub(crate) fn timers_text_lines(
         }
         header.push_str(&format!(" ({})", agent.pane_id));
         lines.push(header);
-        if agent.crons.is_empty() && agent.waits.is_empty() {
+        if agent.schedules.is_empty() && agent.waits.is_empty() {
             lines.push("  no schedules or waits".into());
         }
-        for cron in &agent.crons {
+        for cron in &agent.schedules {
             let (glyph, kind) = match cron.kind {
                 AgentTimerKind::Loop => ("\u{27F3}", "loop"),
                 AgentTimerKind::Cron => ("\u{2731}", "cron"),
@@ -977,7 +1073,16 @@ mod tests {
     fn text_is_one_line_and_capped() {
         assert_eq!(clean_text("  a\n\tb  c ", 10).as_deref(), Some("a b c"));
         assert_eq!(clean_text("abcdef", 3).as_deref(), Some("abc"));
-        assert_eq!(clean_text("ab cd", 3).as_deref(), Some("ab "));
+        assert_eq!(
+            clean_text("ab cd", 3).as_deref(),
+            Some("ab"),
+            "no trailing space"
+        );
+        assert_eq!(
+            clean_text("a\u{202E}b\u{0007}c\u{2066}", 10).as_deref(),
+            Some("ab c"),
+            "bidi controls go, other controls are spaces"
+        );
         assert_eq!(clean_text(" \n ", 3), None);
     }
 
@@ -1031,11 +1136,14 @@ mod tests {
             at(4, 15, offset) + 86_400_000
         )));
         let wake_at = at(17, 6, offset);
-        assert!(timers.wake_scheduled(&TimerWakeReport {
-            scheduled_for_ms: wake_at,
-            prompt: Some("look at lane R".into()),
-            reason: Some("check lane R merge".into()),
-        }));
+        assert!(timers.wake_scheduled(
+            &TimerWakeReport {
+                scheduled_for_ms: wake_at,
+                prompt: Some("look at lane R".into()),
+                reason: Some("check lane R merge".into()),
+            },
+            NOW
+        ));
         assert_eq!(timers.kind_counts(), (1, 0, 2));
         assert!(timers.job_deleted("c8b22cb0"));
         assert!(!timers.job_deleted("c8b22cb0"));
@@ -1054,7 +1162,7 @@ mod tests {
             offset,
         ));
         assert_eq!(timers.kind_counts(), (1, 0, 1));
-        let ahead = timers.refresh(NOW, offset);
+        let (ahead, _) = timers.refresh(NOW, offset);
         assert_eq!(ahead, Some(exact));
         let view = timers.crons_view();
         assert_eq!(view[0].id.as_deref(), Some("ca70578d"));
@@ -1102,17 +1210,23 @@ mod tests {
     fn a_list_names_a_pending_wake_by_its_exact_time() {
         let mut timers = AgentTimers::default();
         let wake_at = NOW + 20 * 60_000;
-        timers.wake_scheduled(&TimerWakeReport {
-            scheduled_for_ms: wake_at,
-            prompt: Some("p".into()),
-            reason: Some("r".into()),
-        });
+        timers.wake_scheduled(
+            &TimerWakeReport {
+                scheduled_for_ms: wake_at,
+                prompt: Some("p".into()),
+                reason: Some("r".into()),
+            },
+            NOW,
+        );
         // A repeat is not a second wake.
-        assert!(!timers.wake_scheduled(&TimerWakeReport {
-            scheduled_for_ms: wake_at,
-            prompt: Some("p".into()),
-            reason: Some("r".into()),
-        }));
+        assert!(!timers.wake_scheduled(
+            &TimerWakeReport {
+                scheduled_for_ms: wake_at,
+                prompt: Some("p".into()),
+                reason: Some("r".into()),
+            },
+            NOW
+        ));
         timers.jobs_listed(&[TimerJobReport {
             id: "w1".into(),
             cron: Some("12 14 * * *".into()),
@@ -1139,7 +1253,7 @@ mod tests {
                 name: Some("kr-lead".into()),
                 tab_label: Some("kr-lead".into()),
                 group_label: Some("Kingdom Road".into()),
-                crons,
+                schedules: crons,
                 waits,
             };
         let cron = |kind, schedule: &str, at: Option<u64>, approx, prompt: &str| AgentTimerCron {
@@ -1203,6 +1317,136 @@ mod tests {
         assert_eq!(lines[5], APPROX_NOTE);
         assert_eq!(span_text(73 * 60_000), "1h13");
         assert_eq!(span_text(3 * 86_400_000 + 3_600_000), "3d1h");
+    }
+
+    // Audit: an oversized step parses without overflow; a `*` day field
+    // keeps its mask (`*/2`), and both restricted day fields match either.
+    #[test]
+    fn steps_never_overflow_and_star_day_fields_keep_their_step() {
+        let expr = CronExpr::parse("1/4294967295 * * * *").expect("parses");
+        assert_eq!(expr.next_after(NOW, 0), Some(at(14, 1, 0)));
+        // 2026-12-13 is odd: `*/2` days are 1, 3, …, so the 13th matches,
+        // the 14th does not.
+        let every_other = CronExpr::parse("0 9 */2 * *").unwrap();
+        assert_eq!(
+            every_other.next_after(NOW, 0),
+            Some(at(9, 0, 0) + 2 * 86_400_000)
+        );
+        let odd_monday = CronExpr::parse("0 9 */2 * 1").unwrap();
+        // Both masks: an odd day that is a Monday (the 21st).
+        assert_eq!(
+            odd_monday.next_after(NOW, 0),
+            Some(at(9, 0, 0) + 8 * 86_400_000)
+        );
+    }
+
+    // Audit: a one-shot known only from session_crons keeps its first
+    // computed fire and shows due once it passed; a new schedule re-pins.
+    #[test]
+    fn a_one_shot_without_an_exact_time_stays_due_until_it_goes() {
+        let mut timers = AgentTimers::default();
+        timers.replace_crons(&[cron("w1", "0 14 * * *", false, "p", true)], 0);
+        timers.refresh(NOW, 0);
+        let first = timers.crons_view()[0].next_fire_at_ms.unwrap();
+        assert_eq!(first, at(14, 0, 0));
+        let later = first + 5 * 60_000;
+        timers.refresh(later, 0);
+        let view = timers.crons_view();
+        assert_eq!(view[0].next_fire_at_ms, Some(first), "due, not tomorrow");
+        assert!(view[0].approx);
+        // The same list again keeps the pin; a changed schedule re-pins.
+        timers.replace_crons(&[cron("w1", "0 14 * * *", false, "p", true)], 0);
+        timers.refresh(later, 0);
+        assert_eq!(timers.crons_view()[0].next_fire_at_ms, Some(first));
+        timers.replace_crons(&[cron("w1", "30 15 * * *", false, "p", true)], 0);
+        timers.refresh(later, 0);
+        assert_eq!(timers.crons_view()[0].next_fire_at_ms, Some(at(15, 30, 0)));
+    }
+
+    // Audit: a self-paced loop's next iteration: the fired one-shot goes
+    // when the new wake arrives, and the soonest fire ahead wins over a
+    // due one.
+    #[test]
+    fn a_loops_next_wake_replaces_the_fired_one_shot() {
+        let mut timers = AgentTimers::default();
+        let first = NOW - 60_000;
+        timers.wake_scheduled(
+            &TimerWakeReport {
+                scheduled_for_ms: first,
+                prompt: Some("tick".into()),
+                reason: Some("first".into()),
+            },
+            first - 60_000,
+        );
+        timers.replace_crons(&[cron("a1", "51 13 * * *", false, "tick", true)], 0);
+        timers.refresh(NOW, 0);
+        assert_eq!(timers.kind_counts(), (0, 0, 1));
+        let second = NOW + 10 * 60_000;
+        assert!(timers.wake_scheduled(
+            &TimerWakeReport {
+                scheduled_for_ms: second,
+                prompt: Some("tick".into()),
+                reason: Some("second".into()),
+            },
+            NOW,
+        ));
+        assert_eq!(timers.kind_counts(), (0, 0, 1), "no double count");
+        timers.refresh(NOW, 0);
+        let view = timers.crons_view();
+        assert_eq!(view.len(), 1);
+        assert_eq!(view[0].reason.as_deref(), Some("second"));
+        assert_eq!(timers.summary.next_fire_at_ms, Some(second));
+        // Another prompt's one-shot stays; the summary names the soonest
+        // fire ahead.
+        timers.replace_crons(
+            &[
+                cron("b1", "50 13 * * *", false, "other", false),
+                cron("a2", "2 14 * * *", false, "tick", true),
+            ],
+            0,
+        );
+        timers.refresh(NOW, 0);
+        assert_eq!(timers.crons_view().len(), 2);
+        assert_eq!(timers.summary.next_fire_at_ms, Some(second));
+    }
+
+    #[test]
+    fn a_wake_matches_its_cron_within_a_minute() {
+        let mut timers = AgentTimers::default();
+        let wake_at = at(14, 5, 0) + 59_000;
+        timers.wake_scheduled(
+            &TimerWakeReport {
+                scheduled_for_ms: wake_at,
+                prompt: Some("p".into()),
+                reason: Some("r".into()),
+            },
+            NOW,
+        );
+        timers.replace_crons(&[cron("w1", "6 14 * * *", false, "p", true)], 0);
+        timers.refresh(NOW, 0);
+        assert_eq!(timers.crons_view()[0].reason.as_deref(), Some("r"));
+        assert_eq!(timers.crons_view()[0].next_fire_at_ms, Some(wake_at));
+    }
+
+    // The hook asset caps text at the lengths the server keeps.
+    #[test]
+    fn the_hook_caps_match_the_server_limits() {
+        let asset = include_str!("integration/assets/claude/herdr-agent-state.sh");
+        for (needle, limit) in [
+            ("capped(entry.get(\"prompt\"), ", PROMPT_MAX_CHARS),
+            ("capped(cron.get(\"prompt\"), ", PROMPT_MAX_CHARS),
+            ("capped(tool_input.get(key), ", PROMPT_MAX_CHARS),
+            ("(\"description\", ", DESCRIPTION_MAX_CHARS),
+            ("(\"command\", ", COMMAND_MAX_CHARS),
+            ("capped(cron.get(\"schedule\"), ", SCHEDULE_MAX_CHARS),
+            ("capped(entry.get(\"humanSchedule\"), ", SCHEDULE_MAX_CHARS),
+        ] {
+            assert!(
+                asset.contains(&format!("{needle}{limit})")),
+                "{needle}{limit}) in the hook asset"
+            );
+        }
+        assert!(asset.contains(&format!("[:{ID_MAX_LEN}]")));
     }
 
     #[test]

@@ -550,7 +550,7 @@ fn pane_report_timers_and_agents_timers_round_trip() {
             name: None,
             tab_label: None,
             group_label: None,
-            crons: vec![AgentTimerCron {
+            schedules: vec![AgentTimerCron {
                 id: Some("ca70578d".into()),
                 kind: AgentTimerKind::Loop,
                 schedule: "*/30 * * * *".into(),
@@ -565,8 +565,8 @@ fn pane_report_timers_and_agents_timers_round_trip() {
     };
     let json = serde_json::to_value(&result).unwrap();
     assert_eq!(json["type"], "agent_timers");
-    assert_eq!(json["agents"][0]["crons"][0]["kind"], "loop");
-    assert_eq!(json["agents"][0]["crons"][0]["approx"], true);
+    assert_eq!(json["agents"][0]["schedules"][0]["kind"], "loop");
+    assert_eq!(json["agents"][0]["schedules"][0]["approx"], true);
 }
 
 #[test]

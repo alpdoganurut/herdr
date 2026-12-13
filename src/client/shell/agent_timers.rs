@@ -37,7 +37,7 @@ pub(crate) struct ClientFire {
 #[derive(Debug, Clone)]
 pub(crate) struct ClientTimerAgent {
     pub(crate) info: AgentTimersInfo,
-    /// Aligned with `info.crons`.
+    /// Aligned with `info.schedules`.
     pub(crate) fires: Vec<Option<ClientFire>>,
     /// Aligned with `info.waits`: when each started, and its local clock.
     pub(crate) since: Vec<(Instant, StackStr<8>)>,
@@ -97,7 +97,7 @@ impl ClientAgentTimersState {
             .into_iter()
             .map(|info| {
                 let fires: Vec<Option<ClientFire>> = info
-                    .crons
+                    .schedules
                     .iter()
                     .map(|cron| {
                         cron.next_fire_at_ms.map(|at| ClientFire {
@@ -118,7 +118,7 @@ impl ClientAgentTimersState {
                     })
                     .collect();
                 let mut counts = [0u16; 4];
-                for cron in &info.crons {
+                for cron in &info.schedules {
                     let slot = match cron.kind {
                         AgentTimerKind::Loop => 0,
                         AgentTimerKind::Cron => 1,
@@ -127,7 +127,14 @@ impl ClientAgentTimersState {
                     counts[slot] = counts[slot].saturating_add(1);
                 }
                 counts[3] = u16::try_from(info.waits.len()).unwrap_or(u16::MAX);
-                let next = fires.iter().flatten().min_by_key(|fire| fire.at).copied();
+                // The soonest fire ahead; a due one only when none is.
+                let next = fires
+                    .iter()
+                    .flatten()
+                    .filter(|fire| fire.at > received)
+                    .min_by_key(|fire| fire.at)
+                    .or_else(|| fires.iter().flatten().min_by_key(|fire| fire.at))
+                    .copied();
                 ClientTimerAgent {
                     info,
                     fires,
@@ -262,7 +269,7 @@ mod tests {
                 name: None,
                 tab_label: None,
                 group_label: None,
-                crons: vec![
+                schedules: vec![
                     AgentTimerCron {
                         id: Some("a".into()),
                         kind: AgentTimerKind::Loop,

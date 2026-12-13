@@ -106,10 +106,9 @@ impl App {
                         .id
                         .as_deref()
                         .is_some_and(|job| timers.job_deleted(job.trim())),
-                    TimerReportEvent::Wakeup => params
-                        .wake
-                        .as_ref()
-                        .is_some_and(|wake| timers.wake_scheduled(wake)),
+                    TimerReportEvent::Wakeup => params.wake.as_ref().is_some_and(|wake| {
+                        timers.wake_scheduled(wake, crate::agent_timers::unix_now_ms())
+                    }),
                 });
             }
         }
@@ -122,7 +121,12 @@ impl App {
         id: String,
         params: AgentsTimersParams,
     ) -> String {
-        self.refresh_agent_timers(Instant::now());
+        // A passed deadline first (it pushes); a refresh that still moves a
+        // published time pushes too, so clients never lag the answer.
+        let now = Instant::now();
+        if !self.handle_agent_timers_deadline(now) && self.refresh_agent_timers(now) {
+            self.bump_agent_timers_view_rev();
+        }
         let only = match params.target.as_deref().map(str::trim) {
             Some(target) if !target.is_empty() => match self.resolve_model_tab(target) {
                 Ok(resolved) => Some(match resolved.pane_id {
@@ -182,7 +186,7 @@ impl App {
                             .filter(|label| !label.is_empty()),
                         group_label: Some(self.group_label(ws_idx))
                             .filter(|label| !label.is_empty()),
-                        crons: terminal.agent_timer_crons(),
+                        schedules: terminal.agent_timer_crons(),
                         waits: terminal.agent_timer_waits(),
                     });
                 }
@@ -249,13 +253,16 @@ impl App {
     }
 
     /// Recompute every agent's next fires and the deadline of the soonest
-    /// one ahead.
-    fn refresh_agent_timers(&mut self, now: Instant) {
+    /// one ahead. Returns whether a published time changed.
+    fn refresh_agent_timers(&mut self, now: Instant) -> bool {
         let now_ms = crate::agent_timers::unix_now_ms();
         let offset = crate::agent_timers::local_offset_secs();
         let mut ahead: Option<u64> = None;
+        let mut changed = false;
         for terminal in self.state.terminals.values_mut() {
-            if let Some(at) = terminal.refresh_agent_timers(now_ms, offset) {
+            let (next, moved) = terminal.refresh_agent_timers(now_ms, offset);
+            changed |= moved;
+            if let Some(at) = next {
                 ahead = Some(ahead.map_or(at, |best| best.min(at)));
             }
         }
@@ -263,6 +270,7 @@ impl App {
         self.state.agent_timers_deadline = ahead.map(|at| {
             now + Duration::from_millis(at.saturating_sub(now_ms)) + Duration::from_secs(1)
         });
+        changed
     }
 
     fn bump_agent_timers_view_rev(&mut self) {
@@ -426,9 +434,9 @@ mod tests {
         let json = timers(&mut app);
         let agent = &json["result"]["agents"][0];
         assert_eq!(agent["pane_id"], pane_id(&app));
-        assert_eq!(agent["crons"][0]["kind"], "loop");
-        assert_eq!(agent["crons"][0]["next_fire_at_ms"], soon);
-        assert!(agent["crons"][0].get("approx").is_none(), "exact");
+        assert_eq!(agent["schedules"][0]["kind"], "loop");
+        assert_eq!(agent["schedules"][0]["next_fire_at_ms"], soon);
+        assert!(agent["schedules"][0].get("approx").is_none(), "exact");
         // The summary on the agent's info.
         let pane = app.state.workspaces[0].tabs[0].root_pane;
         let info = serde_json::to_value(app.agent_info(0, pane).unwrap()).unwrap();
@@ -467,10 +475,10 @@ mod tests {
         assert!(!response.contains("error"), "{response}");
         let json = timers(&mut app);
         let agent = &json["result"]["agents"][0];
-        assert_eq!(agent["crons"][1]["id"], "9d64");
-        assert_eq!(agent["crons"][1]["kind"], "wake");
-        assert_eq!(agent["crons"][1]["reason"], "check lane R merge");
-        assert_eq!(agent["crons"][1]["next_fire_at_ms"], wake);
+        assert_eq!(agent["schedules"][1]["id"], "9d64");
+        assert_eq!(agent["schedules"][1]["kind"], "wake");
+        assert_eq!(agent["schedules"][1]["reason"], "check lane R merge");
+        assert_eq!(agent["schedules"][1]["next_fire_at_ms"], wake);
         assert_eq!(agent["waits"][0]["id"], "bz9");
         assert_eq!(agent["waits"][0]["kind"], "shell");
         assert_eq!(agent["waits"][0]["command"], "cargo nextest run lane_r");
@@ -482,7 +490,7 @@ mod tests {
         );
         let json = timers(&mut app);
         assert_eq!(
-            json["result"]["agents"][0]["crons"]
+            json["result"]["agents"][0]["schedules"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -624,6 +632,29 @@ mod tests {
         assert!(app.state.agent_timers_view_rev > rev, "clients hear of it");
     }
 
+    // Audit: a query whose refresh moves a published time (a fire passed
+    // before its deadline ran) pushes too.
+    #[test]
+    fn a_query_after_a_passed_fire_pushes() {
+        let mut app = app();
+        let now_ms = crate::agent_timers::unix_now_ms();
+        timers_report(
+            &mut app,
+            serde_json::json!({"event": "listed", "jobs": [{
+                "id": "c1", "cron": "* * * * *", "recurring": true, "next_fire_at_ms": now_ms + 30_000,
+            }]}),
+        );
+        let rev = app.state.agent_timers_view_rev;
+        // The deadline passed: the query handles it first.
+        app.state.agent_timers_deadline = Some(Instant::now() - Duration::from_secs(1));
+        timers(&mut app);
+        assert!(app.state.agent_timers_view_rev > rev, "clients hear of it");
+        // Nothing moved: no push.
+        let rev = app.state.agent_timers_view_rev;
+        timers(&mut app);
+        assert_eq!(app.state.agent_timers_view_rev, rev);
+    }
+
     #[test]
     fn the_deadline_recomputes_a_passed_fire() {
         let mut app = app();
@@ -639,7 +670,7 @@ mod tests {
         let rev = app.state.agent_timers_view_rev;
         assert!(app.handle_agent_timers_deadline(deadline));
         assert!(app.state.agent_timers_view_rev > rev);
-        let crons = &app.agent_timers_infos(None)[0].crons;
+        let crons = &app.agent_timers_infos(None)[0].schedules;
         assert_eq!(crons[0].kind, AgentTimerKind::Loop);
         assert!(crons[0].next_fire_at_ms.is_some());
         // A due one-shot is never a deadline (it keeps its past time).

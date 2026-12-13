@@ -1224,7 +1224,13 @@ impl ClientShellState {
                 let rendered = super::timers_overlay::render_timers_overlay(
                     &mut composed,
                     timers,
-                    self.agent_timers.get(&timers.endpoint_id),
+                    // Only while the timers belong to the shown server's
+                    // boot (like the sidebar).
+                    super::agent_timers::active_agent_timers_of(
+                        &self.agent_timers,
+                        &timers.endpoint_id,
+                        Some(snapshot),
+                    ),
                     Some(snapshot),
                     self.sidebar_clock.unwrap_or_else(std::time::Instant::now),
                     &self.config.palette,
@@ -1234,7 +1240,7 @@ impl ClientShellState {
                 self.hits.timers_overlay_popup = rendered.area;
                 self.hits.timers_overlay = rendered.hits;
                 self.hits.timers_overlay_max_scroll = rendered.max_scroll;
-                self.hits.timers_overlay_page = rendered.area.height.saturating_sub(6);
+                self.hits.timers_overlay_page = rendered.page;
                 if let Some(deadline) = rendered.deadline {
                     self.hits.sidebar_clock_deadline = Some(
                         self.hits

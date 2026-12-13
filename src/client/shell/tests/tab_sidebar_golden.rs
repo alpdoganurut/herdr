@@ -633,7 +633,7 @@ fn golden_timers_tab() {
             "agents": [
                 {
                     "pane_id": "p_done", "tab_id": "t_done", "workspace_id": "ws_team",
-                    "crons": [],
+                    "schedules": [],
                     "waits": [
                         {"id": "w1", "kind": "workflow", "description": "review", "since_ms": server_now - 600_000},
                         {"id": "s1", "kind": "shell", "description": "cargo test", "since_ms": server_now - 60_000},
@@ -641,7 +641,7 @@ fn golden_timers_tab() {
                 },
                 {
                     "pane_id": "p_home", "tab_id": "t_home", "workspace_id": "ws_home",
-                    "crons": [{"id": "c1", "kind": "loop", "schedule": "*/30 * * * *", "next_fire_at_ms": server_now + 180_000}],
+                    "schedules": [{"id": "c1", "kind": "loop", "schedule": "*/30 * * * *", "next_fire_at_ms": server_now + 180_000}],
                     "waits": [{"id": "m1", "kind": "monitor", "description": "CI", "since_ms": server_now - 60_000}],
                 },
             ],

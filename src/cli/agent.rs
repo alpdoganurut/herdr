@@ -1106,7 +1106,7 @@ mod timers_tests {
     }
 
     #[test]
-    fn agent_timers_text_says_when_there_are_none_and_lists_agents() {
+    fn fork_smoke_agent_timers_text_says_when_there_are_none_and_lists_agents() {
         assert_eq!(
             format_agent_timers(&[], 0, 0),
             "no agent has a loop, cron, wake or background wait"
@@ -1115,7 +1115,7 @@ mod timers_tests {
             serde_json::from_value(serde_json::json!([{
                 "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1",
                 "tab_label": "kr-lead", "group_label": "Kingdom Road",
-                "crons": [{"id": "c1", "kind": "loop", "schedule": "*/30 * * * *",
+                "schedules": [{"id": "c1", "kind": "loop", "schedule": "*/30 * * * *",
                     "human": "every 30m", "next_fire_at_ms": 1_797_171_300_000_u64,
                     "prompt": "roll up lane reports"}],
                 "waits": [],

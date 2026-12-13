@@ -1287,7 +1287,9 @@ pub fn wake_prompt(dir: &Path, seq: u64) -> String {
     )
 }
 
-fn local_offset_s() -> i64 {
+/// The local UTC offset now, in whole minutes (as seconds). Fork (timers):
+/// also the timers' local time (src/agent_timers.rs).
+pub(crate) fn local_offset_s() -> i64 {
     crate::platform::local_datetime()
         .map(|local| local.assume_utc().unix_timestamp() - now_unix() as i64)
         .map(|seconds| (seconds as f64 / 60.0).round() as i64 * 60)

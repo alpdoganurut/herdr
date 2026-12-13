@@ -4086,10 +4086,10 @@ impl TerminalState {
     }
 
     /// Fork (timers): recompute the next fires at `now_ms`; returns the
-    /// soonest one ahead.
-    pub fn refresh_agent_timers(&mut self, now_ms: u64, offset_secs: i64) -> Option<u64> {
+    /// soonest one ahead and whether a published time changed.
+    pub fn refresh_agent_timers(&mut self, now_ms: u64, offset_secs: i64) -> (Option<u64>, bool) {
         if !self.agent_timers.has_schedules() {
-            return None;
+            return (None, false);
         }
         self.agent_timers.refresh(now_ms, offset_secs)
     }

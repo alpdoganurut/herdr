@@ -197,7 +197,7 @@ pub struct AgentTimersInfo {
     pub group_label: Option<String>,
     /// Soonest first; entries without a time last.
     #[serde(default)]
-    pub crons: Vec<AgentTimerCron>,
+    pub schedules: Vec<AgentTimerCron>,
     /// Oldest first.
     #[serde(default)]
     pub waits: Vec<AgentTimerWait>,

@@ -120,7 +120,7 @@ mod tests {
                 name: Some("kr-lead".into()),
                 tab_label: None,
                 group_label: None,
-                crons: vec![AgentTimerCron {
+                schedules: vec![AgentTimerCron {
                     id: Some("ca70578d".into()),
                     kind: AgentTimerKind::Loop,
                     schedule: "*/30 * * * *".into(),
@@ -150,9 +150,9 @@ mod tests {
         assert!(bare.agents.is_empty());
         // Fields and kinds a newer server adds are ignored.
         let newer = AgentTimersPayload::decode(
-            r#"{"boot_id":"b","revision":2,"extra":1,"agents":[{"pane_id":"w1:p1","tab_id":"w1:t1","workspace_id":"w1","crons":[{"kind":"relay","schedule":"","extra":2}],"waits":[]}]}"#,
+            r#"{"boot_id":"b","revision":2,"extra":1,"agents":[{"pane_id":"w1:p1","tab_id":"w1:t1","workspace_id":"w1","schedules":[{"kind":"relay","schedule":"","extra":2}],"waits":[]}]}"#,
         )
         .unwrap();
-        assert_eq!(newer.agents[0].crons[0].kind, AgentTimerKind::Unknown);
+        assert_eq!(newer.agents[0].schedules[0].kind, AgentTimerKind::Unknown);
     }
 }
