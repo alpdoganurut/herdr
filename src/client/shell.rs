@@ -33,6 +33,8 @@ mod info_dock_render;
 pub(super) use endpoints::*;
 /// Fork: agents' context use (`endpoint.agent-context.v1`).
 mod agent_context;
+/// Fork (timers): agents' schedules and waits (`endpoint.agent-timers.v1`).
+mod agent_timers;
 mod browser;
 // Fork (companion launcher): the browser dock and Browser view.
 mod browser_dock;
@@ -107,9 +109,13 @@ mod tab_sidebar_active;
 mod tab_sidebar_pins;
 /// Fork (sidebar v3): the tabs sidebar's Scheduled block.
 mod tab_sidebar_scheduled;
+/// Fork (timers): the Scheduled block's Timers tab.
+mod tab_sidebar_timers;
 mod team_overlay;
 mod teams;
 mod text_editor;
+/// Fork (timers): the timers popover and the Timers overlay.
+mod timers_overlay;
 /// Fork: panes in voice mode (`endpoint.voice.v1`), the tab recording mark.
 mod voice;
 mod word_selection;

@@ -800,6 +800,12 @@
           "description": "Open the Browser overlay: the herdr browser's profiles and tabs with who opened and last used each one; Enter focuses a tab's window, `s` starts or stops the profile, Esc closes. Unset by default; for example, open_browser = \"alt+b\"."
         },
         {
+          "key": "keys.open_timers",
+          "type": "keybinding",
+          "default": "unset",
+          "description": "Open the Timers overlay: every agent's loops, crons and one-shot wakes in the next two hours (by hour) and later, and the background work each one waits on; a click on a row opens its tab, Esc closes. Also in the launcher menu (`timers`) and the sidebar Scheduled block's Timers tab (`⤢`). Unset by default; for example, open_timers = \"alt+t\"."
+        },
+        {
           "key": "keys.open_coordinator",
           "type": "keybinding",
           "default": "unset",

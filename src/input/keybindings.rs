@@ -69,6 +69,8 @@ pub(crate) enum KeybindAction {
     ToggleTabSeen,
     OpenNews,
     OpenBrowser,
+    /// Fork (timers): open the Timers overlay (client-only).
+    OpenTimers,
     /// Fork: focus the coordinator tab (`coordinator.open`).
     OpenCoordinator,
     /// Fork: show or hide the focused tab's info pane (client-only).
@@ -188,6 +190,7 @@ pub(crate) fn resolve_non_indexed_action(
         (&keybinds.toggle_tab_seen, KeybindAction::ToggleTabSeen),
         (&keybinds.open_news, KeybindAction::OpenNews),
         (&keybinds.open_browser, KeybindAction::OpenBrowser),
+        (&keybinds.open_timers, KeybindAction::OpenTimers),
         (&keybinds.open_coordinator, KeybindAction::OpenCoordinator),
         (&keybinds.toggle_info_pane, KeybindAction::ToggleInfoPane),
         (

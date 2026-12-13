@@ -230,6 +230,7 @@ pub(super) fn render_tab_sidebar_with(
                 fixed_ids: fixed_tab_ids,
                 sections: sidebar_sections(config, state.active_view),
                 expanded_runs: Some(state.expanded_runs),
+                timers: state.agent_timers,
                 filter: state.sidebar_filter,
                 now: Some(state.now),
                 ..super::sidebar_model::ModelInputs::new(snapshot, state.active_collapsed_groups)

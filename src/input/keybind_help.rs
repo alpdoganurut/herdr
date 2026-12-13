@@ -202,6 +202,7 @@ pub(crate) fn keybind_help_groups(
                 ),
                 entry(binding_label(&keybinds.open_news), "open news"),
                 entry(binding_label(&keybinds.open_browser), "open browser"),
+                entry(binding_label(&keybinds.open_timers), "open timers"),
                 entry(
                     binding_label(&keybinds.open_coordinator),
                     "open coordinator",

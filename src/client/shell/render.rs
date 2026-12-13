@@ -298,6 +298,9 @@ pub(super) struct ShellRenderState<'a> {
     pub(super) pins_view: super::sidebar_model::PinsView,
     /// Fork (sidebar v3): the Scheduled block's view state.
     pub(super) scheduled_view: super::sidebar_model::ScheduledView,
+    /// Fork (timers): the active endpoint's agents' timers (the Timers
+    /// rows' times, the one-off model's input).
+    pub(super) agent_timers: Option<&'a super::agent_timers::ClientAgentTimersState>,
     /// Fork (sidebar v3): the active endpoint's pinned tabs (the one-off
     /// model's input).
     pub(super) tab_pins: Option<&'a super::tab_pins::ClientTabPinsState>,

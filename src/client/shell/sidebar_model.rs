@@ -182,9 +182,56 @@ pub(crate) struct ActiveView {
     pub(crate) hide_muted: bool,
 }
 
-/// The Pinned and Scheduled blocks' view state (sidebar v3), like Active's.
+/// The Pinned block's view state (sidebar v3), like Active's.
 pub(crate) type PinsView = ActiveView;
-pub(crate) type ScheduledView = ActiveView;
+
+/// The Scheduled block's view state (sidebar v3): Active's, and (timers)
+/// which of its two tabs was picked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ScheduledView {
+    /// `ui.sidebar_scheduled_agents`.
+    pub(crate) enabled: bool,
+    /// Folded to its header (persisted).
+    pub(crate) folded: bool,
+    /// Showing more than the cap (client-only).
+    pub(crate) expanded: bool,
+    /// Fork (timers): the Timers tab was picked (persisted); the block
+    /// shows the other tab while the picked one is empty.
+    pub(crate) timers: bool,
+}
+
+impl ScheduledView {
+    /// The view as a section (rows, overflow).
+    pub(crate) fn section(self) -> ActiveView {
+        ActiveView {
+            enabled: self.enabled,
+            folded: self.folded,
+            expanded: self.expanded,
+            hide_muted: false,
+        }
+    }
+
+    /// Fork (timers): whether the block shows its Timers tab for `model`:
+    /// the picked tab while it has entries, else the one that has.
+    pub(crate) fn shows_timers(self, model: &SidebarModel) -> bool {
+        if self.timers {
+            !model.timers.is_empty() || model.scheduled.is_empty()
+        } else {
+            model.scheduled.is_empty() && !model.timers.is_empty()
+        }
+    }
+}
+
+/// Fork (timers): one Timers row: an agent with a schedule or a wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TimerRow {
+    /// Index into `snapshot.tabs` of the agent's tab.
+    pub(crate) tab: u32,
+    /// Index into the timers push's `agents`.
+    pub(crate) agent: u32,
+    /// Index into `snapshot.agents` of the agent (its status icon).
+    pub(crate) status: Option<u32>,
+}
 
 /// Which optional blocks the model lists (`ui.sidebar_*_agents`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,6 +280,8 @@ pub(crate) struct ModelInputs<'a> {
     pub(crate) expanded_runs: Option<&'a HashSet<String>>,
     /// Fork: the agents' context use (`agent_context.rs`).
     pub(crate) context: Option<&'a super::agent_context::ClientAgentContextState>,
+    /// Fork (timers): the agents' schedules and waits (`agent_timers.rs`).
+    pub(crate) timers: Option<&'a super::agent_timers::ClientAgentTimersState>,
     /// Fork (sidebar filters): the search and recency filters
     /// (`sidebar_filter.rs`); `None` or inactive lists every tab.
     pub(crate) filter: Option<&'a super::sidebar_filter::SidebarFilter>,
@@ -260,6 +309,7 @@ impl<'a> ModelInputs<'a> {
             sections: Sections::default(),
             expanded_runs: None,
             context: None,
+            timers: None,
             filter: None,
             now: None,
         }
@@ -319,6 +369,10 @@ pub(crate) enum SidebarHover {
     Filtered,
     /// Fork (machine tabs): a machine of the machine row.
     Machine(ClientEndpointId),
+    /// Fork (timers): a Timers row, by its agent's pane id.
+    TimersEntry(String),
+    /// Fork (timers): a Timers row's `›` details button.
+    TimersDetails(String),
 }
 
 /// The selected row of a frame: the hovered row, else the focused tab.
@@ -386,6 +440,10 @@ pub(crate) struct SidebarModel {
     pub(crate) scheduled: Vec<u32>,
     /// Bitset of the interval kinds present over `scheduled` (`KIND_*`).
     pub(crate) scheduled_kinds: u8,
+    /// Fork (timers): the Scheduled block's Timers rows: agents with a
+    /// schedule or a wait, soonest fire first (waits only after), then
+    /// snapshot order; empty when the block is disabled.
+    pub(crate) timers: Vec<TimerRow>,
     /// Fork (sidebar filters): list tabs the filters hide (the
     /// `Row::Filtered` count; 0 while no filter is set).
     pub(crate) filtered: u16,
@@ -437,6 +495,7 @@ impl SidebarModel {
             pins_classes: 0,
             scheduled: Vec::new(),
             scheduled_kinds: 0,
+            timers: Vec::new(),
             filtered: 0,
             first_match: None,
             filter_deadline: None,
@@ -488,6 +547,7 @@ impl SidebarModel {
             sections,
             expanded_runs,
             context,
+            timers,
             filter,
             now,
         } = inputs;
@@ -753,6 +813,37 @@ impl SidebarModel {
                     .and_then(interval_rank)
                     .map_or(u8::MAX, |(_, rank)| rank);
                 (rank, *index)
+            });
+        }
+        // Fork (timers): the Timers rows, soonest fire first.
+        self.timers.clear();
+        if let (true, Some(timers)) = (sections.scheduled, timers) {
+            for (agent_index, agent) in timers.agents.iter().enumerate() {
+                let Some(tab) = snapshot
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.tab_id == agent.info.tab_id)
+                else {
+                    continue;
+                };
+                let status = snapshot
+                    .agents
+                    .iter()
+                    .position(|candidate| candidate.pane_id == agent.info.pane_id)
+                    .map(|index| index as u32);
+                self.timers.push(TimerRow {
+                    tab: tab as u32,
+                    agent: agent_index as u32,
+                    status,
+                });
+            }
+            self.timers.sort_by_key(|row| {
+                let next = timers
+                    .agents
+                    .get(row.agent as usize)
+                    .and_then(|agent| agent.next)
+                    .map(|fire| fire.at);
+                (next.is_none(), next, row.tab, row.agent)
             });
         }
     }
@@ -1032,9 +1123,12 @@ pub(crate) fn resolve_selected(
         Some(SidebarHover::ScheduledEntry(tab_id)) => {
             list_tab(tab_id).map(Selected::ScheduledEntry)
         }
-        Some(SidebarHover::ScheduledHeader | SidebarHover::ScheduledMore) => {
-            Some(Selected::ScheduledHeader)
-        }
+        Some(
+            SidebarHover::ScheduledHeader
+            | SidebarHover::ScheduledMore
+            | SidebarHover::TimersEntry(_)
+            | SidebarHover::TimersDetails(_),
+        ) => Some(Selected::ScheduledHeader),
         Some(SidebarHover::Run(tab_id)) => model.rows.iter().find_map(|row| match *row {
             Row::Run { start, len, .. }
                 if model

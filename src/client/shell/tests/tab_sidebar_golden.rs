@@ -616,3 +616,55 @@ fn golden_footer_and_pinned_rows() {
     let toolbar = sidebar_dump(&frame, &state.config.palette, GOLDEN_SIDEBAR_WIDTH, 0, 1);
     assert_golden("tab_sidebar_toolbar", &toolbar);
 }
+
+/// Fork (timers): the Scheduled block on its Timers tab: the two-tab
+/// header and its `⤢`, a row with a loop due in three minutes (chips,
+/// countdown, `›`) and a waits-only row.
+#[test]
+fn golden_timers_tab() {
+    let mut state = golden_state(&golden_config());
+    state.scheduled_tab = Some(super::super::preferences::ScheduledTabPreference::Timers);
+    let server_now = 1_797_169_920_000_u64;
+    let payload: crate::server::headless::agent_timers::AgentTimersPayload =
+        serde_json::from_value(serde_json::json!({
+            "boot_id": "boot-1",
+            "revision": 1,
+            "server_now_unix_ms": server_now,
+            "agents": [
+                {
+                    "pane_id": "p_done", "tab_id": "t_done", "workspace_id": "ws_team",
+                    "crons": [],
+                    "waits": [
+                        {"id": "w1", "kind": "workflow", "description": "review", "since_ms": server_now - 600_000},
+                        {"id": "s1", "kind": "shell", "description": "cargo test", "since_ms": server_now - 60_000},
+                    ],
+                },
+                {
+                    "pane_id": "p_home", "tab_id": "t_home", "workspace_id": "ws_home",
+                    "crons": [{"id": "c1", "kind": "loop", "schedule": "*/30 * * * *", "next_fire_at_ms": server_now + 180_000}],
+                    "waits": [{"id": "m1", "kind": "monitor", "description": "CI", "since_ms": server_now - 60_000}],
+                },
+            ],
+        }))
+        .expect("timers payload");
+    assert!(state.receive_agent_timers(&ClientEndpointId::Local, payload));
+    let frame = state
+        .compose(GOLDEN_COLS, 40)
+        .expect("composed frame")
+        .frame;
+    let header = state.hits.sidebar_scheduled_header;
+    let last = state
+        .hits
+        .sidebar_timers_rows
+        .last()
+        .map(|(rect, _, _)| rect.bottom())
+        .expect("timers rows");
+    let dump = sidebar_dump(
+        &frame,
+        &state.config.palette,
+        GOLDEN_SIDEBAR_WIDTH,
+        header.y.saturating_sub(1),
+        last,
+    );
+    assert_golden("tab_sidebar_timers", &dump);
+}

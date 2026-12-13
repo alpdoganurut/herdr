@@ -27,6 +27,9 @@ pub(crate) enum EndpointControlMessage {
     Quiet(crate::server::headless::quiet::QuietPayload),
     /// Fork: the endpoint's agents' context use (`endpoint.agent-context.v1`).
     AgentContext(crate::server::headless::agent_context::AgentContextPayload),
+    /// Fork (timers): the endpoint's agents' schedules and waits
+    /// (`endpoint.agent-timers.v1`).
+    AgentTimers(crate::server::headless::agent_timers::AgentTimersPayload),
     /// Fork: show a tab's info pane (`endpoint.notes-reveal.v1`).
     NotesReveal(crate::server::headless::notes_reveal::NotesRevealPayload),
     /// Fork (compact bar): the browser host's ask on this client's placement
@@ -107,6 +110,14 @@ pub(crate) fn decode_endpoint_control(
         return Ok(
             crate::server::headless::agent_context::AgentContextPayload::decode(data)
                 .map(EndpointControlMessage::AgentContext)
+                .unwrap_or(EndpointControlMessage::Ignored),
+        );
+    }
+    // Fork (timers): agents' schedules and waits, optional likewise.
+    if kind == crate::server::headless::agent_timers::AGENT_TIMERS_KIND {
+        return Ok(
+            crate::server::headless::agent_timers::AgentTimersPayload::decode(data)
+                .map(EndpointControlMessage::AgentTimers)
                 .unwrap_or(EndpointControlMessage::Ignored),
         );
     }
@@ -481,6 +492,32 @@ mod tests {
         assert_eq!(decoded, payload);
         assert!(matches!(
             decode_endpoint_control(AGENT_CONTEXT_KIND, "{garbage").unwrap(),
+            EndpointControlMessage::Ignored
+        ));
+    }
+
+    #[test]
+    fn agent_timers_round_trip_and_garbage_is_ignored() {
+        use crate::server::headless::agent_timers::{AgentTimersPayload, AGENT_TIMERS_KIND};
+        let payload = AgentTimersPayload {
+            boot_id: "boot".into(),
+            revision: 2,
+            server_now_unix_ms: 5,
+            agents: Vec::new(),
+        };
+        let crate::protocol::ServerMessage::EndpointControl { kind, data } =
+            payload.message().unwrap()
+        else {
+            panic!("expected a control message");
+        };
+        let EndpointControlMessage::AgentTimers(decoded) =
+            decode_endpoint_control(&kind, &data).unwrap()
+        else {
+            panic!("decoded agent timers");
+        };
+        assert_eq!(decoded, payload);
+        assert!(matches!(
+            decode_endpoint_control(AGENT_TIMERS_KIND, "{garbage").unwrap(),
             EndpointControlMessage::Ignored
         ));
     }

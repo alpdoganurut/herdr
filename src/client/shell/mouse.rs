@@ -1854,6 +1854,22 @@ impl ClientShellState {
             }
             return;
         }
+        if matches!(self.overlay, Some(ClientShellOverlay::Timers(_))) {
+            // Fork (timers): the popover or the overlay (`timers_overlay.rs`).
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.route_timers_overlay_click(point, outcome);
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    self.route_timers_overlay_scroll(
+                        mouse.kind == MouseEventKind::ScrollDown,
+                        outcome,
+                    );
+                }
+                _ => {}
+            }
+            return;
+        }
         if matches!(self.overlay, Some(ClientShellOverlay::TeamInfo(_))) {
             // Fork: the Team info overlay (`team_overlay.rs`).
             match mouse.kind {

@@ -17,7 +17,8 @@ Most fork sidebar features need the `tabs` sidebar layout. It is the default; `[
 | Active block (blocked, working, finished agents) | on | `[ui] sidebar_active_agents = false` | Yes, indicators |
 | Muted tabs in the Active block | shown | One click on the header's mute chip (`󰂛4`), the header's right-click menu (**Show muted tabs**) or key `toggle_active_muted` (unbound); starting value `[ui] sidebar_active_muted = "hide"` | No; this client remembers the toggle |
 | Pinned block | on | `[ui] sidebar_pinned_agents = false` | Yes, indicators |
-| Scheduled block (tabs with a reminder) | on | `[ui] sidebar_scheduled_agents = false` | Yes, indicators |
+| Scheduled block (tabs with a reminder; Timers tab: agents' loops, crons, wakes and waits) | on | `[ui] sidebar_scheduled_agents = false` | Yes, indicators |
+| Scheduled block tab (`Reminders N │ Timers N`) | Reminders | Click a tab name in the block's header. No config key | No; this client remembers the pick |
 | Suspended-run folding (3+ suspended tabs in a row fold into "N suspended") | on | `[ui] sidebar_collapse_suspended = false` | Yes, indicators ("fold suspended runs") |
 | Context use (`NN%` from 75 %, on the tab row and in the session header) | on | `[ui] sidebar_context_usage = false` | No, config only |
 | Sidebar search (type to filter tabs; Esc clears, Enter focuses the first match) | available | Key `sidebar_search` (default `prefix+f`) or click the toolbar field | n/a, not saved |
@@ -405,6 +406,7 @@ Bind a key with `[keys] <action> = "prefix+x"` (the prefix is `ctrl+b`), or seve
 | `toggle_groups_folded` | unbound | Tabs layout: folds every group, or expands all |
 | `open_coordinator` | unbound | Focuses the coordinator tab, creating it when gone |
 | `open_browser` | unbound | Opens the Browser overlay |
+| `open_timers` | unbound | Opens the Timers overlay (every agent's loops, crons, wakes and waits; also the launcher menu's `timers` and `⤢` on the Scheduled block's header) |
 | `open_news` | unbound | Focuses the News tab |
 
 `cmd+[` / `cmd+]` only work if your terminal passes Cmd through to herdr; most macOS terminals keep Cmd for themselves. That is why `alt+,` / `alt+.` are bound too: they reach herdr in any terminal that sends Option as Alt (Ghostty: `macos-option-as-alt = true`; iTerm2 and Terminal.app have the same setting). herdr takes them before the pane, so your shell no longer sees `alt+.` (insert last argument). The toolbar's `‹` `›` buttons always work. Ghostty passes Cmd on with `keybind = super+[=csi:91;9u` and `keybind = super+]=csi:93;9u`.

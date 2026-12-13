@@ -219,7 +219,7 @@ footer{max-width:1180px;margin:0 auto;padding:2rem 1.25rem 3rem;border-top:1px s
       <div class="s"><span class="badge set">in Settings</span><small>indicators</small></div>
     </div>
     <div class="row">
-      <div class="f"><h3>Scheduled block</h3><p>Tabs with a reminder.</p></div>
+      <div class="f"><h3>Scheduled block</h3><p>Tabs with a reminder, and a Timers tab: agents' loops, crons, one-shot wakes and the background work they wait on. Click a tab name in the header to switch (this client remembers it); <code>⤢</code> opens the Timers overlay.</p></div>
       <div class="d"><span class="pill on">on</span></div>
       <div class="k"><code>[ui] sidebar_scheduled_agents = false</code></div>
       <div class="s"><span class="badge set">in Settings</span><small>indicators</small></div>
@@ -1019,6 +1019,7 @@ footer{max-width:1180px;margin:0 auto;padding:2rem 1.25rem 3rem;border-top:1px s
     <div class="kb"><code>toggle_groups_folded</code><span class="ks"><span class="ub">unbound</span></span><p>Tabs layout: folds every group, or expands all</p></div>
     <div class="kb"><code>open_coordinator</code><span class="ks"><span class="ub">unbound</span></span><p>Focuses the coordinator tab, creating it when gone</p></div>
     <div class="kb"><code>open_browser</code><span class="ks"><span class="ub">unbound</span></span><p>Opens the Browser overlay</p></div>
+    <div class="kb"><code>open_timers</code><span class="ks"><span class="ub">unbound</span></span><p>Opens the Timers overlay: every agent's loops, crons and wakes (next 2 h by hour, then later) and what each waits on; also the launcher menu's <b>timers</b> and <code>⤢</code> on the Scheduled block's header</p></div>
     <div class="kb"><code>open_news</code><span class="ks"><span class="ub">unbound</span></span><p>Focuses the News tab</p></div>
   </div>
   <p class="note"><code>cmd+[</code> / <code>cmd+]</code> only work if your terminal passes Cmd through to herdr; most macOS terminals keep Cmd for themselves. That is why <code>alt+,</code> / <code>alt+.</code> are bound too: they reach herdr in any terminal that sends Option as Alt (Ghostty: <code>macos-option-as-alt = true</code>; iTerm2 and Terminal.app have the same setting). herdr takes them before the pane, so your shell no longer sees <code>alt+.</code> (insert last argument). The toolbar's <code>‹</code> <code>›</code> buttons always work. Ghostty passes Cmd on with <code>keybind = super+[=csi:91;9u</code> and <code>keybind = super+]=csi:93;9u</code>.</p>

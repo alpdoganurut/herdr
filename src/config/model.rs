@@ -617,6 +617,8 @@ pub struct KeysConfig {
     pub open_news: BindingConfig,
     /// Open the Browser overlay (the herdr browser's tabs and who uses them). Unset by default.
     pub open_browser: BindingConfig,
+    /// Fork (timers): open the Timers overlay (every agent's loops, crons, wakes and waits). Unset by default.
+    pub open_timers: BindingConfig,
     /// Focus the coordinator tab (coordinator.open), creating it when it is gone. Unset by default.
     pub open_coordinator: BindingConfig,
     /// Show or hide the focused tab's info pane (notes). Unset by default.
@@ -809,6 +811,8 @@ pub(crate) struct KeysConfigOverlay {
     #[serde(skip_serializing_if = "Option::is_none")]
     open_browser: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    open_timers: Option<BindingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     open_coordinator: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     toggle_info_pane: Option<BindingConfig>,
@@ -975,6 +979,7 @@ impl<'de> Deserialize<'de> for KeysConfig {
         apply_field!(toggle_tab_seen);
         apply_field!(open_news);
         apply_field!(open_browser);
+        apply_field!(open_timers);
         apply_field!(open_coordinator);
         apply_field!(toggle_info_pane);
         apply_field!(toggle_browser_dock);
@@ -1104,6 +1109,7 @@ impl KeysConfig {
         copy_effective_action_field!(toggle_tab_seen, keybinds.toggle_tab_seen);
         copy_effective_action_field!(open_news, keybinds.open_news);
         copy_effective_action_field!(open_browser, keybinds.open_browser);
+        copy_effective_action_field!(open_timers, keybinds.open_timers);
         copy_effective_action_field!(open_coordinator, keybinds.open_coordinator);
         copy_effective_action_field!(toggle_info_pane, keybinds.toggle_info_pane);
         copy_effective_action_field!(toggle_browser_dock, keybinds.toggle_browser_dock);
@@ -1564,6 +1570,7 @@ impl Default for KeysConfig {
             toggle_tab_seen: BindingConfig::default(),
             open_news: BindingConfig::default(),
             open_browser: BindingConfig::default(),
+            open_timers: BindingConfig::default(),
             open_coordinator: BindingConfig::default(),
             toggle_info_pane: BindingConfig::default(),
             toggle_browser_dock: BindingConfig::one("prefix+shift+b"),

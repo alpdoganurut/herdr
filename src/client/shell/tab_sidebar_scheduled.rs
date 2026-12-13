@@ -14,6 +14,13 @@
 //! for the hit map. A countdown records when its text next changes
 //! (`hits.sidebar_clock_deadline`), so the client repaints at most once a
 //! minute and only while a countdown shows.
+//!
+//! Fork (timers): the block has two tabs, `Reminders N │ Timers N` in its
+//! header (a click on a name picks that tab, persisted in the chrome
+//! preferences; the rest of the header folds the block, `⤢` opens the
+//! Timers overlay). The Timers tab lists the agents with a schedule or a
+//! wait (`tab_sidebar_timers.rs`). The block shows while either tab has
+//! entries, and shows the other tab while the picked one is empty.
 
 use ratatui::{
     buffer::Buffer,
@@ -32,9 +39,17 @@ use super::tab_sidebar_active::{
 };
 use super::*;
 use crate::api::schema::TabRemindInterval;
+use std::fmt::Write as _;
 
 /// The block title.
 pub(super) const SCHEDULED_TITLE: &str = "Scheduled";
+/// Fork (timers): the tab names, and the short forms for narrow sidebars.
+pub(super) const REMINDERS_TAB: &str = "Reminders";
+pub(super) const TIMERS_TAB: &str = "Timers";
+const REMINDERS_SHORT: &str = "Rem";
+const TIMERS_SHORT: &str = "Tim";
+/// Fork (timers): the header's Timers overlay button.
+pub(super) const OPEN_OVERLAY: &str = "\u{2922}"; // ⤢
 /// A reminder that fired and waits for its tab to be looked at.
 pub(super) const FIRED: &str = "fired";
 /// The most entry lines while expanded (also the live-clock array's size).
@@ -59,7 +74,17 @@ pub(super) fn scheduled_cap(content_height: u16) -> u16 {
 /// The rows the block takes (rule, header, entry lines, `+N more`); 0
 /// while disabled or empty.
 pub(super) fn scheduled_block_rows(model: &SidebarModel, view: ScheduledView, cap: u16) -> u16 {
-    section_rows(model.scheduled.len(), view, cap, EXPANDED_CAP)
+    let entries = if view.shows_timers(model) {
+        model.timers.len()
+    } else {
+        model.scheduled.len()
+    };
+    let expanded_cap = if view.shows_timers(model) {
+        super::tab_sidebar_timers::EXPANDED_CAP
+    } else {
+        EXPANDED_CAP
+    };
+    section_rows(entries, view.section(), cap, expanded_cap)
 }
 
 /// One entry's live reminder clock, read once per frame.
@@ -103,7 +128,7 @@ pub(super) fn render_scheduled_block(
     state: &ShellRenderState<'_>,
     hits: &mut ShellHitMap,
 ) {
-    if rect.is_empty() || !view.enabled || model.scheduled.is_empty() {
+    if rect.is_empty() || !view.enabled || (model.scheduled.is_empty() && model.timers.is_empty()) {
         return;
     }
     let palette = &config.palette;
@@ -112,6 +137,36 @@ pub(super) fn render_scheduled_block(
     let Some((header, lines)) = section_frame(buffer, rect, view.folded, palette) else {
         return;
     };
+    // Fork (timers): the two-tab header, and the Timers rows.
+    let timers_tab = view.shows_timers(model);
+    if timers_tab || !model.timers.is_empty() {
+        render_tabs_header(
+            buffer, header, model, view, timers_tab, state, palette, hits,
+        );
+        if lines == 0 {
+            return;
+        }
+        if timers_tab {
+            super::tab_sidebar_timers::render_timer_rows(
+                buffer,
+                rect,
+                header.bottom(),
+                lines,
+                snapshot,
+                model,
+                view,
+                state.agent_timers,
+                config,
+                state,
+                hits,
+            );
+            return;
+        }
+        render_reminder_rows(
+            buffer, rect, header, lines, snapshot, model, view, config, state, hits,
+        );
+        return;
+    }
     let right = if view.folded {
         // One marker per present interval kind, lit while a reminder of
         // that kind waits (one pass over the reminder map).
@@ -164,6 +219,139 @@ pub(super) fn render_scheduled_block(
     if lines == 0 {
         return;
     }
+    render_reminder_rows(
+        buffer, rect, header, lines, snapshot, model, view, config, state, hits,
+    );
+}
+
+/// Fork (timers): the header with both tabs: ` ▾ Reminders 2 │ Timers 5  ⤢`
+/// (short names, then the shown tab alone, when narrower). The shown tab
+/// is bold, the other dim; `⤢` while some agent has timers.
+#[allow(clippy::too_many_arguments)] // the header's inputs; a struct would only rename them
+fn render_tabs_header(
+    buffer: &mut Buffer,
+    row: Rect,
+    model: &SidebarModel,
+    view: ScheduledView,
+    timers_tab: bool,
+    state: &ShellRenderState<'_>,
+    palette: &Palette,
+    hits: &mut ShellHitMap,
+) {
+    let hovered = matches!(state.sidebar_hover, Some(SidebarHover::ScheduledHeader));
+    if hovered {
+        put_text(
+            buffer,
+            row.x,
+            row.y,
+            1,
+            super::tab_sidebar_active::HOVER_BAR,
+            Style::default().fg(palette.accent),
+        );
+    }
+    let fold = if view.folded { "\u{25B8}" } else { "\u{25BE}" }; // ▸ ▾
+    put_text(
+        buffer,
+        row.x + 1,
+        row.y,
+        1,
+        fold,
+        Style::default().fg(palette.overlay1),
+    );
+    hits.sidebar_scheduled_header = row;
+    let mut right = row.width.saturating_sub(1);
+    if !model.timers.is_empty() && row.width > 8 {
+        let x = row.width.saturating_sub(2);
+        put_text(
+            buffer,
+            row.x + x,
+            row.y,
+            1,
+            OPEN_OVERLAY,
+            Style::default().fg(palette.overlay1),
+        );
+        hits.sidebar_timers_open = Rect::new(row.x + x, row.y, 1, 1);
+        right = x.saturating_sub(1);
+    }
+    let room = right.saturating_sub(3);
+    let mut reminders = StackStr::<24>::new();
+    let mut timers = StackStr::<24>::new();
+    let counts = (model.scheduled.len().min(999), model.timers.len().min(999));
+    let mut fits = |long: bool| {
+        reminders = StackStr::new();
+        timers = StackStr::new();
+        let (r, t) = if long {
+            (REMINDERS_TAB, TIMERS_TAB)
+        } else {
+            (REMINDERS_SHORT, TIMERS_SHORT)
+        };
+        let _ = write!(reminders, "{r} {}", counts.0);
+        let _ = write!(timers, "{t} {}", counts.1);
+        display_width(reminders.as_str()) + 3 + display_width(timers.as_str()) <= room
+    };
+    let both = fits(true) || fits(false);
+    let shown_style = Style::default()
+        .fg(if hovered {
+            palette.text
+        } else {
+            palette.subtext0
+        })
+        .add_modifier(Modifier::BOLD);
+    let other_style = Style::default().fg(palette.overlay1);
+    let mut x = row.x + 3;
+    hits.sidebar_scheduled_tabs = [Rect::default(); 2];
+    for (index, (text, shown)) in [
+        (reminders.as_str(), !timers_tab),
+        (timers.as_str(), timers_tab),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if !both && !shown {
+            continue;
+        }
+        let cells = display_width(text).min(room.saturating_sub(x - row.x - 3));
+        put_truncated(
+            buffer,
+            x,
+            row.y,
+            cells,
+            text,
+            if shown { shown_style } else { other_style },
+        );
+        hits.sidebar_scheduled_tabs[index] = Rect::new(x, row.y, cells, 1);
+        x += cells;
+        if both && index == 0 {
+            put_text(
+                buffer,
+                x + 1,
+                row.y,
+                1,
+                "\u{2502}",
+                Style::default().fg(palette.surface1),
+            );
+            x += 3;
+        }
+    }
+}
+
+/// The reminder rows (the Reminders tab).
+#[allow(clippy::too_many_arguments)] // the block's inputs; a struct would only rename them
+fn render_reminder_rows(
+    buffer: &mut Buffer,
+    rect: Rect,
+    header: Rect,
+    lines: u16,
+    snapshot: &ClientShellSnapshot,
+    model: &SidebarModel,
+    view: ScheduledView,
+    config: &ClientShellConfig,
+    state: &ShellRenderState<'_>,
+    hits: &mut ShellHitMap,
+) {
+    let palette = &config.palette;
+    let hover = state.sidebar_hover;
+    let lit_color = super::idle_reminders::ClientReminderLit::Scheduled.color(palette);
     let (shown, overflow) = line_plan(model.scheduled.len(), view.expanded, lines);
     let visible = &model.scheduled[..shown
         .min(model.scheduled.len())
@@ -349,6 +537,34 @@ impl ClientShellState {
         point: (u16, u16),
         outcome: &mut ClientShellInput,
     ) -> bool {
+        // Fork (timers): `⤢` opens the Timers overlay; a tab name picks the
+        // tab (persisted) and opens a folded block.
+        if super::contains(self.hits.sidebar_timers_open, point) {
+            self.open_timers_overlay(None, outcome);
+            return true;
+        }
+        if let Some(index) = self
+            .hits
+            .sidebar_scheduled_tabs
+            .iter()
+            .position(|rect| super::contains(*rect, point))
+        {
+            use super::preferences::ScheduledTabPreference;
+            self.scheduled_tab = Some(if index == 1 {
+                ScheduledTabPreference::Timers
+            } else {
+                ScheduledTabPreference::Reminders
+            });
+            if self.scheduled_agents_folded == Some(true) {
+                self.scheduled_agents_folded = Some(false);
+            }
+            outcome.repaint = true;
+            self.persist_chrome_preferences(outcome);
+            return true;
+        }
+        if self.sidebar_timers_press(point, outcome) {
+            return true;
+        }
         if super::contains(self.hits.sidebar_scheduled_header, point) {
             self.scheduled_agents_folded = Some(!self.scheduled_agents_folded.unwrap_or(false));
             outcome.repaint = true;

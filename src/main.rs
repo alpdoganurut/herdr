@@ -205,6 +205,7 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # toggle_tab_seen = ""              # unbound; ui.mark_seen = "reply": read when unread, else unread (e.g. "cmd+enter")
 # open_news = ""                    # unbound; focuses the News tab, creating it with the page viewer when gone
 # open_browser = ""                 # unbound; opens the Browser overlay (the herdr browser's tabs and who uses them)
+# open_timers = ""                  # unbound; opens the Timers overlay (every agent's loops, crons, wakes and waits)
 # open_coordinator = ""             # unbound; focuses the coordinator tab, creating it when gone
 # toggle_info_pane = ""             # unbound; shows or hides the focused tab's info pane (notes)
 # toggle_browser_dock = "prefix+shift+b"  # docks the companion browser on the right of the focused tab, or undocks it

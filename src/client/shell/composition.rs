@@ -46,7 +46,7 @@ impl ClientShellState {
             enabled: self.config.sidebar_scheduled_agents,
             folded: self.scheduled_agents_folded.unwrap_or(false),
             expanded: self.scheduled_expanded,
-            hide_muted: false,
+            timers: self.scheduled_tab == Some(super::preferences::ScheduledTabPreference::Timers),
         }
     }
 
@@ -113,6 +113,11 @@ impl ClientShellState {
                 sections: super::tab_sidebar::sidebar_sections(&self.config, self.active_view()),
                 context: super::agent_context::active_agent_context_of(
                     &self.agent_context,
+                    &self.active_endpoint_id,
+                    Some(snapshot),
+                ),
+                timers: super::agent_timers::active_agent_timers_of(
+                    &self.agent_timers,
                     &self.active_endpoint_id,
                     Some(snapshot),
                 ),
@@ -243,6 +248,11 @@ impl ClientShellState {
             active_view,
             pins_view,
             scheduled_view,
+            agent_timers: super::agent_timers::active_agent_timers_of(
+                &self.agent_timers,
+                &self.active_endpoint_id,
+                self.snapshot.as_deref(),
+            ),
             tab_pins: super::tab_pins::active_tab_pins_of(
                 &self.tab_pins,
                 &self.active_endpoint_id,
@@ -497,6 +507,11 @@ impl ClientShellState {
                 active_view,
                 pins_view,
                 scheduled_view,
+                agent_timers: super::agent_timers::active_agent_timers_of(
+                    &self.agent_timers,
+                    &self.active_endpoint_id,
+                    self.snapshot.as_deref(),
+                ),
                 tab_pins: super::tab_pins::active_tab_pins_of(
                     &self.tab_pins,
                     &self.active_endpoint_id,
@@ -1203,6 +1218,30 @@ impl ClientShellState {
                 occlusion.cover(rendered.area);
                 self.hits.browser_overlay_popup = rendered.area;
                 self.hits.browser_overlay = rendered.hits;
+                None
+            } else if let ClientShellOverlay::Timers(timers) = overlay {
+                // Fork (timers): the popover or the overlay (`timers_overlay.rs`).
+                let rendered = super::timers_overlay::render_timers_overlay(
+                    &mut composed,
+                    timers,
+                    self.agent_timers.get(&timers.endpoint_id),
+                    Some(snapshot),
+                    self.sidebar_clock.unwrap_or_else(std::time::Instant::now),
+                    &self.config.palette,
+                    self.config.status_indicators,
+                )?;
+                occlusion.cover(rendered.area);
+                self.hits.timers_overlay_popup = rendered.area;
+                self.hits.timers_overlay = rendered.hits;
+                self.hits.timers_overlay_max_scroll = rendered.max_scroll;
+                self.hits.timers_overlay_page = rendered.area.height.saturating_sub(6);
+                if let Some(deadline) = rendered.deadline {
+                    self.hits.sidebar_clock_deadline = Some(
+                        self.hits
+                            .sidebar_clock_deadline
+                            .map_or(deadline, |current| current.min(deadline)),
+                    );
+                }
                 None
             } else if let ClientShellOverlay::TeamInfo(team) = overlay {
                 // Fork: the Team info overlay (`team_overlay.rs`).

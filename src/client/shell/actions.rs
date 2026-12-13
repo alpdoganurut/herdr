@@ -118,6 +118,11 @@ impl ClientShellState {
                     self.open_browser_overlay(outcome);
                     return;
                 }
+                // Fork (timers): the machine's Timers overlay.
+                if action == crate::input::KeybindAction::OpenTimers {
+                    self.open_timers_overlay(None, outcome);
+                    return;
+                }
                 if action == crate::input::KeybindAction::OpenNotificationTarget {
                     self.focus_visible_notification(outcome);
                     return;

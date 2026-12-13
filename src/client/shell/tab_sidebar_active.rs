@@ -787,6 +787,9 @@ enum HoverAt<'a> {
     Filtered,
     /// Fork (machine tabs).
     Machine(&'a ClientEndpointId),
+    /// Fork (timers): a Timers row and its `›`, by pane id.
+    TimersEntry(&'a str),
+    TimersDetails(&'a str),
 }
 
 impl HoverAt<'_> {
@@ -797,6 +800,8 @@ impl HoverAt<'_> {
             | (Self::ActiveEntry(id), SidebarHover::ActiveEntry(current))
             | (Self::PinsEntry(id), SidebarHover::PinsEntry(current))
             | (Self::ScheduledEntry(id), SidebarHover::ScheduledEntry(current))
+            | (Self::TimersEntry(id), SidebarHover::TimersEntry(current))
+            | (Self::TimersDetails(id), SidebarHover::TimersDetails(current))
             | (Self::Run(id), SidebarHover::Run(current)) => id == current,
             (Self::ActiveHeader, SidebarHover::ActiveHeader)
             | (Self::ActiveMore, SidebarHover::ActiveMore)
@@ -827,6 +832,8 @@ impl HoverAt<'_> {
             Self::ScheduledHeader => SidebarHover::ScheduledHeader,
             Self::ScheduledEntry(id) => SidebarHover::ScheduledEntry(id.to_owned()),
             Self::ScheduledMore => SidebarHover::ScheduledMore,
+            Self::TimersEntry(id) => SidebarHover::TimersEntry(id.to_owned()),
+            Self::TimersDetails(id) => SidebarHover::TimersDetails(id.to_owned()),
             Self::Toolbar => SidebarHover::Toolbar,
             Self::Filtered => SidebarHover::Filtered,
             Self::Machine(id) => SidebarHover::Machine(id.clone()),
@@ -898,6 +905,21 @@ impl ClientShellState {
         if let Some(id) = id_at(&hits.sidebar_scheduled_rows, point) {
             return Some(HoverAt::ScheduledEntry(id));
         }
+        // Fork (timers): a Timers row's `›`, then the row.
+        if let Some((_, id, _)) = hits
+            .sidebar_timers_details
+            .iter()
+            .find(|(rect, _, _)| super::contains(*rect, point))
+        {
+            return Some(HoverAt::TimersDetails(id));
+        }
+        if let Some((_, id, _)) = hits
+            .sidebar_timers_rows
+            .iter()
+            .find(|(rect, _, _)| super::contains(*rect, point))
+        {
+            return Some(HoverAt::TimersEntry(id));
+        }
         if super::contains(hits.sidebar_scheduled_more, point) {
             return Some(HoverAt::ScheduledMore);
         }
@@ -950,6 +972,13 @@ impl ClientShellState {
         .flatten()
         .find(|(rect, _)| super::contains(*rect, point))
         .map(|(_, tab_id)| tab_id.clone())
+        // Fork (timers): a Timers row, its agent's tab.
+        .or_else(|| {
+            hits.sidebar_timers_rows
+                .iter()
+                .find(|(rect, _, _)| super::contains(*rect, point))
+                .map(|(_, _, tab_id)| tab_id.clone())
+        })
     }
 
     /// Fork (Active muted): whether the Active block leaves muted tabs out:

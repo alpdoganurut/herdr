@@ -311,6 +311,8 @@ mod sidebar_filter;
 mod sidebar_perf;
 /// Fork (sidebar v3): the Pinned and Scheduled blocks, the detail strip on top.
 mod sidebar_sections;
+// Fork (timers): the Timers tab, popover and overlay.
+mod sidebar_timers;
 mod startup_overlays;
 mod sticky_notifications;
 mod suspended_history;

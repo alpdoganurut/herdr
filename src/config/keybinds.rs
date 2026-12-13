@@ -393,6 +393,7 @@ pub struct Keybinds {
     pub toggle_tab_seen: ActionKeybinds,
     pub open_news: ActionKeybinds,
     pub open_browser: ActionKeybinds,
+    pub open_timers: ActionKeybinds,
     pub open_coordinator: ActionKeybinds,
     pub toggle_info_pane: ActionKeybinds,
     pub toggle_browser_dock: ActionKeybinds,
@@ -600,6 +601,7 @@ impl Config {
             toggle_tab_seen: empty_action!(),
             open_news: empty_action!(),
             open_browser: empty_action!(),
+            open_timers: empty_action!(),
             open_coordinator: empty_action!(),
             toggle_info_pane: empty_action!(),
             toggle_browser_dock: empty_action!(),
@@ -772,6 +774,7 @@ impl Config {
             apply_action!(keybinds.toggle_tab_seen, toggle_tab_seen, source);
             apply_action!(keybinds.open_news, open_news, source);
             apply_action!(keybinds.open_browser, open_browser, source);
+            apply_action!(keybinds.open_timers, open_timers, source);
             apply_action!(keybinds.open_coordinator, open_coordinator, source);
             apply_action!(keybinds.toggle_info_pane, toggle_info_pane, source);
             apply_action!(keybinds.toggle_browser_dock, toggle_browser_dock, source);

@@ -113,6 +113,7 @@ impl ClientShellState {
             active_agents_folded: self.active_agents_folded,
             pinned_agents_folded: self.pinned_agents_folded,
             scheduled_agents_folded: self.scheduled_agents_folded,
+            scheduled_tab: self.scheduled_tab,
             expanded_runs: {
                 let mut runs = self.expanded_runs.iter().cloned().collect::<Vec<_>>();
                 runs.sort();

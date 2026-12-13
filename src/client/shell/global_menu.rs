@@ -50,6 +50,12 @@ pub(super) fn global_menu_items(
         "detach",
         ClientGlobalMenuAction::Binding(crate::input::KeybindAction::Detach),
     ));
+    // Fork (timers): every agent's loops, crons, wakes and waits (last, so
+    // upstream's items keep their places).
+    items.push((
+        "timers",
+        ClientGlobalMenuAction::Binding(crate::input::KeybindAction::OpenTimers),
+    ));
     items
 }
 

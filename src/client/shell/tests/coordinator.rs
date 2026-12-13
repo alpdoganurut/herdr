@@ -895,6 +895,7 @@ fn render_sidebar(
         active_view: super::super::sidebar_model::ActiveView::default(),
         pins_view: super::super::sidebar_model::PinsView::default(),
         scheduled_view: super::super::sidebar_model::ScheduledView::default(),
+        agent_timers: None,
         tab_pins: None,
         tab_mutes: None,
         sidebar_filter: None,

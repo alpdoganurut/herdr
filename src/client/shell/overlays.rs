@@ -103,6 +103,7 @@ pub(crate) fn render_client_overlay(
         ClientShellOverlay::ContextMenu(_)
         | ClientShellOverlay::GlobalMenu(_)
         | ClientShellOverlay::TeamInfo(_)
+        | ClientShellOverlay::Timers(_)
         | ClientShellOverlay::Browser(_) => None,
     }
 }

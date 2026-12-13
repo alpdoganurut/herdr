@@ -2101,6 +2101,20 @@ async fn run_client_loop(
                                 }
                                 continue;
                             }
+                            // Fork (timers): agents' schedules and waits
+                            // (`shell/agent_timers.rs`).
+                            Ok(endpoint::EndpointControlMessage::AgentTimers(payload)) => {
+                                if let Some(shell) = state.shell.as_mut() {
+                                    if shell.receive_agent_timers(&endpoint_id, payload) {
+                                        if let Some(frame) = shell
+                                            .compose(state.reported_size.0, state.reported_size.1)
+                                        {
+                                            state.present_frame(frame);
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                             // Fork: agents' context use (`shell/agent_context.rs`).
                             Ok(endpoint::EndpointControlMessage::AgentContext(payload)) => {
                                 if let Some(shell) = state.shell.as_mut() {

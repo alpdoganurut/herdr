@@ -52,6 +52,10 @@ pub(super) struct ClientChromePreferences {
     /// Fork (sidebar v3): the Scheduled block, folded or open, once toggled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) scheduled_agents_folded: Option<bool>,
+    /// Fork (timers): the Scheduled block's picked tab, once picked
+    /// (`"reminders"` / `"timers"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) scheduled_tab: Option<ScheduledTabPreference>,
     /// Fork: the suspended runs expanded in the tabs sidebar, by their first
     /// tab's id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -63,6 +67,14 @@ pub(super) struct ClientChromePreferences {
     /// once toggled (`"show"` / `"hide"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) active_muted: Option<crate::config::SidebarActiveMutedConfig>,
+}
+
+/// Fork (timers): the Scheduled block's tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ScheduledTabPreference {
+    Reminders,
+    Timers,
 }
 
 pub(super) fn path_for_local_endpoint(socket_path: &Path) -> PathBuf {

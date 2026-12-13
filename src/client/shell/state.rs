@@ -226,6 +226,13 @@ pub(super) struct ShellHitMap {
     /// panel (`team_overlay.rs`).
     pub(super) team_overlay: Vec<(Rect, super::team_overlay::TeamOverlayHit)>,
     pub(super) team_overlay_popup: Rect,
+    /// Fork (timers): the timers popover's or overlay's targets and panel
+    /// (`timers_overlay.rs`).
+    pub(super) timers_overlay: Vec<(Rect, super::timers_overlay::TimersOverlayHit)>,
+    pub(super) timers_overlay_popup: Rect,
+    /// Fork (timers): the overlay's furthest scroll and its body's height.
+    pub(super) timers_overlay_max_scroll: u16,
+    pub(super) timers_overlay_page: u16,
     /// Fork (companion launcher): the Browser overlay's targets (the
     /// companion chips, then the rows) and its panel.
     pub(super) browser_overlay: Vec<(Rect, super::browser_overlay::BrowserOverlayHit)>,
@@ -284,6 +291,14 @@ pub(super) struct ShellHitMap {
     pub(super) sidebar_scheduled_rows: Vec<(Rect, String)>,
     /// Fork (sidebar v3): the Scheduled `+N more` / `show fewer` row.
     pub(super) sidebar_scheduled_more: Rect,
+    /// Fork (timers): the Scheduled header's tab labels (Reminders,
+    /// Timers; empty when not drawn) and its `⤢` (the Timers overlay).
+    pub(super) sidebar_scheduled_tabs: [Rect; 2],
+    pub(super) sidebar_timers_open: Rect,
+    /// Fork (timers): the Timers rows (rect, pane id, tab id) and their
+    /// `›` buttons (rect, pane id, the row's rect).
+    pub(super) sidebar_timers_rows: Vec<(Rect, String, String)>,
+    pub(super) sidebar_timers_details: Vec<(Rect, String, Rect)>,
     /// Fork (Active muted): the Active header's muted chip (empty while it
     /// is not drawn).
     pub(super) sidebar_active_muted_chip: Rect,
@@ -474,6 +489,8 @@ pub(super) enum ClientShellOverlayKind {
     Browser,
     /// Fork: the Team info overlay (`team_overlay.rs`).
     TeamInfo,
+    /// Fork (timers): the timers popover or overlay (`timers_overlay.rs`).
+    Timers,
 }
 
 #[derive(Debug)]
@@ -1059,6 +1076,9 @@ pub(super) enum ClientShellOverlay {
     Browser(super::browser::ClientBrowserOverlay),
     /// Fork: a team group's members, roles and purpose (`team_overlay.rs`).
     TeamInfo(super::team_overlay::ClientTeamOverlay),
+    /// Fork (timers): an agent's timers popover, or the machine's Timers
+    /// overlay (`timers_overlay.rs`).
+    Timers(super::timers_overlay::ClientTimersOverlay),
 }
 
 impl ClientShellOverlay {
@@ -1079,6 +1099,7 @@ impl ClientShellOverlay {
             Self::Settings(_) => ClientShellOverlayKind::Settings,
             Self::Browser(_) => ClientShellOverlayKind::Browser,
             Self::TeamInfo(_) => ClientShellOverlayKind::TeamInfo,
+            Self::Timers(_) => ClientShellOverlayKind::Timers,
         }
     }
 }
@@ -1597,6 +1618,9 @@ pub(crate) struct ClientShellState {
     pub(super) pinned_agents_folded: Option<bool>,
     /// Fork (sidebar v3): the Scheduled block folded (`None` until toggled; persisted).
     pub(super) scheduled_agents_folded: Option<bool>,
+    /// Fork (timers): the Scheduled block's picked tab (`None` until
+    /// picked: Reminders; persisted).
+    pub(super) scheduled_tab: Option<super::preferences::ScheduledTabPreference>,
     /// Fork: the suspended runs expanded by a click, by their first tab's id
     /// (persisted). Local's; the saved machines' are `remote_expanded_runs`.
     pub(super) expanded_runs: HashSet<String>,
@@ -1619,6 +1643,9 @@ pub(crate) struct ClientShellState {
     /// `endpoint.agent-context.v1` push listed it (`agent_context.rs`).
     pub(super) agent_context:
         HashMap<ClientEndpointId, super::agent_context::ClientAgentContextState>,
+    /// Fork (timers): each endpoint's agents' schedules and waits as its
+    /// last `endpoint.agent-timers.v1` push listed them (`agent_timers.rs`).
+    pub(super) agent_timers: HashMap<ClientEndpointId, super::agent_timers::ClientAgentTimersState>,
     /// Fork (perf watch): the `[ui] perf_readout` corner readout
     /// (`perf_readout.rs`; client-only).
     pub(super) perf_readout: super::perf_readout::PerfReadoutState,
@@ -1695,6 +1722,7 @@ impl ClientShellState {
         let active_muted = preferences.active_muted;
         let pinned_agents_folded = preferences.pinned_agents_folded;
         let scheduled_agents_folded = preferences.scheduled_agents_folded;
+        let scheduled_tab = preferences.scheduled_tab;
         let expanded_runs = preferences.expanded_runs.iter().cloned().collect();
         if let Some(sort) = preferences.agent_panel_sort {
             config.agent_panel_sort = sort;
@@ -1860,6 +1888,7 @@ impl ClientShellState {
             local_config_reload_due: false,
             pinned_agents_folded,
             scheduled_agents_folded,
+            scheduled_tab,
             expanded_runs,
             remote_expanded_runs,
             machine_views: HashMap::new(),
@@ -1868,6 +1897,7 @@ impl ClientShellState {
             scheduled_expanded: false,
             tab_history: super::tab_history::TabHistory::default(),
             agent_context: HashMap::new(),
+            agent_timers: HashMap::new(),
             perf_readout: super::perf_readout::PerfReadoutState::default(),
             active_muted,
         }

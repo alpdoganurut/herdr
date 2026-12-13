@@ -531,6 +531,12 @@ impl ClientShellState {
             return;
         }
 
+        // Fork (timers): the popover or the overlay.
+        if matches!(self.overlay, Some(ClientShellOverlay::Timers(_))) {
+            self.route_timers_overlay_key(key, outcome);
+            return;
+        }
+
         if matches!(self.overlay, Some(ClientShellOverlay::Onboarding)) {
             if matches!(
                 key.code,
