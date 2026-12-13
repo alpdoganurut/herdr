@@ -162,6 +162,48 @@ impl App {
         infos
     }
 
+    /// The terminal and its persisted session id of a reported pane (before
+    /// a session report).
+    pub(super) fn reported_pane_session(
+        &mut self,
+        reported: &str,
+    ) -> Option<(crate::terminal::TerminalId, Option<String>)> {
+        let (ws_idx, pane_id) = self.resolve_reported_pane(reported)?;
+        let terminal_id = self
+            .state
+            .workspaces
+            .get(ws_idx)?
+            .pane_state(pane_id)?
+            .attached_terminal_id
+            .clone();
+        let session = self
+            .state
+            .terminals
+            .get(&terminal_id)?
+            .persistable_agent_session()
+            .map(|session| session.session_ref.value);
+        Some((terminal_id, session))
+    }
+
+    /// After a session report: when the pane's session changed to another
+    /// one, its schedules go; then the push follows.
+    pub(super) fn clear_timers_after_session_change(
+        &mut self,
+        before: Option<(crate::terminal::TerminalId, Option<String>)>,
+    ) {
+        if let Some((terminal_id, Some(before))) = before {
+            if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
+                let after = terminal
+                    .persistable_agent_session()
+                    .map(|session| session.session_ref.value);
+                if after.is_some_and(|after| after != before) {
+                    terminal.update_agent_timers(|timers| timers.clear_schedules());
+                }
+            }
+        }
+        self.sync_agent_timers();
+    }
+
     /// Follow the terminals' timer generations: on a change, recompute the
     /// next fires and bump the push revision. Returns whether it changed.
     pub(crate) fn sync_agent_timers(&mut self) -> bool {
@@ -491,6 +533,54 @@ mod tests {
         let info = serde_json::to_value(app.agent_info(0, pane).unwrap()).unwrap();
         assert!(info.get("timers").is_none(), "{info}");
         assert!(app.agent_timers_infos(None).is_empty());
+    }
+
+    // A new conversation (/clear, another session resumed) has none of the
+    // old one's schedules; a compaction (same session) keeps them.
+    #[test]
+    fn a_new_session_drops_the_schedules() {
+        use crate::api::schema::PaneReportAgentSessionParams;
+        let mut app = app();
+        let pane_id = pane_id(&app);
+        let session = |app: &mut App, id: &str, seq: u64, source: &str| {
+            app.handle_api_request(Request {
+                id: "req".into(),
+                method: Method::PaneReportAgentSession(PaneReportAgentSessionParams {
+                    pane_id: pane_id.clone(),
+                    source: "herdr:claude".into(),
+                    agent: "claude".into(),
+                    seq: Some(seq),
+                    agent_session_id: Some(id.into()),
+                    agent_session_path: None,
+                    session_start_source: Some(source.into()),
+                    resume_argv: None,
+                    session_kind: None,
+                    bg_source: None,
+                }),
+            })
+        };
+        session(
+            &mut app,
+            "0f0e2c7a-1b2c-4d5e-8f90-a1b2c3d4e5f6",
+            1,
+            "startup",
+        );
+        timers_report(
+            &mut app,
+            serde_json::json!({"event": "created", "jobs": [{"id": "c1", "cron": "*/5 * * * *", "recurring": true}]}),
+        );
+        assert_eq!(app.agent_timers_infos(None).len(), 1);
+        session(
+            &mut app,
+            "0f0e2c7a-1b2c-4d5e-8f90-a1b2c3d4e5f6",
+            2,
+            "compact",
+        );
+        assert_eq!(app.agent_timers_infos(None).len(), 1, "same session");
+        let rev = app.state.agent_timers_view_rev;
+        session(&mut app, "1a2b3c4d-1b2c-4d5e-8f90-a1b2c3d4e5f6", 3, "clear");
+        assert!(app.agent_timers_infos(None).is_empty());
+        assert!(app.state.agent_timers_view_rev > rev, "clients hear of it");
     }
 
     #[test]

@@ -590,6 +590,8 @@ impl App {
         self.state.mark_session_dirty();
         self.schedule_session_save();
         self.emit_agent_status_transition(resolved.ws_idx, resolved.pane_id);
+        // Fork (timers): the suspend dropped the agent's timers.
+        self.sync_agent_timers();
         Ok(self
             .public_pane_id(resolved.ws_idx, resolved.pane_id)
             .unwrap_or_else(|| target.to_string()))
@@ -1264,6 +1266,8 @@ impl App {
         }
         self.note_agent_resume_marks_changed();
         self.emit_agent_status_transition(resolved.ws_idx, resolved.pane_id);
+        // Fork (timers): the suspend dropped the agent's timers.
+        self.sync_agent_timers();
         Ok(self
             .public_pane_id(resolved.ws_idx, resolved.pane_id)
             .unwrap_or_else(|| target.to_string()))

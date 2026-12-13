@@ -80,14 +80,16 @@
    01-28 surface1/sidebar_chrome_bg
    29-29 -/sidebar_chrome_bg
    30-30 surface1/sidebar_bg
-08| ▾ Scheduled              1   │|
+08| ▾ Reminders 1 │ Timers 0     │|
    00-00 -/sidebar_chrome_bg
    01-01 overlay1/sidebar_chrome_bg
    02-02 -/sidebar_chrome_bg
-   03-11 subtext0/sidebar_chrome_bg/b
-   12-25 -/sidebar_chrome_bg
-   26-26 overlay0/sidebar_chrome_bg
-   27-29 -/sidebar_chrome_bg
+   03-13 subtext0/sidebar_chrome_bg/b
+   14-14 -/sidebar_chrome_bg
+   15-15 surface1/sidebar_chrome_bg
+   16-16 -/sidebar_chrome_bg
+   17-24 overlay1/sidebar_chrome_bg
+   25-29 -/sidebar_chrome_bg
    30-30 surface1/sidebar_bg
 09|   ◑ notes Planni… 1h in 1h00 │|
    00-02 -/sidebar_chrome_bg

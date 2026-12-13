@@ -306,7 +306,7 @@ impl<'m> HeaderMarks<'m> {
         }
     }
 
-    fn as_slice(&self) -> &[(&'m str, Color)] {
+    pub(super) fn as_slice(&self) -> &[(&'m str, Color)] {
         &self.items[..self.len]
     }
 }

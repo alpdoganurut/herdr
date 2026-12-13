@@ -144,6 +144,21 @@ impl AgentTimers {
         true
     }
 
+    /// Forget the schedules only (a new conversation has none of the old
+    /// one's crons); the task details stay with the task set. Returns
+    /// whether any was there.
+    pub(crate) fn clear_schedules(&mut self) -> bool {
+        if self.crons.is_empty() && self.wakes.is_empty() {
+            return false;
+        }
+        self.crons.clear();
+        self.wakes.clear();
+        self.summary.next_fire_at_ms = None;
+        self.summary.next_fire_approx = false;
+        self.touch();
+        true
+    }
+
     /// The session crons a Stop or SubagentStop listed: the whole list.
     /// Exact times, Claude's schedules and reasons carry over by id; a
     /// pending wake matches the `loop` one-shot with its prompt at its

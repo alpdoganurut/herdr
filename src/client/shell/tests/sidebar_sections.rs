@@ -206,7 +206,8 @@ fn scheduled_section_orders_by_interval_and_shows_countdown_daily_time_and_fired
         "{done:?}"
     );
     let header = row_text(&frame, state.hits.sidebar_scheduled_header);
-    assert!(header.contains("Scheduled"), "{header:?}");
+    // Fork (timers): the header names both tabs.
+    assert!(header.contains("Reminders 3"), "{header:?}");
     assert!(
         state.hits.sidebar_scheduled_header.y > state.hits.agent_body.bottom(),
         "under the list"
@@ -388,11 +389,12 @@ fn section_headers_fold_and_the_fold_is_persisted() {
     assert!(outcome.repaint);
     assert_eq!(state.pinned_agents_folded, Some(true));
     state.compose(COLS, ROWS).expect("composed frame");
+    // Fork (timers): the fold arrow folds (the tab names pick a tab).
     let header = state.hits.sidebar_scheduled_header;
     mouse(
         &mut state,
         MouseEventKind::Down(MouseButton::Left),
-        header.x + 4,
+        header.x + 1,
         header.y,
     );
     assert_eq!(state.scheduled_agents_folded, Some(true));
@@ -666,7 +668,7 @@ mod fork_smoke {
             ["t_home", "t_work", "t_done"]
         );
         assert!(row_text(&frame, state.hits.sidebar_pins_header).contains("Pinned"));
-        assert!(row_text(&frame, state.hits.sidebar_scheduled_header).contains("Scheduled"));
+        assert!(row_text(&frame, state.hits.sidebar_scheduled_header).contains("Reminders"));
         let home = row_text(&frame, row_of(&state.hits.sidebar_scheduled_rows, "t_home"));
         assert!(home.contains("in 4m"), "{home:?}");
     }

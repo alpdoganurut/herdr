@@ -941,6 +941,28 @@ async fn claude_timers_hooks_report_schedules_waits_and_exact_fires() {
     );
     assert_eq!(response["result"]["agents"], serde_json::json!([]));
 
+    // A wake again, then the agent exits: the real detection path drops
+    // it and moves the push revision.
+    let request = run_claude_hook_asset(
+        &dir,
+        &pane_id,
+        "timers",
+        post(
+            "ScheduleWakeup",
+            serde_json::json!({"delaySeconds": 600, "reason": "later", "prompt": "p"}),
+            serde_json::json!({"scheduledFor": now_ms + 600_000}),
+        ),
+    );
+    api(&mut server, request.method);
+    assert_eq!(server.app.agent_timers_infos(None).len(), 1);
+    let rev = server.app.state.agent_timers_view_rev;
+    observe_agent_exit(&mut server);
+    assert!(
+        server.app.state.agent_timers_view_rev > rev,
+        "clients hear of it"
+    );
+    assert!(server.app.agent_timers_infos(None).is_empty());
+
     shutdown_test_runtimes(&mut server);
     let _ = fs::remove_dir_all(&dir);
 }

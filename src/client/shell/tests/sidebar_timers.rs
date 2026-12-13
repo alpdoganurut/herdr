@@ -292,8 +292,7 @@ fn fork_smoke_hovering_never_opens_the_popover_and_a_click_on_details_does() {
     );
     assert!(state.overlay.is_none());
     assert!(
-        matches!(endpoint_methods(&outcome)[..], [Method::PaneFocus(ref target)] if target.pane_id == "p_work")
-            || !endpoint_methods(&outcome).is_empty(),
+        matches!(endpoint_methods(&outcome)[..], [Method::PaneFocus(ref target)] if target.pane_id == "p_work"),
         "{:?}",
         endpoint_methods(&outcome)
     );

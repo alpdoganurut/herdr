@@ -771,6 +771,9 @@ impl App {
     }
 
     pub(crate) fn emit_pane_state_update(&mut self, update: &crate::app::actions::PaneStateUpdate) {
+        // Fork (timers): a terminal that dropped its timers (its agent
+        // went, a new session, a suspend) reaches the push. O(terminals).
+        self.sync_agent_timers();
         // Fork (agents v2): the turn origin's status edge, O(1).
         self.note_turn_edge(update);
         let Some(pane_id) = self.public_pane_id(update.ws_idx, update.pane_id) else {
@@ -1694,9 +1697,11 @@ impl App {
                 return self.handle_pane_report_agent(request.id, params);
             }
             Method::PaneReportAgentSession(params) => {
+                // Fork (timers): a new conversation (/clear, another
+                // session resumed) has none of the old one's schedules.
+                let before = self.reported_pane_session(&params.pane_id);
                 let response = self.handle_pane_report_agent_session(request.id, params);
-                // Fork (timers): a new session has none of the old one's.
-                self.sync_agent_timers();
+                self.clear_timers_after_session_change(before);
                 return response;
             }
             Method::PaneReportMetadata(params) => {
