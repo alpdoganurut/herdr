@@ -338,9 +338,11 @@ impl AgentTimers {
         };
         let crons_before = self.crons.len();
         let wakes_before = self.wakes.len();
+        // Only the same loop's: both prompts known and equal (another
+        // loop's overdue one-shot is its own pending work).
         self.crons.retain(|cron| {
             cron.recurring
-                || !(cron.is_loop || prompts_match(&cron.prompt, &pending.prompt))
+                || !same_prompt(&cron.prompt, &pending.prompt)
                 || cron
                     .known_fire()
                     .is_none_or(|at| at > now_ms || at == pending.at_ms)
@@ -348,7 +350,7 @@ impl AgentTimers {
         self.wakes.retain(|earlier| {
             earlier.at_ms > now_ms
                 || earlier.at_ms == pending.at_ms
-                || !prompts_match(&earlier.prompt, &pending.prompt)
+                || !same_prompt(&earlier.prompt, &pending.prompt)
         });
         let dropped = self.crons.len() != crons_before || self.wakes.len() != wakes_before;
         // A cron already listed for it (a CronList ran first) takes it.
@@ -532,6 +534,11 @@ fn valid_id(id: &str) -> Option<&str> {
     (!id.is_empty() && id.len() <= ID_MAX_LEN).then_some(id)
 }
 
+/// Both prompts known and equal.
+fn same_prompt(left: &Option<String>, right: &Option<String>) -> bool {
+    left.is_some() && left == right
+}
+
 fn prompts_match(left: &Option<String>, right: &Option<String>) -> bool {
     match (left, right) {
         (Some(left), Some(right)) => left == right,
@@ -549,10 +556,16 @@ fn job_state(job: &TimerJobReport, previous: Option<&CronState>) -> Option<CronS
         .and_then(|cron| clean_text(cron, SCHEDULE_MAX_CHARS))
         .or_else(|| previous.map(|cron| cron.schedule.clone()))
         .unwrap_or_default();
+    // A one-shot reported again with its schedule unchanged and no new
+    // exact time keeps the time it had (Claude's, or the pinned first
+    // computed fire): otherwise a due job would jump to tomorrow.
+    let unchanged_one_shot = previous
+        .filter(|cron| !job.recurring && !cron.recurring && cron.schedule == schedule)
+        .filter(|_| job.next_fire_at_ms.is_none());
     Some(CronState {
         id: id.to_owned(),
         expr: CronExpr::parse(&schedule),
-        pinned_ms: None,
+        pinned_ms: unchanged_one_shot.and_then(|cron| cron.pinned_ms),
         schedule,
         recurring: job.recurring,
         is_loop: previous.is_some_and(|cron| cron.is_loop),
@@ -566,7 +579,9 @@ fn job_state(job: &TimerJobReport, previous: Option<&CronState>) -> Option<CronS
             .as_deref()
             .and_then(|human| clean_text(human, SCHEDULE_MAX_CHARS))
             .or_else(|| previous.and_then(|cron| cron.human.clone())),
-        exact_ms: job.next_fire_at_ms,
+        exact_ms: job
+            .next_fire_at_ms
+            .or_else(|| unchanged_one_shot.and_then(|cron| cron.exact_ms)),
         reason: previous.and_then(|cron| cron.reason.clone()),
         next: previous.and_then(|cron| cron.next),
     })
@@ -1408,6 +1423,85 @@ mod tests {
         timers.refresh(NOW, 0);
         assert_eq!(timers.crons_view().len(), 2);
         assert_eq!(timers.summary.next_fire_at_ms, Some(second));
+    }
+
+    // Codex pass: another loop's overdue one-shot (another prompt, or none)
+    // stays when a wake arrives; only the same prompt's goes.
+    #[test]
+    fn a_new_wake_drops_only_the_same_loops_fired_one_shot() {
+        let mut timers = AgentTimers::default();
+        timers.replace_crons(
+            &[
+                cron("a1", "50 13 * * *", false, "tick", true),
+                cron("b1", "51 13 * * *", false, "other loop", true),
+                SessionCronReport {
+                    id: "c1".into(),
+                    schedule: "51 13 * * *".into(),
+                    recurring: false,
+                    prompt: None,
+                    is_loop: true,
+                },
+            ],
+            0,
+        );
+        // Their fires were pinned before they passed.
+        timers.refresh(NOW - 10 * 60_000, 0);
+        timers.refresh(NOW, 0);
+        timers.wake_scheduled(
+            &TimerWakeReport {
+                scheduled_for_ms: NOW + 10 * 60_000,
+                prompt: Some("tick".into()),
+                reason: None,
+            },
+            NOW,
+        );
+        let mut ids: Vec<Option<String>> = timers
+            .crons_view()
+            .into_iter()
+            .map(|cron| cron.id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, [None, Some("b1".into()), Some("c1".into())]);
+    }
+
+    // Codex pass: a due one-shot reported again by CronList without a
+    // nextFireAt keeps its pinned (or exact) time; a new schedule re-pins.
+    #[test]
+    fn a_relisted_due_one_shot_keeps_its_time() {
+        let mut timers = AgentTimers::default();
+        timers.replace_crons(&[cron("w1", "0 14 * * *", false, "p", false)], 0);
+        timers.refresh(NOW, 0);
+        let pinned = at(14, 0, 0);
+        let later = pinned + 5 * 60_000;
+        let listed = |cron: &str| TimerJobReport {
+            id: "w1".into(),
+            cron: Some(cron.into()),
+            human: None,
+            prompt: Some("p".into()),
+            recurring: false,
+            next_fire_at_ms: None,
+        };
+        timers.jobs_listed(&[listed("0 14 * * *")]);
+        timers.refresh(later, 0);
+        assert_eq!(
+            timers.crons_view()[0].next_fire_at_ms,
+            Some(pinned),
+            "due, not tomorrow"
+        );
+        timers.job_created(&listed("0 14 * * *"));
+        timers.refresh(later, 0);
+        assert_eq!(timers.crons_view()[0].next_fire_at_ms, Some(pinned));
+        // An exact time a list gave carries over too.
+        let mut exact = listed("0 14 * * *");
+        exact.next_fire_at_ms = Some(pinned + 1_000);
+        timers.jobs_listed(&[exact]);
+        timers.jobs_listed(&[listed("0 14 * * *")]);
+        timers.refresh(later, 0);
+        assert_eq!(timers.crons_view()[0].next_fire_at_ms, Some(pinned + 1_000));
+        // A changed schedule computes anew.
+        timers.jobs_listed(&[listed("30 15 * * *")]);
+        timers.refresh(later, 0);
+        assert_eq!(timers.crons_view()[0].next_fire_at_ms, Some(at(15, 30, 0)));
     }
 
     #[test]
