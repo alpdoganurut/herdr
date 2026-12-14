@@ -1541,6 +1541,13 @@ impl AppState {
             self.workspaces.len()
         );
 
+        // Fork (session binding): one agent session id per terminal.
+        let duplicates = self.agent_session_duplicates();
+        assert!(
+            duplicates.is_empty(),
+            "agent sessions bound to more than one terminal: {duplicates:?}"
+        );
+
         let mut workspace_ids = std::collections::HashSet::new();
         let mut workspace_id_to_idx = std::collections::HashMap::new();
         let mut pane_ids = std::collections::HashSet::new();

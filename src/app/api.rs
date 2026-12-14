@@ -1347,6 +1347,9 @@ impl App {
             Method::AgentChangeDir(params) => {
                 return self.handle_agent_change_dir(request.id, params)
             }
+            Method::AgentRebind(params) => {
+                return self.handle_agent_rebind(request.id, params)
+            }
             Method::AgentHistory(_) => {
                 return responses::encode_error(
                     request.id,

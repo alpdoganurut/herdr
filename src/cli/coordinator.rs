@@ -680,7 +680,10 @@ fn parse_with(args: &[String], values: &[&str], flag_options: &[&str]) -> Result
 fn mcp(args: &[String]) -> Result<i32, Fail> {
     let parsed = parse(args, &["--port"], &[])?;
     parsed.at_most_positionals(0)?;
-    let env_pane = super::target::caller_pane_id();
+    // Fork (session binding): inside Claude's background host the pane id
+    // is whichever pane started the host's daemon (its environment), so it
+    // proves nothing: such a server names its Claude session instead.
+    let env_pane = super::target::caller_pane_id().filter(|_| !in_claude_background_host());
     // No pane id: a Claude Code session backgrounded out of its pane names
     // itself instead (the server matches it against the panes' sessions).
     let claude_session = env_pane.is_none().then(claude_session_id).flatten();
@@ -703,6 +706,14 @@ fn mcp(args: &[String]) -> Result<i32, Fail> {
         reverify: Some(reverify),
     };
     Ok(coordinator::mcp::run(SocketApi, opts)?)
+}
+
+/// Fork (session binding): this process runs under a worker of Claude's
+/// background host (Claude sets `CLAUDE_JOB_DIR` for what a worker spawns;
+/// `CLAUDE_CODE_SESSION_KIND` it drops). Local servers only.
+fn in_claude_background_host() -> bool {
+    !super::target::is_remote()
+        && std::env::var_os("CLAUDE_JOB_DIR").is_some_and(|dir| !dir.is_empty())
 }
 
 /// The calling Claude Code session (`CLAUDE_CODE_SESSION_ID`), local

@@ -68,6 +68,17 @@ fn valid_id(id: &str) -> bool {
     AgentSessionRef::id(id).is_some() && crate::agent_resume::is_safe_path_component(id)
 }
 
+/// Fork (session binding): a Claude session id a user may name
+/// (`agent.rebind`): one that can name a transcript, made of letters,
+/// digits, `-` and `_` only (Claude's are UUIDs).
+pub fn is_session_id(id: &str) -> bool {
+    valid_id(id)
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
 fn transcript_file(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.jsonl"))
 }
@@ -349,10 +360,13 @@ fn newest_link_in(session: &PersistedAgentSession, dir: &Path) -> Option<Persist
 // ----- Claude's background host -------------------------------------------
 //
 // Claude Code's background host (`/background`, its spare workers) runs
-// conversations outside every pane: a `--bg-pty-host` process re-parented
-// to launchd, whose worker carries the environment of whichever Claude
-// started the daemon (its `HERDR_PANE_ID` too) plus
-// `CLAUDE_CODE_SESSION_KIND=bg`. Its roster,
+// conversations outside every pane: a `--bg-pty-host` process under the
+// daemon (`claude daemon run`), whose worker carries the environment of
+// whichever Claude started the daemon (its `HERDR_PANE_ID` too) plus
+// `CLAUDE_CODE_SESSION_KIND=bg`. The daemon stays that Claude's child, so
+// every worker's process chain passes its pane; and Claude drops
+// `CLAUDE_CODE_SESSION_KIND` from what it runs (hooks, MCP servers), so a
+// hook cannot tell it runs in the host. Its roster,
 // `<claude config dir>/daemon/roster.json` (the config directory the
 // session's transcript lives under), lists each live worker:
 //
@@ -386,7 +400,14 @@ struct RosterEntry {
 const ROSTER_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Each roster's workers, parsed once per (modification time, length).
-type RosterCache = HashMap<PathBuf, (Stamp, Vec<RosterEntry>)>;
+type RosterCache = HashMap<PathBuf, (Stamp, Roster)>;
+
+/// A roster as read: the daemon (`supervisorPid`) and its workers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Roster {
+    supervisor_pid: Option<u32>,
+    entries: Vec<RosterEntry>,
+}
 
 fn roster_cache() -> &'static Mutex<RosterCache> {
     static CACHE: OnceLock<Mutex<RosterCache>> = OnceLock::new();
@@ -405,16 +426,7 @@ fn roster_path(session: &PersistedAgentSession) -> Option<PathBuf> {
     if let Some(path) = from_transcript.filter(|path| path.is_file()) {
         return Some(path);
     }
-    #[cfg(test)]
-    {
-        test_support::ROSTER.with(|roster| roster.borrow().clone())
-    }
-    #[cfg(not(test))]
-    {
-        crate::integration::claude_dir()
-            .ok()
-            .map(|dir| dir.join("daemon").join("roster.json"))
-    }
+    default_roster_path()
 }
 
 /// The background worker running Claude session `session`, when the roster
@@ -463,9 +475,9 @@ fn is_version_name(name: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-fn roster_entries(path: &Path) -> Vec<RosterEntry> {
+fn read_roster(path: &Path) -> Roster {
     let Ok(file) = std::fs::File::open(path) else {
-        return Vec::new();
+        return Roster::default();
     };
     let mut bytes = Vec::new();
     if file
@@ -474,13 +486,13 @@ fn roster_entries(path: &Path) -> Vec<RosterEntry> {
         .is_err()
         || bytes.len() as u64 > ROSTER_MAX_BYTES
     {
-        return Vec::new();
+        return Roster::default();
     }
     let Ok(roster) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return Vec::new();
+        return Roster::default();
     };
     let Some(workers) = roster.get("workers").and_then(serde_json::Value::as_object) else {
-        return Vec::new();
+        return Roster::default();
     };
     let pid = |worker: &serde_json::Value, key: &str| {
         worker
@@ -488,7 +500,11 @@ fn roster_entries(path: &Path) -> Vec<RosterEntry> {
             .and_then(serde_json::Value::as_u64)
             .and_then(|pid| u32::try_from(pid).ok())
     };
-    workers
+    let supervisor_pid = roster
+        .get("supervisorPid")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|pid| u32::try_from(pid).ok());
+    let entries = workers
         .values()
         .filter_map(|worker| {
             let session_id = worker.get("sessionId")?.as_str()?.to_string();
@@ -498,7 +514,11 @@ fn roster_entries(path: &Path) -> Vec<RosterEntry> {
                 worker_pid: pid(worker, "replPid"),
             })
         })
-        .collect()
+        .collect();
+    Roster {
+        supervisor_pid,
+        entries,
+    }
 }
 
 fn background_worker_in(
@@ -509,26 +529,8 @@ fn background_worker_in(
     if !valid_id(id) {
         return None;
     }
-    let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
-    let stamp = Stamp {
-        modified: meta.modified().ok(),
-        len: meta.len(),
-    };
-    let entries = {
-        let mut cache = roster_cache().lock().ok()?;
-        match cache.get(path) {
-            Some((cached, entries)) if *cached == stamp => entries.clone(),
-            _ => {
-                let entries = roster_entries(path);
-                if cache.len() >= 16 {
-                    cache.clear();
-                }
-                cache.insert(path.to_path_buf(), (stamp, entries.clone()));
-                entries
-            }
-        }
-    };
-    entries
+    cached_roster(path)?
+        .entries
         .iter()
         .filter(|entry| entry.session_id == id)
         .find_map(|entry| {
@@ -541,6 +543,90 @@ fn background_worker_in(
                     pid,
                 })
         })
+}
+
+/// The roster at `path`, parsed once per (modification time, length);
+/// `None` without a file.
+fn cached_roster(path: &Path) -> Option<Roster> {
+    let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
+    let stamp = Stamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    };
+    let mut cache = roster_cache().lock().ok()?;
+    match cache.get(path) {
+        Some((cached, roster)) if *cached == stamp => Some(roster.clone()),
+        _ => {
+            let roster = read_roster(path);
+            if cache.len() >= 16 {
+                cache.clear();
+            }
+            cache.insert(path.to_path_buf(), (stamp, roster.clone()));
+            Some(roster)
+        }
+    }
+}
+
+/// The roster of the configured Claude directory (tests: the thread's
+/// [`test_support::use_roster`] file).
+fn default_roster_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        test_support::ROSTER.with(|roster| roster.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        crate::integration::claude_dir()
+            .ok()
+            .map(|dir| dir.join("daemon").join("roster.json"))
+    }
+}
+
+/// Fork (session binding): where a process chain enters Claude's
+/// background host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundHostCut {
+    /// The index in the chain of the first host process (a worker, its
+    /// `--bg-pty-host` or the daemon): the processes before it run inside
+    /// the host, the ones from it up are the host's and its spawner's.
+    pub index: usize,
+    /// The session of the roster worker the chain passes, when it passes
+    /// one (a spare not claimed yet, or the daemon itself, names none).
+    pub session_id: Option<String>,
+}
+
+/// Fork (session binding): `chain` (a process and its ancestors, nearest
+/// first) cut where it enters Claude's background host, or `None` when it
+/// never does. The daemon is started by whichever Claude first needed it
+/// and stays that Claude's child, so every worker's chain passes that
+/// Claude's pane: the processes from the host up prove nothing about which
+/// pane a worker's conversation belongs to. A roster pid counts only while
+/// it is a Claude process (a stale roster's pid may be reused). Reads one
+/// small file (cached by stamp); event and request paths only.
+pub fn background_host_cut(chain: &[u32]) -> Option<BackgroundHostCut> {
+    let roster = cached_roster(&default_roster_path()?)?;
+    background_host_cut_in(&roster, chain, is_live_claude_process)
+}
+
+fn background_host_cut_in(
+    roster: &Roster,
+    chain: &[u32],
+    is_claude: impl Fn(u32) -> bool,
+) -> Option<BackgroundHostCut> {
+    chain.iter().enumerate().find_map(|(index, &pid)| {
+        if pid <= 1 {
+            return None;
+        }
+        let worker = roster
+            .entries
+            .iter()
+            .find(|entry| entry.worker_pid == Some(pid) || entry.host_pid == Some(pid));
+        let host = worker.is_some() || roster.supervisor_pid == Some(pid);
+        (host && is_claude(pid)).then(|| BackgroundHostCut {
+            index,
+            session_id: worker.map(|entry| entry.session_id.clone()),
+        })
+    })
 }
 
 /// Claude-shaped project directories for tests (here and in the app).
@@ -886,5 +972,59 @@ mod tests {
         assert!(is_later_in_chain(&session, C));
         assert!(!is_later_in_chain(&session, A), "not a later session");
         assert!(!is_later_in_chain(&dir.session(C), A), "never backwards");
+    }
+
+    #[test]
+    fn a_chain_is_cut_where_it_enters_the_background_host() {
+        let roster = Roster {
+            supervisor_pid: Some(500),
+            entries: vec![
+                RosterEntry {
+                    session_id: A.into(),
+                    host_pid: Some(510),
+                    worker_pid: Some(511),
+                },
+                RosterEntry {
+                    session_id: B.into(),
+                    host_pid: Some(520),
+                    worker_pid: None,
+                },
+            ],
+        };
+        let claude = |_| true;
+        // hook → worker → host → daemon → the spawning Claude → its shell
+        assert_eq!(
+            background_host_cut_in(&roster, &[900, 511, 510, 500, 40, 30], claude),
+            Some(BackgroundHostCut {
+                index: 1,
+                session_id: Some(A.into())
+            })
+        );
+        assert_eq!(
+            background_host_cut_in(&roster, &[900, 520, 500, 40], claude),
+            Some(BackgroundHostCut {
+                index: 1,
+                session_id: Some(B.into())
+            }),
+            "a worker known by its host only"
+        );
+        assert_eq!(
+            background_host_cut_in(&roster, &[900, 600, 500, 40], claude),
+            Some(BackgroundHostCut {
+                index: 2,
+                session_id: None
+            }),
+            "a spare under the daemon names no session"
+        );
+        assert_eq!(
+            background_host_cut_in(&roster, &[900, 40, 30], claude),
+            None,
+            "a pane's own Claude"
+        );
+        assert_eq!(
+            background_host_cut_in(&roster, &[900, 511, 510, 500], |_| false),
+            None,
+            "a reused pid is not the host"
+        );
     }
 }

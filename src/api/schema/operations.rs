@@ -212,6 +212,7 @@ mod tests {
             "agent.suspend_force",
             "agent.restart_force",
             "agent.change_dir",
+            "agent.rebind",
             "agent.notice_dismiss",
             "agent.message_send",
             "agent.message_claim",

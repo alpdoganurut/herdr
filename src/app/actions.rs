@@ -1609,8 +1609,21 @@ impl AppState {
                 session_ref,
                 session_start_source,
                 transcript_path,
-            } => self
-                .update_terminal_state(pane_id, |terminal| {
+            } => {
+                // Fork (session binding): a session id another terminal
+                // holds is never bound here too (the report handlers release
+                // a holder first when the evidence says it is wrong).
+                if let Some(holder) =
+                    self.reported_session_held_elsewhere(pane_id, session_ref.as_ref())
+                {
+                    tracing::warn!(
+                        holder = %holder,
+                        session = ?session_ref.as_ref().map(|session| &session.value),
+                        "another pane holds the reported agent session; not bound here"
+                    );
+                    return Vec::new();
+                }
+                self.update_terminal_state(pane_id, |terminal| {
                     remember_reported_transcript_path(
                         terminal,
                         &source,
@@ -1627,7 +1640,8 @@ impl AppState {
                     )
                 })
                 .into_iter()
-                .collect(),
+                .collect()
+            }
             AppEvent::HookMetadataReported {
                 pane_id,
                 source,

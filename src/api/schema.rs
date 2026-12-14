@@ -4,6 +4,7 @@ pub mod agent_change_dir;
 pub mod agent_history;
 pub mod agent_messages;
 pub mod agent_notices;
+pub mod agent_rebind;
 pub mod agent_wrap;
 pub mod agents;
 pub mod agents_model;
@@ -158,6 +159,9 @@ operations::define_operations! {
     /// Fork (agent change dir): move a live Claude Code session to another
     /// directory with its own `/cd`.
     AgentChangeDir(agent_change_dir::AgentChangeDirParams) => "agent.change_dir", true, false;
+    /// Fork (session binding): bind a live Claude agent's pane to the
+    /// session its own process runs (one session id per pane).
+    AgentRebind(agent_rebind::AgentRebindParams) => "agent.rebind", true, false;
     AgentTranscripts(EmptyParams) => "agent.transcripts", false, true;
     AgentNotify(agent_notices::AgentNotifyParams) => "agent.notify", false, false;
     AgentNotices(EmptyParams) => "agent.notices", false, false;

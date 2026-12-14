@@ -372,6 +372,7 @@ herdr agent explain <target> [--json|--verbose]
 herdr agent explain --file PATH --agent LABEL [--json|--verbose]
 herdr agent transcripts [--json]
 herdr agent timers [target] [--json]
+herdr agent rebind <target> [--session <id>] [--force]
 ```
 
 Agent targets are either a unique live agent name or the pane ID that currently hosts the agent. Terminal IDs and bare agent-kind labels are not agent targets. Agents started through `agent start` require a name; manually launched agents remain unnamed and use their pane ID.
@@ -393,6 +394,8 @@ A successful start returns only after the expected agent owns the same terminal 
 `agent transcripts` lists the native transcript backups Herdr keeps for open and suspended agent panes under the session directory (`agent-transcripts/`): agent, session id, size, backup time, and whether the agent's own transcript file is currently `present` or `missing`. It reads the store directly, so it works without a running server and is not forwarded to a saved machine. Add `--json` for machine-readable output. See [Session state](/docs/session-state/) for how backups are refreshed and put back before a resume.
 
 `agent timers` lists agents' Claude loops, crons and one-shot wakes and the background work each waits on (`agents.timers`): without a target every agent of the server that has any, soonest fire first; a target (an agent name, pane ID, tab ID or tab label; a tab lists its agents) narrows it. Each agent gets a header (tab label · group, the agent name when it differs, the pane ID), one line per schedule (kind, next fire in local time, `~` when Herdr computed it from the cron expression, `due` once passed, the time left, the schedule, the prompt or wake reason) and one per wait (kind, since when and for how long, description and command). `--json` prints the method's result. Exact times need Claude integration v18's PostToolUse hook (reinstall).
+
+`agent rebind` binds a live Claude Code agent's pane to the session its own process runs (`agent.rebind`), when Herdr recorded another one (for example after Claude's background host reported a conversation for the wrong pane). Without `--session`, Herdr derives the session from the pane's foreground Claude process: the session its command line names, advanced along that session's transcript `continued-in` chain. A session another pane holds is taken only when that pane's own process names another session (that pane is then re-bound to its own) or with `--force`; a session parked in another pane is never taken. Run it from a shell pane or the TUI; an agent's own pane is refused.
 
 `agent send-keys` sends logical terminal keys such as `enter`, `up`, `esc`, or `ctrl+c`. Herdr validates every key before writing any bytes. `agent read` reads the resolved terminal stream, and `agent rename` names an already detected agent.
 

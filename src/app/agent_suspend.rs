@@ -272,6 +272,25 @@ impl App {
             .find_map(|argv| crate::agent_resume::persisted_session_from_process_argv(agent, argv));
         match session {
             Some(session) => {
+                // Fork (session binding): a command line naming a session
+                // another pane holds does not bind it here too (an old
+                // `--resume` of a conversation that went on elsewhere);
+                // `herdr agent rebind` settles a wrong holder.
+                if session.session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
+                    && !self.claim_agent_session_logged(
+                        terminal_id,
+                        &session.session_ref.value,
+                        crate::app::session_binding::SessionClaim::Lineage,
+                        "command line",
+                    )
+                {
+                    if let Some(group) = group {
+                        self.agents_model
+                            .process_session_misses
+                            .insert(terminal_id.clone(), group);
+                    }
+                    return;
+                }
                 tracing::info!(
                     terminal = %terminal_id,
                     session = %session.session_ref.value,
@@ -319,7 +338,7 @@ impl App {
     /// The argv of every process in the terminal's foreground job, and the
     /// job's process group; `None` when the group already named nothing
     /// (unless `rederive`) or the job cannot be read.
-    fn agent_process_argvs(
+    pub(crate) fn agent_process_argvs(
         &self,
         terminal_id: &crate::terminal::TerminalId,
         rederive: bool,
@@ -1408,13 +1427,10 @@ impl App {
 
     /// Fork (session chains): whether a terminal other than `except`
     /// records agent session `id` (a live, launched or parked agent).
+    /// Fork (session binding): the same question as
+    /// [`AppState::agent_session_holder`](crate::app::state::AppState::agent_session_holder).
     pub(crate) fn session_recorded_elsewhere(&self, except: Option<&TerminalId>, id: &str) -> bool {
-        self.state.terminals.values().any(|terminal| {
-            Some(&terminal.id) != except
-                && terminal
-                    .persistable_agent_session()
-                    .is_some_and(|session| session.session_ref.value == id)
-        })
+        self.state.agent_session_holder(except, id).is_some()
     }
 
     /// Escalate suspended agents whose exit grace has run out.

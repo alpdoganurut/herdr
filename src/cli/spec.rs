@@ -388,6 +388,17 @@ pub(super) fn agent_command() -> Command {
                 ),
         )
         .subcommand(
+            Command::new("rebind")
+                .about("Bind a Claude agent's pane to the session its own process runs")
+                .override_usage("herdr agent rebind <TARGET> [--session <ID>] [--force]")
+                .arg(required("target", "TARGET"))
+                .arg(option("session", "ID"))
+                .arg(flag("force"))
+                .after_help(
+                    "One agent session id is bound to one pane. Without --session, herdr derives the session from the pane's own foreground Claude process: the session its command line names (--resume, --session-id; else the pane's recorded one), advanced along that session's transcript `continued-in` chain (a backgrounded or forked conversation). A session another pane holds is taken only when that pane's own process names another session (that pane is then re-bound to it) or with --force; a session parked in another pane is never taken (`session_parked`). Refused: a suspended agent (`agent_parked`), a pane without a local Claude Code (`not_claude`), a session herdr cannot derive (`session_unknown`: pass --session), a session held elsewhere without evidence (`session_held`). Queued and quiet messages follow only when the new session continues the pane's old one. Logged in the server log. Run it from a shell pane or the TUI; an agent's own pane is refused.\n\nnext: herdr agent get <TARGET>",
+                ),
+        )
+        .subcommand(
             Command::new("timers")
                 .about("List agents' loops, crons, one-shot wakes and the background work they wait on")
                 .override_usage("herdr agent timers [TARGET] [--json]")

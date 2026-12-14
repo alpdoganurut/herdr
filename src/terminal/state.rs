@@ -770,6 +770,81 @@ impl TerminalState {
         self.process_agent_session.is_some()
     }
 
+    /// Fork (session binding): forget agent session id `id` in every live
+    /// record that names it (the hook authority's session, the persisted
+    /// and launch sessions, the argv one): another pane runs it. A parked
+    /// record is never touched. True when a record named it.
+    pub fn release_agent_session(&mut self, id: &str) -> bool {
+        use crate::agent_resume::AgentSessionRefKind;
+        let names = |session_ref: &crate::agent_resume::AgentSessionRef| {
+            session_ref.kind == AgentSessionRefKind::Id && session_ref.value == id
+        };
+        let mut released = false;
+        if let Some(authority) = self.hook_authority.as_mut() {
+            if authority.session_ref.as_ref().is_some_and(names) {
+                authority.session_ref = None;
+                released = true;
+            }
+        }
+        for slot in [
+            &mut self.persisted_agent_session,
+            &mut self.managed_agent_launch_session,
+            &mut self.process_agent_session,
+        ] {
+            if slot
+                .as_ref()
+                .is_some_and(|session| names(&session.session_ref))
+            {
+                *slot = None;
+                released = true;
+            }
+        }
+        released
+    }
+
+    /// Fork (session binding): the pane's live Claude agent is bound to
+    /// `next` (`herdr agent rebind`): the hook authority's session and the
+    /// launch and argv sessions, when they are Claude's, and the persisted
+    /// session name it, and its transcript path is remembered. A parked
+    /// agent or a non-Claude id is refused. True when bound.
+    pub fn rebind_agent_session(
+        &mut self,
+        next: crate::agent_resume::PersistedAgentSession,
+    ) -> bool {
+        use crate::agent_resume::AgentSessionRefKind;
+        let claude = |source: &str, agent: &str| (source, agent) == ("herdr:claude", "claude");
+        if self.suspended_agent.is_some()
+            || !claude(&next.source, &next.agent)
+            || next.session_ref.kind != AgentSessionRefKind::Id
+        {
+            return false;
+        }
+        let bare = crate::agent_resume::PersistedAgentSession {
+            transcript_path: None,
+            ..next.clone()
+        };
+        if let Some(authority) = self.hook_authority.as_mut() {
+            if claude(&authority.source, &authority.agent_label) {
+                authority.session_ref = Some(next.session_ref.clone());
+            }
+        }
+        for slot in [
+            &mut self.managed_agent_launch_session,
+            &mut self.process_agent_session,
+        ] {
+            if let Some(session) = slot.as_mut() {
+                if claude(&session.source, &session.agent) {
+                    *session = bare.clone();
+                }
+            }
+        }
+        self.persisted_agent_session = Some(bare);
+        if let Some(path) = next.transcript_path {
+            self.remember_agent_transcript_path(&next.source, &next.agent, &next.session_ref, path);
+        }
+        true
+    }
+
     /// Fork (session chains): the pane's Claude conversation `from` went on
     /// in `next` (its transcript's `continued-in` record names it; the App
     /// reads that off the render path). Every live record of `from` (the

@@ -74,6 +74,8 @@ mod ids;
 mod popup;
 mod runtime;
 mod session;
+// Fork (session binding): one agent session id per pane.
+pub(crate) mod session_binding;
 pub mod state;
 mod subagents;
 mod tab_bar_status;
@@ -940,6 +942,8 @@ impl App {
         app.schedule_next_release_scan();
         // Fork: queued messages follow sessions restore advanced.
         app.follow_restored_sessions();
+        // Fork (session binding): a restored session id two panes record.
+        app.state.warn_duplicate_agent_sessions();
         // Fork: quiet messages and do-not-disturb tabs reach clients (a
         // handoff does it in new_from_handoff, once its terminals are there:
         // here its workspaces are still empty).
@@ -1044,6 +1048,8 @@ impl App {
                 .and_then(|ws| ws.focused_pane_id().map(|pane_id| (idx, pane_id)))
         });
         app.refresh_restored_workspace_git_metadata();
+        // Fork (session binding): a handed-off session id two panes record.
+        app.state.warn_duplicate_agent_sessions();
         Ok(app)
     }
 

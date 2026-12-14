@@ -126,6 +126,10 @@ pub enum ResponseResult {
         pane_id: String,
         cwd: String,
     },
+    /// Fork (session binding): `agent.rebind`.
+    AgentRebind {
+        rebind: super::agent_rebind::AgentRebindResult,
+    },
     AgentTranscripts {
         store_dir: String,
         /// Whether backup passes run (the config flag and session

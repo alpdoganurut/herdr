@@ -2128,6 +2128,7 @@ fn fork_method_constants_match_the_operations_table() {
         super::agent_messages::method::MESSAGE_CLAIM,
         super::agent_history::method::HISTORY,
         super::agent_change_dir::method::CHANGE_DIR,
+        super::agent_rebind::method::REBIND,
         super::agent_notices::method::NOTIFY,
         super::agent_notices::method::NOTICES,
         super::agent_notices::method::NOTICE_DISMISS,

@@ -1727,9 +1727,6 @@ impl App {
         if let Err(message) = validate_optional_resume_argv(params.resume_argv.as_deref()) {
             return encode_error(id, "invalid_resume_argv", message);
         }
-        let report_is_newer = self
-            .pane_terminal(ws_idx, pane_id)
-            .is_some_and(|terminal| terminal.hook_report_is_newer(&params.source, params.seq));
         let session_ref = crate::agent_resume::session_ref_from_report(
             &params.source,
             &agent_label,
@@ -1760,18 +1757,52 @@ impl App {
                 bg_source: params.bg_source.as_deref(),
             },
         );
-        let session_start_source = match screened {
-            crate::app::agents_model::SessionReportScreen::Apply(source) => source,
-            crate::app::agents_model::SessionReportScreen::Follow { from } => {
-                if let Some(to) = session_ref.as_ref() {
-                    self.follow_queued_session(&from, &to.value);
-                }
-                Some("resume".into())
+        let (ws_idx, pane_id, session_start_source, claim_chain, follow_from) = match screened {
+            crate::app::agents_model::SessionReportScreen::Apply(source) => {
+                // Fork (session binding): the reporter's process, placed
+                // against Claude's background host, is the evidence a claim
+                // weighs.
+                let chain = self
+                    .peer_placement()
+                    .filter(|placement| !placement.background)
+                    .map(|placement| placement.chain);
+                (ws_idx, pane_id, source, chain, None)
             }
+            crate::app::agents_model::SessionReportScreen::Follow { from } => {
+                (ws_idx, pane_id, Some("resume".into()), None, Some(from))
+            }
+            crate::app::agents_model::SessionReportScreen::Redirect {
+                ws_idx,
+                pane_id,
+                from,
+            } => (ws_idx, pane_id, Some("resume".into()), None, Some(from)),
             crate::app::agents_model::SessionReportScreen::Ignore => {
                 return encode_success(id, ResponseResult::Ok {});
             }
         };
+        // Fork (session binding): one session id per pane. A follow is the
+        // pane's own lineage; an applied report takes a session another
+        // pane holds only when its process runs here and not there.
+        if let (Some(session), Some(terminal_id)) = (
+            session_ref
+                .as_ref()
+                .filter(|session| session.kind == crate::agent_resume::AgentSessionRefKind::Id),
+            self.state.terminal_id_for_pane(ws_idx, pane_id),
+        ) {
+            let claim = match (&follow_from, claim_chain.as_deref()) {
+                (Some(_), _) => crate::app::session_binding::SessionClaim::Lineage,
+                (None, chain) => crate::app::session_binding::SessionClaim::Report { chain },
+            };
+            if !self.claim_agent_session_logged(&terminal_id, &session.value, claim, "report") {
+                return encode_success(id, ResponseResult::Ok {});
+            }
+        }
+        if let (Some(from), Some(to)) = (follow_from.as_deref(), session_ref.as_ref()) {
+            self.follow_queued_session(from, &to.value);
+        }
+        let report_is_newer = self
+            .pane_terminal(ws_idx, pane_id)
+            .is_some_and(|terminal| terminal.hook_report_is_newer(&params.source, params.seq));
         self.handle_internal_event(crate::events::AppEvent::AgentSessionReported {
             pane_id,
             session_ref: session_ref.clone(),

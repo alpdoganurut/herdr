@@ -195,6 +195,16 @@ pub(crate) enum SessionReportScreen {
     /// queued and quiet messages follow it, then the report applies as a
     /// `resume`.
     Follow { from: String },
+    /// Not the reported pane's conversation but another pane's: that
+    /// pane's conversation `from` went on in the reported session (its
+    /// transcript's `continued-in` chain names it). The report applies
+    /// there as a `resume` (fork: session binding), after its queued and
+    /// quiet messages follow.
+    Redirect {
+        ws_idx: usize,
+        pane_id: PaneId,
+        from: String,
+    },
     /// Not the pane's conversation: answered, never applied.
     Ignore,
 }
@@ -466,13 +476,29 @@ impl App {
     /// known and is not in the caller's chain, and exactly one other pane's
     /// is. No peer (clients, in-process delegation, deferred work), an
     /// empty chain or an id whose pane's process is not known keep the id.
+    ///
+    /// Fork (session binding): a caller inside Claude's background host is
+    /// the pane bound to its worker's session (its HERDR_PANE_ID is the
+    /// pane that started the host's daemon, whose process every worker's
+    /// chain passes); its chain is cut where it enters the host.
     pub(crate) fn resolve_caller_pane(&self, caller: &str) -> Option<(usize, PaneId)> {
         let parsed = self.parse_pane_id(caller);
         let Some(peer) = self.agents_model.caller_process else {
             return parsed;
         };
-        let ancestry = crate::platform::process_ancestry(peer);
-        self.caller_pane_by_ancestry(caller, parsed, &ancestry)
+        let placement = crate::app::session_binding::PeerPlacement::of_chain(
+            &crate::platform::process_ancestry(peer),
+        );
+        if placement.background {
+            if let Some(found) = placement
+                .worker_session
+                .as_deref()
+                .and_then(|session| self.pane_holding_session(session))
+            {
+                return Some(found);
+            }
+        }
+        self.caller_pane_by_ancestry(caller, parsed, &placement.chain)
     }
 
     /// [`Self::resolve_caller_pane`] for a known process chain.
@@ -548,8 +574,21 @@ impl App {
         if self.agents_model.delegating > 0 {
             return parsed;
         }
-        let ancestry = crate::platform::process_ancestry(peer);
-        self.reported_pane_by_ancestry(reported, parsed, &ancestry)
+        // Fork (session binding): a report from inside Claude's background
+        // host is the pane bound to its worker's session.
+        let placement = crate::app::session_binding::PeerPlacement::of_chain(
+            &crate::platform::process_ancestry(peer),
+        );
+        if placement.background {
+            if let Some(found) = placement
+                .worker_session
+                .as_deref()
+                .and_then(|session| self.pane_holding_session(session))
+            {
+                return Some(found);
+            }
+        }
+        self.reported_pane_by_ancestry(reported, parsed, &placement.chain)
     }
 
     /// [`Self::resolve_reported_pane`] for a known process chain.
@@ -574,18 +613,17 @@ impl App {
     /// process). `None` when herdr cannot tell: an in-process or delegated
     /// request, a pane whose process is not known, a chain that cannot be
     /// walked (the reporter already gone).
+    ///
+    /// Fork (session binding): a process inside Claude's background host
+    /// runs in no pane (the chain is cut where it enters the host).
     pub(crate) fn reporter_in_pane(&self, ws_idx: usize, pane_id: PaneId) -> Option<bool> {
-        if self.agents_model.delegating > 0 {
-            return None;
-        }
-        let peer = self.agents_model.caller_process?;
         let state = self.state.workspaces.get(ws_idx)?.pane_state(pane_id)?;
         let pane_pid = self
             .terminal_runtimes
             .get(&state.attached_terminal_id)?
             .child_pid()?;
-        let chain = crate::platform::process_ancestry_to_root(peer)?;
-        Some(chain.contains(&pane_pid))
+        let placement = self.peer_placement()?;
+        Some(placement.chain.contains(&pane_pid))
     }
 
     /// Fork (session chains): how a Claude `SessionStart` report may change
@@ -654,7 +692,12 @@ impl App {
             return SessionReportScreen::Apply(start_source);
         }
         let pane = self.public_pane_id(ws_idx, pane_id).unwrap_or_default();
-        let background = session_kind == Some("bg");
+        // Fork (session binding): Claude drops CLAUDE_CODE_SESSION_KIND from
+        // the hooks it runs, so the reporter's process tells too.
+        let background = session_kind == Some("bg")
+            || self
+                .peer_placement()
+                .is_some_and(|placement| placement.background);
         let fork = start_source.as_deref() == Some("fork");
         let continued = current.as_ref().is_some_and(|current| {
             crate::agent_session_chain::is_later_in_chain(current, &reported.value)
@@ -687,6 +730,35 @@ impl App {
             };
         }
         if background || fork {
+            // Fork (session binding): the conversation that went on in the
+            // reported session is another pane's.
+            if let Some((target_ws, target_pane, from)) =
+                self.pane_whose_conversation_went_on_in(&reported.value)
+            {
+                tracing::info!(
+                    pane,
+                    to_pane = ?self.public_pane_id(target_ws, target_pane),
+                    from = %from,
+                    to = %reported.value,
+                    start_source = start_source.as_deref().unwrap_or(""),
+                    background,
+                    "another pane's Claude conversation went on in the reported session; following it there"
+                );
+                if let Some(target_terminal) = self
+                    .state
+                    .workspaces
+                    .get(target_ws)
+                    .and_then(|ws| ws.pane_state(target_pane))
+                    .map(|state| state.attached_terminal_id.clone())
+                {
+                    self.note_claude_session_start(&target_terminal, &reported.value);
+                }
+                return SessionReportScreen::Redirect {
+                    ws_idx: target_ws,
+                    pane_id: target_pane,
+                    from,
+                };
+            }
             tracing::info!(
                 pane,
                 current = %current_id,
@@ -700,6 +772,51 @@ impl App {
         }
         self.note_claude_session_start(&terminal_id, &reported.value);
         SessionReportScreen::Apply(start_source)
+    }
+
+    /// Fork (session binding): the one live pane whose tracked Claude
+    /// session's `continued-in` chain names `session` (its conversation
+    /// went on there), with that tracked session; none when no pane's or
+    /// several panes' chains do, or another pane already records
+    /// `session`. Reads transcripts (cached); a background-host or fork
+    /// report only.
+    pub(crate) fn pane_whose_conversation_went_on_in(
+        &self,
+        session: &str,
+    ) -> Option<(usize, PaneId, String)> {
+        if self.state.agent_session_holder(None, session).is_some() {
+            return None;
+        }
+        let mut found = None;
+        for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+            for tab in &ws.tabs {
+                for (pane_id, pane) in &tab.panes {
+                    let Some(terminal) = self.state.terminals.get(&pane.attached_terminal_id)
+                    else {
+                        continue;
+                    };
+                    if terminal.suspended_agent.is_some() {
+                        continue;
+                    }
+                    let Some(tracked) = terminal.persistable_agent_session().filter(|tracked| {
+                        (tracked.source.as_str(), tracked.agent.as_str())
+                            == ("herdr:claude", "claude")
+                            && tracked.session_ref.kind
+                                == crate::agent_resume::AgentSessionRefKind::Id
+                    }) else {
+                        continue;
+                    };
+                    if !crate::agent_session_chain::is_later_in_chain(&tracked, session) {
+                        continue;
+                    }
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((ws_idx, *pane_id, tracked.session_ref.value));
+                }
+            }
+        }
+        found
     }
 
     /// Fork (session chains): the pane's Claude reported a session start

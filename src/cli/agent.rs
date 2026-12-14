@@ -31,6 +31,7 @@ pub(super) fn run_agent_command(args: &[String]) -> std::io::Result<i32> {
         Some("cd") => return agent_cd(&args[1..]),
         Some("transcripts") => return agent_transcripts(&args[1..]),
         Some("timers") => return agent_timers(&args[1..]),
+        Some("rebind") => return agent_rebind(&args[1..]),
         Some("wrap") => return super::agent_wrap::run(&args[1..]),
         Some("notify") => return super::agent_notify::run(&args[1..]),
         _ => {}
@@ -99,6 +100,78 @@ fn parse_agent_timers_args(args: &[String]) -> Result<(Option<String>, bool), i3
         }
     }
     Ok((target, json))
+}
+
+const AGENT_REBIND_USAGE: &str = "usage: herdr agent rebind <TARGET> [--session <ID>] [--force]";
+
+/// `herdr agent rebind` arguments: the target, `--session`, `--force`.
+#[derive(Debug, PartialEq, Eq)]
+struct RebindArgs {
+    target: String,
+    session: Option<String>,
+    force: bool,
+}
+
+/// Fork (session binding): `Err(0)` for help, `Err(2)` for bad usage.
+fn parse_agent_rebind_args(args: &[String]) -> Result<RebindArgs, i32> {
+    let mut target = None;
+    let mut session = None;
+    let mut force = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "help" | "--help" | "-h" => return Err(0),
+            "--force" => force = true,
+            "--session" => match iter.next() {
+                Some(value) if session.is_none() && !value.starts_with('-') => {
+                    session = Some(value.clone())
+                }
+                _ => return Err(2),
+            },
+            flag if flag.starts_with("--session=") && session.is_none() => {
+                session = Some(flag["--session=".len()..].to_owned())
+            }
+            flag if flag.starts_with('-') => return Err(2),
+            _ if target.is_some() => return Err(2),
+            value => target = Some(value.to_owned()),
+        }
+    }
+    Ok(RebindArgs {
+        target: target.ok_or(2)?,
+        session,
+        force,
+    })
+}
+
+/// Fork (session binding): bind a live Claude agent's pane to the session
+/// its own process runs (`agent.rebind`). The user's: refused from an
+/// agent's own pane.
+fn agent_rebind(args: &[String]) -> std::io::Result<i32> {
+    let parsed = match parse_agent_rebind_args(args) {
+        Ok(parsed) => parsed,
+        Err(code) => {
+            eprintln!("{AGENT_REBIND_USAGE}");
+            return Ok(code);
+        }
+    };
+    match super::agent_route::route()? {
+        Err(code) => return Ok(code),
+        Ok(super::agent_route::Route::Agent(_)) => {
+            return Ok(super::agent_route::refuse(
+                crate::api::schema::agents_model::error_code::AGENT_REFUSED,
+                "re-binding a pane's agent session is your user's; ask them",
+            ));
+        }
+        Ok(super::agent_route::Route::User | super::agent_route::Route::OldServer) => {}
+    }
+    super::print_response(&super::send_request(&Request {
+        id: "cli:agent:rebind".into(),
+        method: Method::AgentRebind(crate::api::schema::agent_rebind::AgentRebindParams {
+            target: parsed.target,
+            session: parsed.session,
+            force: parsed.force,
+        }),
+    })?)
 }
 
 /// Fork (timers): agents' loops, crons, wakes and waits (`agents.timers`):
@@ -1126,5 +1199,47 @@ mod timers_tests {
             text,
             "kr-lead \u{00B7} Kingdom Road (w1:p1)\n  \u{27F3} loop   14:15  in 23m    every 30m  roll up lane reports"
         );
+    }
+}
+
+#[cfg(test)]
+mod rebind_tests {
+    use super::*;
+
+    fn args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    #[test]
+    fn agent_rebind_takes_a_target_a_session_and_force() {
+        assert_eq!(
+            parse_agent_rebind_args(&args(&["kr-lead"])),
+            Ok(RebindArgs {
+                target: "kr-lead".into(),
+                session: None,
+                force: false
+            })
+        );
+        assert_eq!(
+            parse_agent_rebind_args(&args(&["--force", "w1:p1", "--session", "abc"])),
+            Ok(RebindArgs {
+                target: "w1:p1".into(),
+                session: Some("abc".into()),
+                force: true
+            })
+        );
+        assert_eq!(
+            parse_agent_rebind_args(&args(&["w1:p1", "--session=abc"])),
+            Ok(RebindArgs {
+                target: "w1:p1".into(),
+                session: Some("abc".into()),
+                force: false
+            })
+        );
+        assert_eq!(parse_agent_rebind_args(&[]), Err(2));
+        assert_eq!(parse_agent_rebind_args(&args(&["a", "b"])), Err(2));
+        assert_eq!(parse_agent_rebind_args(&args(&["a", "--session"])), Err(2));
+        assert_eq!(parse_agent_rebind_args(&args(&["a", "--bogus"])), Err(2));
+        assert_eq!(parse_agent_rebind_args(&args(&["--help"])), Err(0));
     }
 }
