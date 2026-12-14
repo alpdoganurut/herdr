@@ -854,6 +854,7 @@ src/client/shell/tests/active_muted.rs
 | AgentNoticeInfo | role | None |
 | AppState | agent_context_view_rev | 0 |
 | AppState | session_claim_grant | None |
+| TerminalState | session_report_accepts | 0 |
 | App | agent_context | agent_context::AgentContextProbe::default() |
 | TerminalState | agent_context | None |
 | ClientConnection | shell_agent_context_sent | None |
@@ -1402,7 +1403,7 @@ ResponseResult::AgentChangeDirAccepted   [src/api/schema/response.rs, directly a
 ResponseResult::AgentRebind   [src/api/schema/response.rs, directly after AgentChangeDirAccepted; session binding; wire "agent_rebind"]
 SessionReportScreen::Redirect { ws_idx, pane_id, from }   [src/app/agents_model.rs, fork-owned enum, directly before Ignore; session binding; internal]
 SessionClaim {Report { chain }, Lineage}, ClaimRefusal {Held { holder, parked }, ForeignProcess { pane }}   [src/app/session_binding.rs, fork-owned enums; session binding; internal]
-HostRole {Daemon, PtyHost, Other}   [src/agent_session_chain.rs, fork-owned enum; session binding: a process read as Claude's background host by its argv; internal]
+HostRole {Daemon, PtyHost, Other}   [src/agent_session_chain.rs, fork-owned enum; session binding: a process read as Claude's background host by its argv (a claude binary's arguments, or a node launch's after its claude-code script); internal]
 KeybindAction::MarkTabSeen, KeybindAction::MarkTabUnseen, KeybindAction::ToggleTabSeen   [src/input/keybindings.rs, directly after ToggleTabImportant in that order; seen on reply: keys.mark_tab_seen / mark_tab_unseen / toggle_tab_seen, sent as tab.set_seen by the client (src/client/shell/tab_seen.rs); internal]
 Method::TabSetSeen   [src/api/schema.rs, define_operations! row directly after TabSetDnd; seen on reply; wire "tab.set_seen"]
 ClientContextMenuAction::MarkRead, ClientContextMenuAction::MarkUnread   [src/client/shell/state.rs, last after RemoveFromGroup; seen on reply: the tab menu's Mark as read / Mark as unread (tab.set_seen); internal]
@@ -2307,7 +2308,7 @@ src/api/schema/tests.rs  additive: session binding: agent_rebind::method::REBIND
 src/app/api.rs  additive: session binding: the Method::AgentRebind dispatch directly after AgentChangeDir
 src/app/mod.rs  additive: session binding: `pub(crate) mod session_binding;` (with its fork comment) directly after `mod session;`; `app.state.warn_duplicate_agent_sessions();` (with its fork comment) directly after `app.follow_restored_sessions();` in App::new and directly before new_from_handoff's `Ok(app)`
 src/cli/coordinator.rs  additive: session binding: mcp() drops the environment's pane id inside Claude's background host (`.filter(|_| !in_claude_background_host())`, CLAUDE_JOB_DIR set, local only), so the server finds the caller by its CLAUDE_CODE_SESSION_ID; fn in_claude_background_host directly before claude_session_id
-src/app/actions.rs  mid-logic: session binding: the AgentSessionReported arm takes AppState.session_claim_grant and asks AppState::admit_reported_session (src/app/session_binding.rs): a held id not granted drops the report (warn, no update); after the setter, AppState::release_after_accepted_report releases the granted holders only when the pane now names the session. The HookStateReported arm drops the session_ref (warn; the state still applies) when reported_session_held_elsewhere is not empty
+src/app/actions.rs  mid-logic: session binding: the AgentSessionReported arm takes AppState.session_claim_grant and asks AppState::admit_reported_session (src/app/session_binding.rs): a held id not granted drops the report (warn, no update); the setter runs through TerminalState::report_session_start, and AppState::release_after_accepted_report releases the granted holders only when it says the report was accepted. The HookStateReported arm drops the session_ref (warn; the state still applies) when reported_session_held_elsewhere is not empty
 src/server/headless.rs  additive: session binding: `*self.app.agents_model.peer_placement.borrow_mut() = None;` (with its fork comment) directly after the caller_process set and directly after its reset in handle_api_request_with_shutdown_check_inner
 src/app/agents.rs  additive: session binding: agent_start keeps `launch_session` (the persisted session id) and calls App::warn_if_session_held after note_input
 src/platform/macos.rs  additive: session binding: pub(crate) fn process_command_argv (delegates to process_argv) directly before process_argv
@@ -2317,6 +2318,7 @@ src/platform/fallback.rs  additive: session binding: pub(crate) fn process_comma
 src/integration/assets/claude/herdr-agent-state.sh  deny: session binding (v18, unreleased, kept at 18): `background` is also true when CLAUDE_JOB_DIR is set (a worker drops CLAUDE_CODE_SESSION_KIND from the hooks it runs), and a background session report always sends session_kind "bg"
 src/app/state.rs  additive: session binding: assert_invariants_for_test asserts agent_session_duplicates() is empty directly before the workspace id loop
 src/terminal/state.rs  additive: session binding: TerminalState::release_agent_session and rebind_agent_session directly before follow_continued_agent_session
+src/terminal/state.rs  additive: session binding: TerminalState.session_report_accepts (runtime) directly after agent_process_acquisition_pending (struct and new()), bumped where set_agent_session_ref_for_session_start binds a report (its accept path and the process-present replacement path); TerminalState::report_session_start (the setter plus whether it accepted) directly before set_agent_session_ref_for_session_start
 src/app/api/panes.rs  mid-logic: session binding: handle_pane_report_agent_session resolves the pane with App::resolve_session_report_pane (a background worker whose session no pane holds keeps its pane id, for the screen); SessionReportScreen::Redirect retargets ws_idx / pane_id; every Id session goes through App::plan_agent_session_claim (Lineage for Follow / Redirect, else Report with the reporter's placed chain unless it is the background host's), a refusal answers ok without the event, an accepted plan with holders sets AppState.session_claim_grant (cleared after the event); report_is_newer is computed for the target after the screen; follow_queued_session runs before the event only when report_is_newer; after the event, an applied report whose reporter ran in the pane is noted (App::note_own_session_report)
 src/cli/agent.rs  additive: session binding: `Some("rebind") => return agent_rebind(...)` directly after the timers arm; AGENT_REBIND_USAGE, RebindArgs, parse_agent_rebind_args and agent_rebind directly before agent_timers' doc; mod rebind_tests last
 src/cli/spec.rs  additive: session binding: the `rebind` subcommand directly before `timers` in agent_command
@@ -3745,6 +3747,8 @@ note_own_session_report
 warn_if_session_held
 claude_roster_paths
 roster_path_of_transcript
+report_session_start
+session_report_accepts
 BackgroundHostCut
 claim_agent_session
 SessionClaim
@@ -4363,6 +4367,7 @@ server::headless::tests::agents_model_smoke::fork_smoke_agents_an_unplaced_worke
 server::headless::tests::agents_model_smoke::fork_smoke_agents_the_roster_of_the_panes_config_dir_places_a_worker
 server::headless::tests::agents_model_smoke::fork_smoke_agents_a_state_report_never_binds_a_held_session
 server::headless::tests::agents_model_smoke::fork_smoke_agents_a_stale_report_leaves_the_holder_bound
+server::headless::tests::agents_model_smoke::fork_smoke_agents_a_stale_report_between_restored_holders_takes_nothing
 server::headless::tests::agents_model_smoke::fork_smoke_agents_rebind_from_an_agents_pane_is_refused
 server::headless::tests::agents_model_smoke::fork_smoke_agents_rebind_after_clear_keeps_the_reported_session
 server::headless::tests::agents_model_smoke::fork_smoke_agents_rebind_settles_swapped_and_multiple_holders

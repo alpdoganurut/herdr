@@ -642,20 +642,37 @@ fn host_role(pid: u32) -> HostRole {
 }
 
 fn host_role_of_argv(argv: &[String]) -> HostRole {
-    if argv.iter().any(|arg| arg == "--bg-pty-host") {
+    let Some(args) = claude_arguments(argv) else {
+        return HostRole::Other;
+    };
+    if args.iter().any(|arg| arg == "--bg-pty-host") {
         return HostRole::PtyHost;
     }
-    let claude = argv
-        .first()
-        .is_some_and(|argv0| argv0.to_ascii_lowercase().contains("claude"));
-    if claude
-        && argv
-            .windows(2)
-            .any(|pair| pair[0] == "daemon" && pair[1] == "run")
+    if args
+        .windows(2)
+        .any(|pair| pair[0] == "daemon" && pair[1] == "run")
     {
         return HostRole::Daemon;
     }
     HostRole::Other
+}
+
+/// The arguments a Claude Code launch was given: after a `claude` binary
+/// (`claude`, its versioned build, `ClaudeCode.app/…/claude`), or after
+/// the script a `node` runs (`node …/@anthropic-ai/claude-code/cli.js`,
+/// `node …/bin/claude`). `None` for anything else.
+fn claude_arguments(argv: &[String]) -> Option<&[String]> {
+    let base = |arg: &str| arg.rsplit('/').next().unwrap_or(arg).to_ascii_lowercase();
+    let argv0 = base(argv.first()?);
+    if argv0.contains("claude") || is_version_name(&argv0) {
+        return argv.get(1..);
+    }
+    let node = argv0 == "node" || argv0.starts_with("node.") || argv0 == "nodejs";
+    let script = argv.get(1)?;
+    let lower = script.to_ascii_lowercase();
+    let claude_script =
+        lower.contains("claude-code/") && lower.ends_with(".js") || base(script) == "claude";
+    (node && claude_script).then(|| argv.get(2..).unwrap_or(&[]))
 }
 
 /// Fork (session binding): `chain` (a process and its ancestors, nearest
@@ -1251,6 +1268,52 @@ mod tests {
         assert_eq!(
             host_role_of_argv(&argv(&["claude", "--resume", "x"])),
             HostRole::Other
+        );
+        // Node-launched Claude Code: the script after `node` names it.
+        let cli = "/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js";
+        assert_eq!(
+            host_role_of_argv(&argv(&[
+                "node",
+                cli,
+                "daemon",
+                "run",
+                "--origin",
+                "transient"
+            ])),
+            HostRole::Daemon
+        );
+        assert_eq!(
+            host_role_of_argv(&argv(&[
+                "/opt/homebrew/bin/node",
+                cli,
+                "--bg-pty-host",
+                "/tmp/x.sock"
+            ])),
+            HostRole::PtyHost
+        );
+        assert_eq!(
+            host_role_of_argv(&argv(&[
+                "node",
+                "/home/u/.npm-global/bin/claude",
+                "daemon",
+                "run"
+            ])),
+            HostRole::Daemon
+        );
+        assert_eq!(
+            host_role_of_argv(&argv(&["node", "/srv/app/server.js", "daemon", "run"])),
+            HostRole::Other,
+            "another node program"
+        );
+        assert_eq!(
+            host_role_of_argv(&argv(&["/bin/sh", "-c", "x", "--bg-pty-host"])),
+            HostRole::Other,
+            "not a Claude launch"
+        );
+        assert_eq!(
+            host_role_of_argv(&argv(&["2.1.346", "--bg-pty-host", "/tmp/x.sock"])),
+            HostRole::PtyHost,
+            "a versioned build"
         );
     }
 }

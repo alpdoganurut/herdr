@@ -422,6 +422,9 @@ pub struct TerminalState {
     pub respawn_shell_on_exit: bool,
     recent_agent_process_exit: Option<RecentAgentProcessExit>,
     agent_process_acquisition_pending: bool,
+    /// Fork (session binding): how many session reports the setter bound
+    /// (runtime only); [`Self::report_session_start`] reads it.
+    session_report_accepts: u64,
     pub pending_agent_resume_plan: Option<crate::agent_resume::AgentResumePlan>,
     pub suspended_agent: Option<SuspendedAgent>,
     pub restore_error: Option<String>,
@@ -568,6 +571,7 @@ impl TerminalState {
             respawn_shell_on_exit: false,
             recent_agent_process_exit: None,
             agent_process_acquisition_pending: false,
+            session_report_accepts: 0,
             pending_agent_resume_plan: None,
             suspended_agent: None,
             restore_error: None,
@@ -2188,6 +2192,28 @@ impl TerminalState {
         self.set_agent_session_ref_for_session_start(source, agent_label, session_ref, seq, None)
     }
 
+    /// Fork (session binding): [`Self::set_agent_session_ref_for_session_start`]
+    /// and whether the setter accepted and bound the report (its accept
+    /// path ran), never inferred from the session the pane names after it.
+    pub fn report_session_start(
+        &mut self,
+        source: String,
+        agent_label: String,
+        session_ref: Option<crate::agent_resume::AgentSessionRef>,
+        seq: Option<u64>,
+        session_start_source: Option<String>,
+    ) -> (Option<TerminalStateMutation>, bool) {
+        let before = self.session_report_accepts;
+        let mutation = self.set_agent_session_ref_for_session_start(
+            source,
+            agent_label,
+            session_ref,
+            seq,
+            session_start_source,
+        );
+        (mutation, self.session_report_accepts != before)
+    }
+
     pub fn set_agent_session_ref_for_session_start(
         &mut self,
         source: String,
@@ -2303,6 +2329,8 @@ impl TerminalState {
 
             if process_present {
                 self.clear_full_lifecycle_hook_suppression_for_detected_agent(None, known_agent);
+                // Fork (session binding): the replacement report is bound.
+                self.session_report_accepts = self.session_report_accepts.wrapping_add(1);
                 let current_session = self.current_session_identity_for_persistence();
                 return Some(TerminalStateMutation {
                     effective_state_change: self.recompute_effective_state(
@@ -2414,6 +2442,8 @@ impl TerminalState {
             self.managed_agent_launch_session = None;
         }
         self.persisted_agent_session = Some(persisted_session);
+        // Fork (session binding): the report was accepted and bound.
+        self.session_report_accepts = self.session_report_accepts.wrapping_add(1);
         let current_session = self.current_session_identity_for_persistence();
         if previous_session.is_some() && previous_session != current_session {
             // Rebinding can expose a cached Working screen; only a fresh report ends acquisition.

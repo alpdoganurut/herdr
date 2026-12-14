@@ -1644,6 +1644,7 @@ impl AppState {
                     }
                 };
                 let reported_id = session_ref.as_ref().map(|session| session.value.clone());
+                let mut accepted = false;
                 let updates: Vec<PaneStateUpdate> = self
                     .update_terminal_state(pane_id, |terminal| {
                         remember_reported_transcript_path(
@@ -1653,18 +1654,20 @@ impl AppState {
                             session_ref.as_ref(),
                             transcript_path,
                         );
-                        terminal.set_agent_session_ref_for_session_start(
+                        let (mutation, bound) = terminal.report_session_start(
                             source,
                             agent_label,
                             session_ref,
                             seq,
                             session_start_source,
-                        )
+                        );
+                        accepted = bound;
+                        mutation
                     })
                     .into_iter()
                     .collect();
                 if let Some(session) = reported_id {
-                    self.release_after_accepted_report(pane_id, &session, &release);
+                    self.release_after_accepted_report(&session, &release, accepted);
                 }
                 updates
             }

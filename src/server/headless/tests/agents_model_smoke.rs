@@ -2562,6 +2562,57 @@ async fn fork_smoke_agents_a_stale_report_leaves_the_holder_bound() {
     server.app.state.assert_invariants_for_test();
 }
 
+/// Two restored panes record the same session; a stale report from one
+/// (the setter rejects it) takes nothing from the other, although the
+/// reporting pane already names that session.
+#[tokio::test]
+async fn fork_smoke_agents_a_stale_report_between_restored_holders_takes_nothing() {
+    let project = crate::agent_session_chain::test_support::Project::new("smoke-stale-restored");
+    project.session_file(SERVE, None);
+    crate::agent_session_chain::test_support::use_roster(None);
+    let me = std::process::id();
+    let (mut server, _input, panes) = crew_server();
+    let (lead, fixer) = (panes[0], panes[1]);
+    set_pane_pid(&mut server, fixer, me);
+    set_pane_pid(&mut server, lead, UNRELATED_PID);
+    let fixer_id = public(&server, fixer);
+    let report = |server: &mut HeadlessServer, seq: u64| {
+        api_from(
+            server,
+            Some(me),
+            Method::PaneReportAgentSession(crate::api::schema::PaneReportAgentSessionParams {
+                pane_id: fixer_id.clone(),
+                source: "herdr:claude".into(),
+                agent: "claude".into(),
+                seq: Some(seq),
+                agent_session_id: Some(SERVE.into()),
+                agent_session_path: None,
+                session_start_source: Some("resume".into()),
+                resume_argv: None,
+                session_kind: None,
+                bg_source: None,
+            }),
+        )
+    };
+    let now = crate::codex_sessions::now_unix_ms();
+    report(&mut server, now + 1_000);
+    assert_eq!(reported_session(&mut server, fixer).as_deref(), Some(SERVE));
+    // A restore brought the lead back on the same session.
+    terminal(&mut server, lead).set_persisted_agent_session(project.session(SERVE));
+    report(&mut server, now);
+    assert_eq!(
+        reported_session(&mut server, lead).as_deref(),
+        Some(SERVE),
+        "a rejected report releases no holder"
+    );
+    assert_eq!(reported_session(&mut server, fixer).as_deref(), Some(SERVE));
+    // A newer report from the fixer's own process settles it.
+    report(&mut server, now + 2_000);
+    assert_eq!(reported_session(&mut server, lead), None);
+    assert_eq!(reported_session(&mut server, fixer).as_deref(), Some(SERVE));
+    server.app.state.assert_invariants_for_test();
+}
+
 /// `agent.rebind` from a process inside a pane hosting a live agent is
 /// refused (the user's), whatever the CLI did.
 #[tokio::test]

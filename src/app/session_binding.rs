@@ -206,24 +206,19 @@ impl AppState {
     }
 
     /// Fork (session binding): after the report setter ran, the granted
-    /// holders lose `session` when the pane now names it; a report the
-    /// setter did not apply (stale, gated) leaves them as they were.
+    /// holders lose `session` only when the setter `accepted` and bound
+    /// this report; a report it did not apply (stale, gated) leaves them as
+    /// they were, even when the pane already named the session (two
+    /// restored panes holding it).
     pub(crate) fn release_after_accepted_report(
         &mut self,
-        pane_id: PaneId,
         session: &str,
         release: &[TerminalId],
+        accepted: bool,
     ) {
         if release.is_empty() {
             return;
         }
-        let accepted = self
-            .pane_terminal_id(pane_id)
-            .and_then(|terminal_id| self.terminals.get(&terminal_id))
-            .and_then(crate::terminal::TerminalState::persistable_agent_session)
-            .is_some_and(|current| {
-                is_id(&current.session_ref) && current.session_ref.value == session
-            });
         if !accepted {
             tracing::info!(
                 session,
