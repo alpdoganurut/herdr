@@ -14730,7 +14730,7 @@
           ]
         },
         "AgentRebindReleased": {
-          "description": "The pane `agent.rebind` took the session from.",
+          "description": "A pane `agent.rebind` took the session from.",
           "properties": {
             "pane_id": {
               "type": "string"
@@ -14766,15 +14766,11 @@
               "type": "string"
             },
             "released": {
-              "anyOf": [
-                {
-                  "$ref": "#/schemas/success_response/$defs/AgentRebindReleased"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "The pane the session was taken from (absent: no other pane held it)."
+              "description": "The panes the session was taken from (empty: no other pane held\nit).",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/AgentRebindReleased"
+              },
+              "type": "array"
             },
             "session": {
               "description": "The session the pane names now.",

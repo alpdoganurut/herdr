@@ -2069,6 +2069,7 @@ async fn fork_smoke_agents_claude_continuation_another_pane_records_is_refused()
 }
 
 const SERVE: &str = "c3333333-3333-4333-8333-333333333333";
+const FOURTH: &str = "d4444444-4444-4444-8444-444444444444";
 
 /// Two Claude panes for the background-host incident: the lead tracks
 /// `FORK_OLD`, whose transcript says it went on in `FORK_NEW`; the fixer
@@ -2081,15 +2082,47 @@ fn background_incident(
     project.session_file(SERVE, None);
     project.session_file(FORK_OLD, Some(FORK_NEW));
     project.session_file(FORK_NEW, None);
-    let me = std::process::id();
+    let host = HostTree::of_this_process();
     let (mut server, _input, panes) = crew_server();
     let (lead, fixer) = (panes[0], panes[1]);
     terminal(&mut server, lead).set_persisted_agent_session(project.session(FORK_OLD));
     terminal(&mut server, fixer).set_persisted_agent_session(project.session(SERVE));
-    set_pane_pid(&mut server, fixer, me);
+    set_pane_pid(&mut server, fixer, host.spawner);
     set_pane_pid(&mut server, lead, UNRELATED_PID);
-    crate::agent_session_chain::test_support::write_roster(project, &[(FORK_NEW, me)]);
+    crate::agent_session_chain::test_support::use_roster(None);
+    crate::agent_session_chain::test_support::write_host_roster(
+        project,
+        host.daemon,
+        &[(FORK_NEW, host.host, host.worker)],
+    );
     (server, lead, fixer)
+}
+
+/// The test process's own chain, read as Claude's background host: this
+/// process is a worker, its parent the worker's `--bg-pty-host`, the next
+/// the daemon, and the one above that the Claude (pane) that started it.
+/// Four distinct live pids, as in the incident.
+struct HostTree {
+    worker: u32,
+    host: u32,
+    daemon: u32,
+    spawner: u32,
+}
+
+impl HostTree {
+    fn of_this_process() -> Self {
+        let chain = crate::platform::process_ancestry(std::process::id());
+        assert!(
+            chain.len() >= 4,
+            "the test needs four processes in its ancestry: {chain:?}"
+        );
+        Self {
+            worker: chain[0],
+            host: chain[1],
+            daemon: chain[2],
+            spawner: chain[3],
+        }
+    }
 }
 
 /// Incident 2026-12-14 (session binding): the background-host daemon was
@@ -2207,8 +2240,8 @@ async fn fork_smoke_agents_rebind_moves_a_session_back_to_the_pane_whose_process
     assert_eq!(result["session"], FORK_NEW, "{done}");
     assert_eq!(result["from"], FORK_OLD, "{done}");
     assert_eq!(result["changed"], true, "{done}");
-    assert_eq!(result["released"]["pane_id"], fixer_id, "{done}");
-    assert_eq!(result["released"]["session"], SERVE, "{done}");
+    assert_eq!(result["released"][0]["pane_id"], fixer_id, "{done}");
+    assert_eq!(result["released"][0]["session"], SERVE, "{done}");
     assert_eq!(
         reported_session(&mut server, lead).as_deref(),
         Some(FORK_NEW)
@@ -2227,7 +2260,7 @@ async fn fork_smoke_agents_rebind_moves_a_session_back_to_the_pane_whose_process
     let forced = rebind(&mut server, &fixer_id, Some(FORK_NEW), true);
     assert_eq!(forced["result"]["rebind"]["session"], FORK_NEW, "{forced}");
     assert_eq!(
-        forced["result"]["rebind"]["released"]["pane_id"], lead_id,
+        forced["result"]["rebind"]["released"][0]["pane_id"], lead_id,
         "{forced}"
     );
     assert_eq!(reported_session(&mut server, lead), None);
@@ -2289,6 +2322,369 @@ async fn fork_smoke_agents_claude_session_bound_once_moves_only_to_its_own_proce
     );
     assert_eq!(reported_session(&mut server, lead), None);
     server.app.state.assert_invariants_for_test();
+}
+
+/// A worker of Claude's background host whose session no pane holds (and
+/// no pane's chain names) is no pane's: its report binds nothing, and its
+/// herdr_agents server is not the daemon-starting pane it inherited.
+#[tokio::test]
+async fn fork_smoke_agents_an_unheld_background_worker_is_no_panes() {
+    let project = crate::agent_session_chain::test_support::Project::new("smoke-bg-unheld");
+    let (mut server, lead, fixer) = background_incident(&project);
+    let host = HostTree::of_this_process();
+    // The worker runs a fourth conversation, nobody's.
+    crate::agent_session_chain::test_support::write_host_roster(
+        &project,
+        host.daemon,
+        &[(FOURTH, host.host, host.worker)],
+    );
+    project.session_file(FOURTH, None);
+    let fixer_id = public(&server, fixer);
+    let landed = report_claude_session(
+        &mut server,
+        Some(host.worker),
+        &fixer_id,
+        FOURTH,
+        "resume",
+        Default::default(),
+    );
+    assert_eq!(landed["result"]["type"], "ok", "{landed}");
+    assert_eq!(reported_session(&mut server, fixer).as_deref(), Some(SERVE));
+    assert_eq!(
+        reported_session(&mut server, lead).as_deref(),
+        Some(FORK_OLD)
+    );
+    let refused = actor(&mut server, Some(host.worker), &fixer_id);
+    assert_eq!(refused["error"]["code"], "caller_unresolved", "{refused}");
+    // By its session it is nobody's either.
+    let by_session = api_from(
+        &mut server,
+        Some(host.worker),
+        Method::AgentsActor(crate::api::schema::agents_model::AgentsActorParams {
+            claude_session: Some(FOURTH.into()),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(
+        by_session["error"]["code"], "caller_unresolved",
+        "{by_session}"
+    );
+    server.app.state.assert_invariants_for_test();
+}
+
+/// A backgrounded session's herdr_agents server names its Claude session
+/// (no pane id): it runs under the pane that started the daemon, which is
+/// not proof against it; its own worker session is.
+#[tokio::test]
+async fn fork_smoke_agents_by_session_actor_under_another_panes_daemon() {
+    let project = crate::agent_session_chain::test_support::Project::new("smoke-bg-by-session");
+    let (mut server, lead, _fixer) = background_incident(&project);
+    let host = HostTree::of_this_process();
+    terminal(&mut server, lead).set_persisted_agent_session(project.session(FORK_NEW));
+    let by_session = |server: &mut HeadlessServer, session: &str| {
+        api_from(
+            server,
+            Some(host.worker),
+            Method::AgentsActor(crate::api::schema::agents_model::AgentsActorParams {
+                claude_session: Some(session.into()),
+                ..Default::default()
+            }),
+        )
+    };
+    let found = by_session(&mut server, FORK_NEW);
+    assert_eq!(
+        found["result"]["actor"]["pane_id"],
+        public(&server, lead),
+        "{found}"
+    );
+    assert_eq!(found["result"]["actor"]["by_session"], true, "{found}");
+    // Naming another session than the worker runs is refused.
+    let wrong = by_session(&mut server, SERVE);
+    assert_eq!(wrong["error"]["code"], "caller_unresolved", "{wrong}");
+}
+
+/// Without a roster herdr can read, a fork reported from inside the
+/// daemon-starting pane is still checked against every pane's chain
+/// first: the pane whose conversation went on there takes it, and the
+/// reporting pane is not rebound (it fails toward not rebinding).
+#[tokio::test]
+async fn fork_smoke_agents_an_unplaced_worker_fork_goes_to_the_continued_pane() {
+    let project = crate::agent_session_chain::test_support::Project::new("smoke-bg-no-roster");
+    let (mut server, lead, fixer) = background_incident(&project);
+    let _ = std::fs::remove_file(project.root.join("daemon").join("roster.json"));
+    crate::agent_session_chain::test_support::use_roster(None);
+    let me = std::process::id();
+    // The worst case: the reporter is placed inside the fixer's pane.
+    set_pane_pid(&mut server, fixer, me);
+    let fixer_id = public(&server, fixer);
+    report_claude_session(
+        &mut server,
+        Some(me),
+        &fixer_id,
+        FORK_NEW,
+        "fork",
+        Default::default(),
+    );
+    assert_eq!(reported_session(&mut server, fixer).as_deref(), Some(SERVE));
+    assert_eq!(
+        reported_session(&mut server, lead).as_deref(),
+        Some(FORK_NEW)
+    );
+    server.app.state.assert_invariants_for_test();
+}
+
+/// The roster next to the Claude config directory the panes' transcripts
+/// live under counts, not only the server's default one.
+#[tokio::test]
+async fn fork_smoke_agents_the_roster_of_the_panes_config_dir_places_a_worker() {
+    let project = crate::agent_session_chain::test_support::Project::new("smoke-bg-other-dir");
+    let (mut server, lead, fixer) = background_incident(&project);
+    let host = HostTree::of_this_process();
+    // The default roster is another config directory's, without the worker.
+    let other = crate::agent_session_chain::test_support::Project::new("smoke-bg-default-dir");
+    let default = other.root.join("daemon").join("roster.json");
+    std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+    std::fs::write(&default, r#"{"proto":1,"supervisorPid":1,"workers":{}}"#).unwrap();
+    crate::agent_session_chain::test_support::write_host_roster(
+        &project,
+        host.daemon,
+        &[(FORK_NEW, host.host, host.worker)],
+    );
+    let roles = [
+        (host.daemon, crate::agent_session_chain::HostRole::Daemon),
+        (host.host, crate::agent_session_chain::HostRole::PtyHost),
+    ];
+    crate::agent_session_chain::test_support::use_roster(Some(default));
+    crate::agent_session_chain::test_support::set_host_roles(&roles);
+    // The reporter is placed inside the fixer's pane but for the roster.
+    set_pane_pid(&mut server, fixer, host.spawner);
+    let fixer_id = public(&server, fixer);
+    // A resume (no fork): only placement keeps it off the fixer.
+    report_claude_session(
+        &mut server,
+        Some(host.worker),
+        &fixer_id,
+        FORK_NEW,
+        "resume",
+        Default::default(),
+    );
+    assert_eq!(reported_session(&mut server, fixer).as_deref(), Some(SERVE));
+    assert_eq!(
+        reported_session(&mut server, lead).as_deref(),
+        Some(FORK_NEW)
+    );
+}
+
+/// `pane.report_agent` (a state report) never binds a session another
+/// pane holds; its state still applies.
+#[tokio::test]
+async fn fork_smoke_agents_a_state_report_never_binds_a_held_session() {
+    let project = crate::agent_session_chain::test_support::Project::new("smoke-state-held");
+    project.session_file(SERVE, None);
+    let (mut server, _input, panes) = crew_server();
+    let (lead, fixer) = (panes[0], panes[1]);
+    terminal(&mut server, lead).set_persisted_agent_session(project.session(SERVE));
+    let fixer_id = public(&server, fixer);
+    let reply = api_from(
+        &mut server,
+        None,
+        Method::PaneReportAgent(crate::api::schema::PaneReportAgentParams {
+            pane_id: fixer_id,
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            state: crate::api::schema::PaneAgentState::Working,
+            message: None,
+            seq: Some(crate::codex_sessions::now_unix_ms()),
+            agent_session_id: Some(SERVE.into()),
+            agent_session_path: None,
+            resume_argv: None,
+        }),
+    );
+    assert_eq!(reply["result"]["type"], "ok", "{reply}");
+    assert_eq!(reported_session(&mut server, lead).as_deref(), Some(SERVE));
+    assert_ne!(reported_session(&mut server, fixer).as_deref(), Some(SERVE));
+    server.app.state.assert_invariants_for_test();
+}
+
+/// A report the setter rejects (older than the pane's last) takes nothing
+/// from the pane holding the session.
+#[tokio::test]
+async fn fork_smoke_agents_a_stale_report_leaves_the_holder_bound() {
+    let project = crate::agent_session_chain::test_support::Project::new("smoke-stale-claim");
+    project.session_file(SERVE, None);
+    project.session_file(FORK_OLD, None);
+    crate::agent_session_chain::test_support::use_roster(None);
+    let me = std::process::id();
+    let (mut server, _input, panes) = crew_server();
+    let (lead, fixer) = (panes[0], panes[1]);
+    set_pane_pid(&mut server, fixer, me);
+    set_pane_pid(&mut server, lead, UNRELATED_PID);
+    let fixer_id = public(&server, fixer);
+    let report = |server: &mut HeadlessServer, id: &str, seq: u64| {
+        api_from(
+            server,
+            Some(me),
+            Method::PaneReportAgentSession(crate::api::schema::PaneReportAgentSessionParams {
+                pane_id: fixer_id.clone(),
+                source: "herdr:claude".into(),
+                agent: "claude".into(),
+                seq: Some(seq),
+                agent_session_id: Some(id.into()),
+                agent_session_path: None,
+                session_start_source: Some("resume".into()),
+                resume_argv: None,
+                session_kind: None,
+                bg_source: None,
+            }),
+        )
+    };
+    let now = crate::codex_sessions::now_unix_ms();
+    report(&mut server, FORK_OLD, now + 1_000);
+    assert_eq!(
+        reported_session(&mut server, fixer).as_deref(),
+        Some(FORK_OLD)
+    );
+    terminal(&mut server, lead).set_persisted_agent_session(project.session(SERVE));
+    report(&mut server, SERVE, now);
+    assert_eq!(
+        reported_session(&mut server, lead).as_deref(),
+        Some(SERVE),
+        "a stale report takes nothing"
+    );
+    assert_eq!(
+        reported_session(&mut server, fixer).as_deref(),
+        Some(FORK_OLD)
+    );
+    // A newer one from the fixer's own process takes it.
+    report(&mut server, SERVE, now + 2_000);
+    assert_eq!(reported_session(&mut server, fixer).as_deref(), Some(SERVE));
+    assert_eq!(reported_session(&mut server, lead), None);
+    server.app.state.assert_invariants_for_test();
+}
+
+/// `agent.rebind` from a process inside a pane hosting a live agent is
+/// refused (the user's), whatever the CLI did.
+#[tokio::test]
+async fn fork_smoke_agents_rebind_from_an_agents_pane_is_refused() {
+    let project = crate::agent_session_chain::test_support::Project::new("smoke-rebind-gate");
+    let (mut server, lead, fixer) = background_incident(&project);
+    crate::agent_session_chain::test_support::use_roster(None);
+    let me = std::process::id();
+    set_pane_pid(&mut server, lead, me);
+    incident_argvs(&mut server, lead, fixer);
+    let lead_id = public(&server, lead);
+    let reply = api_from(
+        &mut server,
+        Some(me),
+        Method::AgentRebind(crate::api::schema::agent_rebind::AgentRebindParams {
+            target: lead_id,
+            session: None,
+            force: true,
+        }),
+    );
+    assert_eq!(reply["error"]["code"], "agent_refused", "{reply}");
+    assert_eq!(
+        reported_session(&mut server, lead).as_deref(),
+        Some(FORK_OLD)
+    );
+}
+
+/// After a `/clear` the pane's own Claude reported a new session; its
+/// command line still names the launch one. Rebind keeps the new one.
+#[tokio::test]
+async fn fork_smoke_agents_rebind_after_clear_keeps_the_reported_session() {
+    let project = crate::agent_session_chain::test_support::Project::new("smoke-rebind-clear");
+    project.session_file(FORK_OLD, None);
+    project.session_file(FORK_NEW, None);
+    crate::agent_session_chain::test_support::use_roster(None);
+    let me = std::process::id();
+    let (mut server, _input, panes) = crew_server();
+    let (lead, fixer) = (panes[0], panes[1]);
+    terminal(&mut server, lead).set_persisted_agent_session(project.session(FORK_OLD));
+    set_pane_pid(&mut server, lead, me);
+    set_pane_pid(&mut server, fixer, UNRELATED_PID);
+    incident_argvs(&mut server, lead, fixer);
+    let lead_id = public(&server, lead);
+    report_claude_session(
+        &mut server,
+        Some(me),
+        &lead_id,
+        FORK_NEW,
+        "clear",
+        Default::default(),
+    );
+    assert_eq!(
+        reported_session(&mut server, lead).as_deref(),
+        Some(FORK_NEW)
+    );
+    let done = rebind(&mut server, &lead_id, None, false);
+    assert_eq!(done["result"]["rebind"]["session"], FORK_NEW, "{done}");
+    assert_eq!(done["result"]["rebind"]["changed"], false, "{done}");
+}
+
+/// Two panes each bound to the other's session swap back in one rebind;
+/// every other holder is released (forced), and a parked holder is never
+/// taken.
+#[tokio::test]
+async fn fork_smoke_agents_rebind_settles_swapped_and_multiple_holders() {
+    let project = crate::agent_session_chain::test_support::Project::new("smoke-rebind-multi");
+    project.session_file(FORK_OLD, None);
+    project.session_file(SERVE, None);
+    crate::agent_session_chain::test_support::use_roster(None);
+    let (mut server, _input, panes) = crew_server();
+    let (lead, fixer, third) = (panes[0], panes[1], panes[2]);
+    // Swapped: the lead's process runs FORK_OLD, the fixer's SERVE.
+    terminal(&mut server, lead).set_persisted_agent_session(project.session(SERVE));
+    terminal(&mut server, fixer).set_persisted_agent_session(project.session(FORK_OLD));
+    incident_argvs(&mut server, lead, fixer);
+    let (lead_id, fixer_id) = (public(&server, lead), public(&server, fixer));
+    let done = rebind(&mut server, &lead_id, None, false);
+    assert_eq!(done["result"]["rebind"]["session"], FORK_OLD, "{done}");
+    assert_eq!(
+        done["result"]["rebind"]["released"][0]["pane_id"], fixer_id,
+        "{done}"
+    );
+    assert_eq!(
+        done["result"]["rebind"]["released"][0]["session"], SERVE,
+        "{done}"
+    );
+    assert_eq!(
+        reported_session(&mut server, lead).as_deref(),
+        Some(FORK_OLD)
+    );
+    assert_eq!(reported_session(&mut server, fixer).as_deref(), Some(SERVE));
+    server.app.state.assert_invariants_for_test();
+
+    // Two other panes hold SERVE (a restore brought it back twice).
+    terminal(&mut server, third).set_detected_state(Some(Agent::Claude), AgentState::Idle);
+    terminal(&mut server, third).set_persisted_agent_session(project.session(SERVE));
+    terminal(&mut server, lead).set_persisted_agent_session(project.session(SERVE));
+    let third_id = public(&server, third);
+    let held = rebind(&mut server, &third_id, Some(SERVE), false);
+    assert_eq!(held["error"]["code"], "session_held", "{held}");
+    let forced = rebind(&mut server, &third_id, Some(SERVE), true);
+    let released = forced["result"]["rebind"]["released"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(released.len(), 2, "{forced}");
+    assert_eq!(reported_session(&mut server, third).as_deref(), Some(SERVE));
+    // The lead's own process names FORK_OLD: it is bound to it again.
+    assert_eq!(
+        reported_session(&mut server, lead).as_deref(),
+        Some(FORK_OLD)
+    );
+    assert_eq!(reported_session(&mut server, fixer), None);
+    server.app.state.assert_invariants_for_test();
+
+    // A parked holder is never taken, even forced; nothing changes.
+    terminal(&mut server, fixer).set_persisted_agent_session(project.session(FORK_OLD));
+    terminal(&mut server, lead).release_agent_session(FORK_OLD);
+    let session = project.session(FORK_OLD);
+    terminal(&mut server, fixer).begin_agent_suspend(session, std::time::Instant::now());
+    let parked = rebind(&mut server, &lead_id, Some(FORK_OLD), true);
+    assert_eq!(parked["error"]["code"], "session_parked", "{parked}");
+    assert_eq!(reported_session(&mut server, third).as_deref(), Some(SERVE));
 }
 
 /// Fork (seen on reply): with `ui.mark_seen = "reply"`, a client's plain

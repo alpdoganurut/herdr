@@ -463,6 +463,9 @@ impl App {
         // Fork: typed once the new shell reads (src/app/launch_gate.rs),
         // which also records the scripted write for the turn origin.
         self.type_launch_when_ready(terminal_id, input.into_bytes(), std::time::Instant::now())?;
+        // Fork (session binding): a reopen keeps its session; one another
+        // pane records is logged.
+        self.warn_if_session_held(terminal_id, &session.session_ref.value, "reopen");
         if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
             terminal.set_persisted_agent_session(session);
         }

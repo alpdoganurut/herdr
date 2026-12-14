@@ -28,7 +28,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use crate::agent_resume::{AgentSessionRef, AgentSessionRefKind, PersistedAgentSession};
@@ -279,7 +279,8 @@ fn project_dir_in(session: &PersistedAgentSession, home: &Path) -> Option<PathBu
     file.parent().map(Path::to_path_buf)
 }
 
-fn is_claude_id(session: &PersistedAgentSession) -> bool {
+/// A Claude session named by id (the only kind that chains).
+pub(crate) fn is_claude_id(session: &PersistedAgentSession) -> bool {
     session.source == "herdr:claude"
         && session.agent == "claude"
         && session.session_ref.kind == AgentSessionRefKind::Id
@@ -399,8 +400,12 @@ struct RosterEntry {
 /// The most of a roster that is read (it is a few kilobytes).
 const ROSTER_MAX_BYTES: u64 = 1024 * 1024;
 
+/// The most rosters kept parsed at once (one per Claude config directory
+/// in use; the cache starts over past it).
+const ROSTER_CACHE_MAX: usize = 16;
+
 /// Each roster's workers, parsed once per (modification time, length).
-type RosterCache = HashMap<PathBuf, (Stamp, Roster)>;
+type RosterCache = HashMap<PathBuf, (Stamp, Arc<Roster>)>;
 
 /// A roster as read: the daemon (`supervisorPid`) and its workers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -446,24 +451,29 @@ pub fn running_background_worker(session: &PersistedAgentSession) -> Option<Back
 }
 
 /// A live process whose name is Claude Code's (`claude`, its versioned
-/// binary, or the `node` it may run under).
+/// binary, or a `node` whose command line runs Claude). A process herdr
+/// cannot name is not one (the roster is user-writable: it grants nothing
+/// on a pid alone).
 fn is_live_claude_process(pid: u32) -> bool {
-    // Tests list their own process as the host.
     #[cfg(test)]
-    if pid == std::process::id() {
-        return true;
+    if let Some(known) = test_support::known_process(pid) {
+        return known;
     }
     if !crate::platform::process_exists(pid) {
         return false;
     }
-    match crate::platform::process_comm_name(pid) {
-        Some(name) => {
-            let name = name.to_ascii_lowercase();
-            name.contains("claude") || name == "node" || is_version_name(&name)
-        }
-        // A platform that cannot name it: the live pid alone.
-        None => true,
+    let Some(name) = crate::platform::process_comm_name(pid) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    if name.contains("claude") || is_version_name(&name) {
+        return true;
     }
+    name == "node"
+        && crate::platform::process_command_argv(pid).is_some_and(|argv| {
+            argv.iter()
+                .any(|arg| arg.to_ascii_lowercase().contains("claude"))
+        })
 }
 
 /// Claude's own binaries are named by their version (`2.1.340`).
@@ -547,7 +557,7 @@ fn background_worker_in(
 
 /// The roster at `path`, parsed once per (modification time, length);
 /// `None` without a file.
-fn cached_roster(path: &Path) -> Option<Roster> {
+fn cached_roster(path: &Path) -> Option<Arc<Roster>> {
     let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
     let stamp = Stamp {
         modified: meta.modified().ok(),
@@ -555,13 +565,13 @@ fn cached_roster(path: &Path) -> Option<Roster> {
     };
     let mut cache = roster_cache().lock().ok()?;
     match cache.get(path) {
-        Some((cached, roster)) if *cached == stamp => Some(roster.clone()),
+        Some((cached, roster)) if *cached == stamp => Some(Arc::clone(roster)),
         _ => {
-            let roster = read_roster(path);
-            if cache.len() >= 16 {
+            let roster = Arc::new(read_roster(path));
+            if cache.len() >= ROSTER_CACHE_MAX {
                 cache.clear();
             }
-            cache.insert(path.to_path_buf(), (stamp, roster.clone()));
+            cache.insert(path.to_path_buf(), (stamp, Arc::clone(&roster)));
             Some(roster)
         }
     }
@@ -595,37 +605,136 @@ pub struct BackgroundHostCut {
     pub session_id: Option<String>,
 }
 
+/// Fork (session binding): the roster next to the Claude config directory
+/// a transcript lives under (`<config>/projects/<project>/<id>.jsonl`),
+/// when the path has that shape. No file system access.
+pub fn roster_path_of_transcript(transcript: &Path) -> Option<PathBuf> {
+    let config = transcript.parent()?.parent()?.parent()?;
+    Some(config.join("daemon").join("roster.json"))
+}
+
+/// Fork (session binding): the configured Claude directory's roster (tests:
+/// the thread's [`test_support::use_roster`] file).
+pub fn default_roster() -> Option<PathBuf> {
+    default_roster_path()
+}
+
+/// Fork (session binding): what a process is to Claude's background host,
+/// by its own command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostRole {
+    /// `claude daemon run …`: the supervisor.
+    Daemon,
+    /// `… --bg-pty-host …`: a worker's host.
+    PtyHost,
+    Other,
+}
+
+fn host_role(pid: u32) -> HostRole {
+    #[cfg(test)]
+    if let Some(role) = test_support::role_of(pid) {
+        return role;
+    }
+    let Some(argv) = crate::platform::process_command_argv(pid) else {
+        return HostRole::Other;
+    };
+    host_role_of_argv(&argv)
+}
+
+fn host_role_of_argv(argv: &[String]) -> HostRole {
+    if argv.iter().any(|arg| arg == "--bg-pty-host") {
+        return HostRole::PtyHost;
+    }
+    let claude = argv
+        .first()
+        .is_some_and(|argv0| argv0.to_ascii_lowercase().contains("claude"));
+    if claude
+        && argv
+            .windows(2)
+            .any(|pair| pair[0] == "daemon" && pair[1] == "run")
+    {
+        return HostRole::Daemon;
+    }
+    HostRole::Other
+}
+
 /// Fork (session binding): `chain` (a process and its ancestors, nearest
 /// first) cut where it enters Claude's background host, or `None` when it
 /// never does. The daemon is started by whichever Claude first needed it
 /// and stays that Claude's child, so every worker's chain passes that
 /// Claude's pane: the processes from the host up prove nothing about which
-/// pane a worker's conversation belongs to. A roster pid counts only while
-/// it is a Claude process (a stale roster's pid may be reused). Reads one
-/// small file (cached by stamp); event and request paths only.
-pub fn background_host_cut(chain: &[u32]) -> Option<BackgroundHostCut> {
-    let roster = cached_roster(&default_roster_path()?)?;
-    background_host_cut_in(&roster, chain, is_live_claude_process)
+/// pane a worker's conversation belongs to. The rosters of `rosters` (the
+/// Claude config directories in use) are read (cached by stamp). Because a
+/// roster is a user-writable file, it is checked against the processes
+/// themselves: the chain must pass the roster's `supervisorPid` running
+/// `claude daemon run` above the first roster process, a host pid must run
+/// `--bg-pty-host`, and every pid used must be a live Claude process.
+/// Event and request paths only.
+pub fn background_host_cut(chain: &[u32], rosters: &[PathBuf]) -> Option<BackgroundHostCut> {
+    rosters.iter().find_map(|path| {
+        let roster = cached_roster(path)?;
+        background_host_cut_in(&roster, chain, is_live_claude_process, host_role)
+    })
 }
 
 fn background_host_cut_in(
     roster: &Roster,
     chain: &[u32],
     is_claude: impl Fn(u32) -> bool,
+    role: impl Fn(u32) -> HostRole,
 ) -> Option<BackgroundHostCut> {
-    chain.iter().enumerate().find_map(|(index, &pid)| {
-        if pid <= 1 {
-            return None;
-        }
-        let worker = roster
-            .entries
-            .iter()
-            .find(|entry| entry.worker_pid == Some(pid) || entry.host_pid == Some(pid));
-        let host = worker.is_some() || roster.supervisor_pid == Some(pid);
-        (host && is_claude(pid)).then(|| BackgroundHostCut {
+    let supervisor = roster.supervisor_pid.filter(|pid| *pid > 1)?;
+    let in_roster = |pid: u32| {
+        pid == supervisor
+            || roster
+                .entries
+                .iter()
+                .any(|entry| entry.worker_pid == Some(pid) || entry.host_pid == Some(pid))
+    };
+    let index = chain.iter().position(|&pid| pid > 1 && in_roster(pid))?;
+    // The daemon at or above the first roster process.
+    let daemon_at = index + chain[index..].iter().position(|&pid| pid == supervisor)?;
+    if role(supervisor) != HostRole::Daemon || !is_claude(supervisor) {
+        return None;
+    }
+    let below_daemon = &chain[index..daemon_at];
+    if below_daemon.is_empty() {
+        // The daemon itself.
+        return Some(BackgroundHostCut {
             index,
-            session_id: worker.map(|entry| entry.session_id.clone()),
-        })
+            session_id: None,
+        });
+    }
+    // The first roster process below the daemon is a worker or its host,
+    // and a host on the chain must be one.
+    let first = chain[index];
+    let entry = roster
+        .entries
+        .iter()
+        .find(|entry| entry.worker_pid == Some(first) || entry.host_pid == Some(first));
+    let Some(entry) = entry else {
+        return Some(BackgroundHostCut {
+            index,
+            session_id: None,
+        });
+    };
+    let host_ok = match entry.host_pid {
+        Some(host) => {
+            below_daemon.contains(&host) && role(host) == HostRole::PtyHost && is_claude(host)
+        }
+        None => false,
+    };
+    if !host_ok || !is_claude(first) {
+        // Under the daemon all the same, but not the worker the roster
+        // names: no session.
+        return Some(BackgroundHostCut {
+            index,
+            session_id: None,
+        });
+    }
+    Some(BackgroundHostCut {
+        index,
+        session_id: Some(entry.session_id.clone()),
     })
 }
 
@@ -640,9 +749,70 @@ pub(crate) mod test_support {
         pub(super) static ROSTER: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     }
 
-    /// Point this thread's roster reads at `path` (`None`: no roster).
+    thread_local! {
+        /// Pids this test thread names as Claude's background-host
+        /// processes (their command lines are not read).
+        static ROLES: RefCell<Vec<(u32, super::HostRole)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Point this thread's roster reads at `path` (`None`: no roster), and
+    /// forget the host roles named before.
     pub(crate) fn use_roster(path: Option<PathBuf>) {
         ROSTER.with(|roster| *roster.borrow_mut() = path);
+        ROLES.with(|roles| roles.borrow_mut().clear());
+    }
+
+    /// Name `pid`s as background-host processes in this test thread.
+    pub(crate) fn set_host_roles(roles: &[(u32, super::HostRole)]) {
+        ROLES.with(|known| known.borrow_mut().extend_from_slice(roles));
+    }
+
+    pub(super) fn role_of(pid: u32) -> Option<super::HostRole> {
+        ROLES.with(|roles| {
+            roles
+                .borrow()
+                .iter()
+                .find(|(known, _)| *known == pid)
+                .map(|(_, role)| *role)
+        })
+    }
+
+    /// Tests list their own process, and the pids they name a role, as
+    /// live Claude processes.
+    pub(super) fn known_process(pid: u32) -> Option<bool> {
+        (pid == std::process::id() || role_of(pid).is_some()).then_some(true)
+    }
+
+    /// A roster in `project`'s config directory with daemon `supervisor`
+    /// and `(session, host, worker)` workers; the host and the daemon are
+    /// named their roles in this thread.
+    pub(crate) fn write_host_roster(
+        project: &Project,
+        supervisor: u32,
+        workers: &[(&str, u32, u32)],
+    ) -> PathBuf {
+        let entries: serde_json::Map<String, serde_json::Value> = workers
+            .iter()
+            .map(|(id, host, worker)| {
+                (
+                    id.chars().take(8).collect(),
+                    serde_json::json!({"pid": host, "replPid": worker, "sessionId": id}),
+                )
+            })
+            .collect();
+        let path = project.root.join("daemon").join("roster.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let roster =
+            serde_json::json!({"proto": 1, "supervisorPid": supervisor, "workers": entries});
+        std::fs::write(&path, roster.to_string()).unwrap();
+        let mut roles = vec![(supervisor, super::HostRole::Daemon)];
+        roles.extend(
+            workers
+                .iter()
+                .map(|(_, host, _)| (*host, super::HostRole::PtyHost)),
+        );
+        set_host_roles(&roles);
+        path
     }
 
     /// A roster listing session `id` run by host process `pid`, written
@@ -992,39 +1162,95 @@ mod tests {
             ],
         };
         let claude = |_| true;
+        let role = |pid| match pid {
+            500 => HostRole::Daemon,
+            510 | 520 => HostRole::PtyHost,
+            _ => HostRole::Other,
+        };
+        let cut = |chain: &[u32]| background_host_cut_in(&roster, chain, claude, role);
         // hook → worker → host → daemon → the spawning Claude → its shell
         assert_eq!(
-            background_host_cut_in(&roster, &[900, 511, 510, 500, 40, 30], claude),
+            cut(&[900, 511, 510, 500, 40, 30]),
             Some(BackgroundHostCut {
                 index: 1,
                 session_id: Some(A.into())
             })
         );
         assert_eq!(
-            background_host_cut_in(&roster, &[900, 520, 500, 40], claude),
+            cut(&[900, 520, 500, 40]),
             Some(BackgroundHostCut {
                 index: 1,
                 session_id: Some(B.into())
             }),
-            "a worker known by its host only"
+            "a worker known by its host"
         );
         assert_eq!(
-            background_host_cut_in(&roster, &[900, 600, 500, 40], claude),
+            cut(&[900, 600, 500, 40]),
             Some(BackgroundHostCut {
                 index: 2,
                 session_id: None
             }),
             "a spare under the daemon names no session"
         );
+        assert_eq!(cut(&[900, 40, 30]), None, "a pane's own Claude");
         assert_eq!(
-            background_host_cut_in(&roster, &[900, 40, 30], claude),
+            cut(&[900, 511, 510, 40, 30]),
             None,
-            "a pane's own Claude"
+            "roster pids without the daemon above them are not the host"
         );
         assert_eq!(
-            background_host_cut_in(&roster, &[900, 511, 510, 500], |_| false),
+            background_host_cut_in(&roster, &[900, 511, 510, 500], claude, |_| HostRole::Other),
+            None,
+            "a supervisor pid that does not run `claude daemon run`"
+        );
+        assert_eq!(
+            background_host_cut_in(&roster, &[900, 511, 510, 500], |_| false, role),
             None,
             "a reused pid is not the host"
+        );
+        let wrong_host = |pid| match pid {
+            500 => HostRole::Daemon,
+            _ => HostRole::Other,
+        };
+        assert_eq!(
+            background_host_cut_in(&roster, &[900, 511, 510, 500, 40], claude, wrong_host),
+            Some(BackgroundHostCut {
+                index: 1,
+                session_id: None
+            }),
+            "a host that does not run --bg-pty-host names no session"
+        );
+    }
+
+    #[test]
+    fn host_roles_are_read_from_the_command_line() {
+        let argv = |parts: &[&str]| {
+            parts
+                .iter()
+                .map(|part| part.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            host_role_of_argv(&argv(&[
+                "/u/.local/bin/claude",
+                "daemon",
+                "run",
+                "--origin",
+                "transient"
+            ])),
+            HostRole::Daemon
+        );
+        assert_eq!(
+            host_role_of_argv(&argv(&["claude", "--bg-pty-host", "/tmp/x.sock", "220"])),
+            HostRole::PtyHost
+        );
+        assert_eq!(
+            host_role_of_argv(&argv(&["/bin/sh", "daemon", "run"])),
+            HostRole::Other
+        );
+        assert_eq!(
+            host_role_of_argv(&argv(&["claude", "--resume", "x"])),
+            HostRole::Other
         );
     }
 }

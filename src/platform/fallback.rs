@@ -312,3 +312,9 @@ pub(crate) fn parent_pid(_pid: u32) -> Option<u32> {
 pub(crate) fn process_comm_name(_pid: u32) -> Option<String> {
     None
 }
+
+/// Fork (session binding): command lines are not read here (Claude's
+/// background host is a Unix daemon).
+pub(crate) fn process_command_argv(_pid: u32) -> Option<Vec<String>> {
+    None
+}

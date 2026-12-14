@@ -1544,6 +1544,18 @@ impl AppState {
                 session_ref,
                 transcript_path,
             } => {
+                // Fork (session binding): a state report never binds a
+                // session id another terminal holds (its state applies).
+                let held = self.reported_session_held_elsewhere(pane_id, session_ref.as_ref());
+                let session_ref = if held.is_empty() {
+                    session_ref
+                } else {
+                    tracing::warn!(
+                        holders = ?held,
+                        "other panes hold the agent session a state report names; its session is not bound here"
+                    );
+                    None
+                };
                 if crate::agent_resume::is_reserved_native_state_source(&source, &agent_label) {
                     self.update_terminal_state(pane_id, |terminal| {
                         remember_reported_transcript_path(
@@ -1611,36 +1623,50 @@ impl AppState {
                 transcript_path,
             } => {
                 // Fork (session binding): a session id another terminal
-                // holds is never bound here too (the report handlers release
-                // a holder first when the evidence says it is wrong).
-                if let Some(holder) =
-                    self.reported_session_held_elsewhere(pane_id, session_ref.as_ref())
-                {
-                    tracing::warn!(
-                        holder = %holder,
-                        session = ?session_ref.as_ref().map(|session| &session.value),
-                        "another pane holds the reported agent session; not bound here"
-                    );
-                    return Vec::new();
+                // holds is never bound here too, unless the report handler
+                // granted the move (the reporting process runs here and in
+                // none of theirs); the holders lose it only once this report
+                // applied.
+                let grant = self.session_claim_grant.take();
+                let release = match self.admit_reported_session(
+                    pane_id,
+                    session_ref.as_ref(),
+                    grant.as_ref(),
+                ) {
+                    Ok(release) => release,
+                    Err(holders) => {
+                        tracing::warn!(
+                            holders = ?holders,
+                            session = ?session_ref.as_ref().map(|session| &session.value),
+                            "other panes hold the reported agent session; not bound here"
+                        );
+                        return Vec::new();
+                    }
+                };
+                let reported_id = session_ref.as_ref().map(|session| session.value.clone());
+                let updates: Vec<PaneStateUpdate> = self
+                    .update_terminal_state(pane_id, |terminal| {
+                        remember_reported_transcript_path(
+                            terminal,
+                            &source,
+                            &agent_label,
+                            session_ref.as_ref(),
+                            transcript_path,
+                        );
+                        terminal.set_agent_session_ref_for_session_start(
+                            source,
+                            agent_label,
+                            session_ref,
+                            seq,
+                            session_start_source,
+                        )
+                    })
+                    .into_iter()
+                    .collect();
+                if let Some(session) = reported_id {
+                    self.release_after_accepted_report(pane_id, &session, &release);
                 }
-                self.update_terminal_state(pane_id, |terminal| {
-                    remember_reported_transcript_path(
-                        terminal,
-                        &source,
-                        &agent_label,
-                        session_ref.as_ref(),
-                        transcript_path,
-                    );
-                    terminal.set_agent_session_ref_for_session_start(
-                        source,
-                        agent_label,
-                        session_ref,
-                        seq,
-                        session_start_source,
-                    )
-                })
-                .into_iter()
-                .collect()
+                updates
             }
             AppEvent::HookMetadataReported {
                 pane_id,

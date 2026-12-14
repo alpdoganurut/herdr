@@ -277,10 +277,9 @@ impl App {
                 // `--resume` of a conversation that went on elsewhere);
                 // `herdr agent rebind` settles a wrong holder.
                 if session.session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
-                    && !self.claim_agent_session_logged(
+                    && !self.may_bind_agent_session(
                         terminal_id,
                         &session.session_ref.value,
-                        crate::app::session_binding::SessionClaim::Lineage,
                         "command line",
                     )
                 {

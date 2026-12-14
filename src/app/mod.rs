@@ -748,6 +748,7 @@ impl App {
             tab_mutes_view_rev: 0,
             agent_times_view_rev: 0,
             agent_context_view_rev: 0,
+            session_claim_grant: None,
             agent_timers_view_rev: 0,
             agent_timers_generation_sum: 0,
             agent_timers_deadline: None,

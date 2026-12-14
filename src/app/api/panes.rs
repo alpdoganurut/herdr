@@ -1718,7 +1718,7 @@ impl App {
         id: String,
         params: PaneReportAgentSessionParams,
     ) -> String {
-        let Some((ws_idx, pane_id)) = self.resolve_reported_pane(&params.pane_id) else {
+        let Some((ws_idx, pane_id)) = self.resolve_session_report_pane(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
         let Some(agent_label) = normalize_reported_agent_label(&params.agent) else {
@@ -1793,16 +1793,36 @@ impl App {
                 (Some(_), _) => crate::app::session_binding::SessionClaim::Lineage,
                 (None, chain) => crate::app::session_binding::SessionClaim::Report { chain },
             };
-            if !self.claim_agent_session_logged(&terminal_id, &session.value, claim, "report") {
-                return encode_success(id, ResponseResult::Ok {});
+            match self.plan_agent_session_claim(&terminal_id, &session.value, claim) {
+                // Nothing moves yet: the report setter releases the holders
+                // only once it applied this report.
+                Ok(release) => {
+                    self.state.session_claim_grant = (!release.is_empty()).then(|| {
+                        crate::app::session_binding::SessionClaimGrant {
+                            terminal: terminal_id.clone(),
+                            session: session.value.clone(),
+                            release,
+                        }
+                    });
+                }
+                Err(refusal) => {
+                    self.log_claim_refusal(&terminal_id, &session.value, &refusal, "report");
+                    return encode_success(id, ResponseResult::Ok {});
+                }
             }
-        }
-        if let (Some(from), Some(to)) = (follow_from.as_deref(), session_ref.as_ref()) {
-            self.follow_queued_session(from, &to.value);
         }
         let report_is_newer = self
             .pane_terminal(ws_idx, pane_id)
             .is_some_and(|terminal| terminal.hook_report_is_newer(&params.source, params.seq));
+        // Queued and quiet messages follow before the report's quiet detach,
+        // and only for a report the setter will take (not a stale one).
+        if let (true, Some(from), Some(to)) = (
+            report_is_newer,
+            follow_from.as_deref(),
+            session_ref.as_ref(),
+        ) {
+            self.follow_queued_session(from, &to.value);
+        }
         self.handle_internal_event(crate::events::AppEvent::AgentSessionReported {
             pane_id,
             session_ref: session_ref.clone(),
@@ -1812,8 +1832,27 @@ impl App {
             seq: params.seq,
             session_start_source,
         });
+        self.state.session_claim_grant = None;
         let applied =
             report_is_newer && self.session_report_applied(ws_idx, pane_id, session_ref.as_ref());
+        // Fork (session binding): the pane's own report is remembered once
+        // it applied.
+        if let Some(to) = session_ref
+            .as_ref()
+            .filter(|to| self.session_report_applied(ws_idx, pane_id, Some(to)))
+        {
+            let own = claim_chain.as_deref().is_some_and(|chain| {
+                self.state
+                    .terminal_id_for_pane(ws_idx, pane_id)
+                    .and_then(|terminal_id| self.pane_process(&terminal_id))
+                    .is_some_and(|pid| chain.contains(&pid))
+            });
+            if let (true, Some(terminal_id)) =
+                (own, self.state.terminal_id_for_pane(ws_idx, pane_id))
+            {
+                self.note_own_session_report(&terminal_id, &to.value);
+            }
+        }
         self.report_agent_resume(
             id,
             ws_idx,

@@ -256,6 +256,11 @@ impl App {
             terminal.clear_agent_name();
             return Err(AgentStartError::InputFailed(err.to_string()));
         }
+        // Fork (session binding): the launch keeps its session; one another
+        // pane records is logged.
+        let launch_session = persisted_agent_session
+            .as_ref()
+            .map(|session| session.session_ref.value.clone());
         if let Some(session) = persisted_agent_session {
             terminal.set_managed_agent_launch_session(session);
         }
@@ -264,6 +269,9 @@ impl App {
             &terminal_id,
             crate::agents_model::InputSource::Programmatic(crate::agents_model::Programmatic::Api),
         );
+        if let Some(session) = launch_session {
+            self.warn_if_session_held(&terminal_id, &session, "agent start");
+        }
         self.state.mark_session_dirty();
         self.schedule_session_save();
 

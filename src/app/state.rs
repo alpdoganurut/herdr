@@ -1073,6 +1073,9 @@ pub struct AppState {
     /// was known, by moves and closes (`endpoint.agent-context.v1`); `0`
     /// until the first value.
     pub(crate) agent_context_view_rev: u64,
+    /// Fork (session binding): the session move a report handler granted
+    /// for the `AgentSessionReported` event it sends next (runtime only).
+    pub(crate) session_claim_grant: Option<crate::app::session_binding::SessionClaimGrant>,
     /// Fork (timers): bumped when an agent's schedules or waits changed and,
     /// once any was pushed, by moves and closes (`endpoint.agent-timers.v1`);
     /// `0` until the first change.
@@ -1447,6 +1450,7 @@ impl AppState {
             tab_mutes_view_rev: 0,
             agent_times_view_rev: 0,
             agent_context_view_rev: 0,
+            session_claim_grant: None,
             agent_timers_view_rev: 0,
             agent_timers_generation_sum: 0,
             agent_timers_deadline: None,

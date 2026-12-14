@@ -69,7 +69,11 @@ request_id = f"{source}:{int(time.time() * 1000)}:{random.randrange(1_000_000):0
 # daemon: it only reports its session (herdr decides whether the pane's
 # conversation went on there) and never reports turns, tasks or subagents,
 # takes the pane's quiet messages, saves handoffs or steers its browser.
-background = os.environ.get("CLAUDE_CODE_SESSION_KIND") == "bg"
+# A worker drops CLAUDE_CODE_SESSION_KIND from what it runs (this hook
+# too) but sets CLAUDE_JOB_DIR, so either one says so.
+background = os.environ.get("CLAUDE_CODE_SESSION_KIND") == "bg" or bool(
+    os.environ.get("CLAUDE_JOB_DIR")
+)
 if background and action != "session":
     raise SystemExit(0)
 
@@ -844,6 +848,8 @@ if agent_session_id:
         value = os.environ.get(env_name)
         if value:
             params[key] = value[:64]
+    if background:
+        params["session_kind"] = "bg"
     request = {
         "id": request_id,
         "method": "pane.report_agent_session",

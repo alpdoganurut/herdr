@@ -460,6 +460,7 @@ async fn claude_hook_asset_reports_the_transcript_path_the_backup_store_uses() {
         .env_remove("CURSOR_VERSION")
         .env_remove("CLAUDE_CODE_SESSION_KIND")
         .env_remove("CLAUDE_BG_SOURCE")
+        .env_remove("CLAUDE_JOB_DIR")
         .stdin(std::process::Stdio::piped())
         .spawn()
         .expect("run the claude hook asset");
@@ -573,6 +574,7 @@ fn claude_hook_asset_requests(
         .env_remove("CURSOR_VERSION")
         .env_remove("CLAUDE_CODE_SESSION_KIND")
         .env_remove("CLAUDE_BG_SOURCE")
+        .env_remove("CLAUDE_JOB_DIR")
         .stdin(std::process::Stdio::piped())
         .spawn()
         .expect("run the claude hook asset");
@@ -3212,6 +3214,7 @@ fn run_claude_hook_asset_live_with_env(
         .env_remove("CURSOR_VERSION")
         .env_remove("CLAUDE_CODE_SESSION_KIND")
         .env_remove("CLAUDE_BG_SOURCE")
+        .env_remove("CLAUDE_JOB_DIR")
         .envs(env.iter().copied())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -3327,6 +3330,29 @@ async fn fork_smoke_claude_hook_names_the_background_host_in_its_session_report(
         );
         assert!(requests.is_empty(), "{action}: {}", requests.len());
     }
+    // Fork (session binding): a worker drops CLAUDE_CODE_SESSION_KIND from
+    // the hooks it runs; CLAUDE_JOB_DIR names the host all the same.
+    let job_dir = dir.join("job");
+    let job_dir = job_dir.to_str().unwrap();
+    let (requests, _) = run_claude_hook_asset_live_with_env(
+        &mut server,
+        &dir,
+        &pane_id,
+        "session",
+        input.clone(),
+        &[("CLAUDE_JOB_DIR", job_dir)],
+    );
+    assert_eq!(kinds(&requests), (Some("bg".to_string()), None));
+    assert_eq!(requests.len(), 1, "only the session report");
+    let (requests, _) = run_claude_hook_asset_live_with_env(
+        &mut server,
+        &dir,
+        &pane_id,
+        "turn",
+        serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": SESSION_ID}),
+        &[("CLAUDE_JOB_DIR", job_dir)],
+    );
+    assert!(requests.is_empty(), "a worker's turn: {}", requests.len());
     let (requests, _) = run_claude_hook_asset_live(&mut server, &dir, &pane_id, "session", input);
     assert_eq!(kinds(&requests), (None, None));
     assert!(

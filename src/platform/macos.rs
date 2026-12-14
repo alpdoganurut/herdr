@@ -1040,6 +1040,13 @@ fn comm_from_bsdinfo(info: &libc::proc_bsdinfo) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// Fork (session binding): a process's command line (argv), when it can
+/// be read: Claude's background host is recognised by its own (`daemon
+/// run`, `--bg-pty-host`).
+pub(crate) fn process_command_argv(pid: u32) -> Option<Vec<String>> {
+    process_argv(pid)
+}
+
 fn process_argv(pid: u32) -> Option<Vec<String>> {
     let buf = kern_procargs2(pid)?;
     procargs2_argv(&buf)

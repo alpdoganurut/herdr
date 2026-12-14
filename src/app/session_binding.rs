@@ -10,26 +10,37 @@
 //! pane whose conversation it was could no longer follow it.
 //!
 //! The live binding paths (a hook report, a transcript-chain follow, a
-//! command line read, `agent.rebind`) ask [`App::claim_agent_session`] (or
-//! check the holder) first, and [`AppState`]'s report setter refuses an id
-//! another terminal holds whoever asked
-//! ([`AppState::reported_session_held_elsewhere`]). Restore, handoff and
-//! herdr's own launches keep their saved or chosen sessions; a duplicate
-//! they bring is logged at startup
-//! ([`AppState::warn_duplicate_agent_sessions`]) and settled by the next
-//! report from the session's own process or by `agent.rebind`. A claim moves a session
-//! from the pane holding it only on evidence that binding is wrong: the
-//! reporting process runs in the claiming pane and not in the holder's
-//! (`herdr agent rebind` also when the holder's own process names another
-//! session, or with `--force`). A pane bound to a session never moves to
-//! one whose reporting process runs in another pane's tree.
+//! command line read, `agent.rebind`) plan a claim first
+//! ([`App::plan_agent_session_claim`]); nothing changes until the claim is
+//! accepted. The report setter (the `AgentSessionReported` event, in
+//! [`AppState`]) refuses an id another terminal holds unless the handler
+//! granted that move ([`SessionClaimGrant`]), and releases the holders only
+//! once the report was applied, so a rejected (stale) report leaves every
+//! binding as it was. `pane.report_agent` never binds a held id.
+//! Restore, handoff and herdr's own launches keep their saved or chosen
+//! sessions; a duplicate they bring is logged
+//! ([`AppState::warn_duplicate_agent_sessions`], [`App::warn_if_session_held`])
+//! and settled by the next report from the session's own process or by
+//! `agent.rebind`.
+//!
+//! A claim moves a session from the panes holding it only on evidence those
+//! bindings are wrong: the reporting process runs in the claiming pane and
+//! in none of theirs (`agent.rebind` also when each holder's own process
+//! names another session, or with `force`). A pane bound to a session never
+//! switches to one whose reporting process runs in another pane's tree.
 //!
 //! Claude's background host is placed by process, not by environment: its
 //! daemon stays the child of the Claude that started it, so every worker's
 //! chain passes that Claude's pane, and Claude drops
 //! `CLAUDE_CODE_SESSION_KIND` from the hooks and MCP servers it runs. A
-//! chain is cut where it enters the host ([`PeerPlacement`]); a worker's
-//! requests belong to the pane bound to the worker's session.
+//! chain is cut where it enters the host ([`PeerPlacement`], checked against
+//! the rosters of every Claude config directory the panes use and against
+//! the processes' own command lines); a worker's requests belong to the
+//! pane bound to the worker's session, and to no pane when none is.
+
+mod rebind;
+
+use std::path::PathBuf;
 
 use crate::app::state::AppState;
 use crate::app::App;
@@ -46,25 +57,30 @@ pub(crate) struct PeerPlacement {
     pub(crate) background: bool,
     /// The session of the background worker the chain passes, if known.
     pub(crate) worker_session: Option<String>,
+    /// The walk reached the root (launchd or init): the chain is whole.
+    pub(crate) rooted: bool,
 }
 
 impl PeerPlacement {
-    /// `chain` (nearest first) placed against Claude's background host.
-    pub(crate) fn of_chain(chain: &[u32]) -> Self {
+    /// `chain` (nearest first) placed against Claude's background host as
+    /// the rosters at `rosters` describe it.
+    pub(crate) fn of_chain(chain: &[u32], rooted: bool, rosters: &[PathBuf]) -> Self {
         let mut chain: Vec<u32> = chain.iter().copied().filter(|&pid| pid > 1).collect();
-        match crate::agent_session_chain::background_host_cut(&chain) {
+        match crate::agent_session_chain::background_host_cut(&chain, rosters) {
             Some(cut) => {
                 chain.truncate(cut.index);
                 Self {
                     chain,
                     background: true,
                     worker_session: cut.session_id,
+                    rooted,
                 }
             }
             None => Self {
                 chain,
                 background: false,
                 worker_session: None,
+                rooted,
             },
         }
     }
@@ -92,43 +108,140 @@ pub(crate) enum ClaimRefusal {
     ForeignProcess { pane: TerminalId },
 }
 
+/// Fork (session binding): the move a report handler allowed for the
+/// `AgentSessionReported` event it is about to send: `terminal` may take
+/// `session` from `release`, which lose it only once the report applied.
+/// Taken by that event (runtime only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionClaimGrant {
+    pub(crate) terminal: TerminalId,
+    pub(crate) session: String,
+    pub(crate) release: Vec<TerminalId>,
+}
+
+fn is_id(session_ref: &crate::agent_resume::AgentSessionRef) -> bool {
+    session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
+}
+
 impl AppState {
-    /// Fork (session binding): the terminal other than `except` whose agent
-    /// session (live, launched or parked) is the id `id`. O(terminals).
+    /// Fork (session binding): every terminal other than `except` whose
+    /// agent session (live, launched or parked) is the id `id`, in id
+    /// order. O(terminals).
+    pub(crate) fn agent_session_holders(
+        &self,
+        except: Option<&TerminalId>,
+        id: &str,
+    ) -> Vec<TerminalId> {
+        let mut holders: Vec<TerminalId> = self
+            .terminals
+            .values()
+            .filter(|terminal| {
+                Some(&terminal.id) != except
+                    && terminal.persistable_agent_session().is_some_and(|session| {
+                        is_id(&session.session_ref) && session.session_ref.value == id
+                    })
+            })
+            .map(|terminal| terminal.id.clone())
+            .collect();
+        holders.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        holders
+    }
+
+    /// Fork (session binding): one terminal other than `except` holding
+    /// `id`, if any.
     pub(crate) fn agent_session_holder(
         &self,
         except: Option<&TerminalId>,
         id: &str,
     ) -> Option<TerminalId> {
-        self.terminals.values().find_map(|terminal| {
-            (Some(&terminal.id) != except
-                && terminal.persistable_agent_session().is_some_and(|session| {
-                    session.session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
-                        && session.session_ref.value == id
-                }))
-            .then(|| terminal.id.clone())
-        })
+        self.agent_session_holders(except, id).into_iter().next()
     }
 
-    /// Fork (session binding): the hard guard of the report setter (the
-    /// `AgentSessionReported` event): the terminal other than the pane's
-    /// that already holds the reported session id, if any. Callers that
-    /// have evidence the holder is wrong release it first
-    /// ([`App::claim_agent_session`]).
+    fn pane_terminal_id(&self, pane_id: PaneId) -> Option<TerminalId> {
+        self.workspaces
+            .iter()
+            .find_map(|ws| ws.pane_state(pane_id))
+            .map(|pane| pane.attached_terminal_id.clone())
+    }
+
+    /// Fork (session binding): the terminals other than the pane's that
+    /// hold the reported session id (empty: none, or not an id).
     pub(crate) fn reported_session_held_elsewhere(
         &self,
         pane_id: PaneId,
         session_ref: Option<&crate::agent_resume::AgentSessionRef>,
-    ) -> Option<TerminalId> {
-        let session_ref = session_ref.filter(|session_ref| {
-            session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
-        })?;
-        let terminal_id = self
-            .workspaces
-            .iter()
-            .find_map(|ws| ws.pane_state(pane_id))
-            .map(|pane| pane.attached_terminal_id.clone())?;
-        self.agent_session_holder(Some(&terminal_id), &session_ref.value)
+    ) -> Vec<TerminalId> {
+        let (Some(session_ref), Some(terminal_id)) = (
+            session_ref.filter(|session_ref| is_id(session_ref)),
+            self.pane_terminal_id(pane_id),
+        ) else {
+            return Vec::new();
+        };
+        self.agent_session_holders(Some(&terminal_id), &session_ref.value)
+    }
+
+    /// Fork (session binding): the hard guard of the report setter. `Ok`
+    /// with the holders to release once the report applied (all of them
+    /// granted), or `Err` with the holders when any is not granted.
+    pub(crate) fn admit_reported_session(
+        &self,
+        pane_id: PaneId,
+        session_ref: Option<&crate::agent_resume::AgentSessionRef>,
+        grant: Option<&SessionClaimGrant>,
+    ) -> Result<Vec<TerminalId>, Vec<TerminalId>> {
+        let holders = self.reported_session_held_elsewhere(pane_id, session_ref);
+        if holders.is_empty() {
+            return Ok(holders);
+        }
+        let granted = grant.is_some_and(|grant| {
+            Some(&grant.terminal) == self.pane_terminal_id(pane_id).as_ref()
+                && session_ref.is_some_and(|session_ref| session_ref.value == grant.session)
+                && holders.iter().all(|holder| grant.release.contains(holder))
+        });
+        if granted {
+            Ok(holders)
+        } else {
+            Err(holders)
+        }
+    }
+
+    /// Fork (session binding): after the report setter ran, the granted
+    /// holders lose `session` when the pane now names it; a report the
+    /// setter did not apply (stale, gated) leaves them as they were.
+    pub(crate) fn release_after_accepted_report(
+        &mut self,
+        pane_id: PaneId,
+        session: &str,
+        release: &[TerminalId],
+    ) {
+        if release.is_empty() {
+            return;
+        }
+        let accepted = self
+            .pane_terminal_id(pane_id)
+            .and_then(|terminal_id| self.terminals.get(&terminal_id))
+            .and_then(crate::terminal::TerminalState::persistable_agent_session)
+            .is_some_and(|current| {
+                is_id(&current.session_ref) && current.session_ref.value == session
+            });
+        if !accepted {
+            tracing::info!(
+                session,
+                "the report naming a session other panes hold was not applied; they keep it"
+            );
+            return;
+        }
+        for holder in release {
+            if let Some(terminal) = self.terminals.get_mut(holder) {
+                terminal.release_agent_session(session);
+            }
+        }
+        tracing::warn!(
+            session,
+            released = ?release,
+            "an agent session other panes recorded moved to the pane whose process runs it"
+        );
+        self.mark_session_dirty();
     }
 
     /// Fork (session binding): every agent session id more than one
@@ -138,9 +251,10 @@ impl AppState {
         let mut by_id: std::collections::BTreeMap<String, Vec<TerminalId>> =
             std::collections::BTreeMap::new();
         for terminal in self.terminals.values() {
-            if let Some(session) = terminal.persistable_agent_session().filter(|session| {
-                session.session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
-            }) {
+            if let Some(session) = terminal
+                .persistable_agent_session()
+                .filter(|session| is_id(&session.session_ref))
+            {
                 by_id
                     .entry(session.session_ref.value)
                     .or_default()
@@ -156,9 +270,7 @@ impl AppState {
             })
             .collect()
     }
-}
 
-impl AppState {
     /// Fork (session binding): log each session id more than one restored
     /// or handed-off terminal records (saved before the one-pane rule): the
     /// next report from the session's own process, or `herdr agent rebind`,
@@ -175,16 +287,81 @@ impl AppState {
 }
 
 impl App {
-    /// Fork (session binding): where the current request's process runs;
-    /// `None` for an in-process or delegated call, or a chain that cannot
-    /// be walked to the root (the reporter already gone).
-    pub(crate) fn peer_placement(&self) -> Option<PeerPlacement> {
+    /// Fork (session binding): the rosters of Claude's background host to
+    /// check: the configured Claude directory's and the one next to each
+    /// Claude config directory a pane's transcript lives under. No
+    /// transcript search: only paths the panes already know. O(terminals).
+    pub(crate) fn claude_roster_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = crate::agent_session_chain::default_roster()
+            .into_iter()
+            .collect();
+        for terminal in self.state.terminals.values() {
+            let Some(session) = terminal
+                .persistable_agent_session()
+                .filter(crate::agent_session_chain::is_claude_id)
+            else {
+                continue;
+            };
+            if let Some(path) = session
+                .transcript_path
+                .as_deref()
+                .and_then(crate::agent_session_chain::roster_path_of_transcript)
+            {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+        paths
+    }
+
+    /// Fork (session binding): where the current request's process runs,
+    /// placed once per request (cached for the peer until the next
+    /// request); `None` for an in-process or delegated call or a request
+    /// without a socket peer. The chain may be partial (`rooted` false)
+    /// when a parent is gone.
+    pub(crate) fn peer_placement_any(&self) -> Option<PeerPlacement> {
         if self.agents_model.delegating > 0 {
             return None;
         }
         let peer = self.agents_model.caller_process?;
-        let chain = crate::platform::process_ancestry_to_root(peer)?;
-        Some(PeerPlacement::of_chain(&chain))
+        if let Some((cached_peer, placement)) = self.agents_model.peer_placement.borrow().as_ref() {
+            if *cached_peer == peer {
+                return Some(placement.clone());
+            }
+        }
+        let (chain, rooted) = match crate::platform::process_ancestry_to_root(peer) {
+            Some(chain) => (chain, true),
+            None => (crate::platform::process_ancestry(peer), false),
+        };
+        let placement = PeerPlacement::of_chain(&chain, rooted, &self.claude_roster_paths());
+        *self.agents_model.peer_placement.borrow_mut() = Some((peer, placement.clone()));
+        Some(placement)
+    }
+
+    /// Fork (session binding): [`Self::peer_placement_any`] when the chain
+    /// is whole (the reporter is still there to place).
+    pub(crate) fn peer_placement(&self) -> Option<PeerPlacement> {
+        self.peer_placement_any()
+            .filter(|placement| placement.rooted)
+    }
+
+    /// Fork (session binding): for a request from inside Claude's
+    /// background host, the pane bound to the worker's session:
+    /// `Some(Some(pane))`, or `Some(None)` when no pane holds it (the
+    /// request is no pane's: the HERDR_PANE_ID it carries is the daemon's
+    /// starter). `None` when the request is not from the host.
+    pub(crate) fn background_peer_pane(&self) -> Option<Option<(usize, PaneId)>> {
+        let placement = self.peer_placement_any()?;
+        if !placement.background {
+            return None;
+        }
+        Some(
+            placement
+                .worker_session
+                .as_deref()
+                .and_then(|session| self.pane_holding_session(session)),
+        )
     }
 
     /// Fork (session binding): the pane whose terminal holds session `id`.
@@ -199,37 +376,31 @@ impl App {
         self.terminal_runtimes.get(terminal_id)?.child_pid()
     }
 
-    /// Fork (session binding): the one gate before a pane's terminal names
-    /// agent session `id`. `Ok(Some(holder))` when the session was taken
-    /// from `holder` (its live records of it cleared), `Ok(None)` when no
-    /// other terminal held it.
+    /// Fork (session binding): the one check before a pane's terminal
+    /// names agent session `id`. Changes nothing: `Ok(holders)` are the
+    /// terminals the claim may take the session from once it is accepted
+    /// (empty when none holds it).
     ///
-    /// - A pane bound to another session never moves to one whose
+    /// - A pane bound to another session never switches to one whose
     ///   reporting process runs in another pane's tree.
-    /// - Another terminal's parked record is never taken.
-    /// - A report from a process in the claiming pane and not in the
-    ///   holder's takes it (the live process is ours); `agent.rebind`
-    ///   decides its own moves ([`App::handle_agent_rebind`]).
+    /// - A parked record elsewhere is never taken.
+    /// - A report from a process in the claiming pane and in none of the
+    ///   holders' takes it (the live process is ours); `agent.rebind`
+    ///   decides its own moves.
     /// - Anything else is refused while another terminal holds it.
-    pub(crate) fn claim_agent_session(
-        &mut self,
+    pub(crate) fn plan_agent_session_claim(
+        &self,
         terminal_id: &TerminalId,
         id: &str,
         claim: SessionClaim<'_>,
-    ) -> Result<Option<TerminalId>, ClaimRefusal> {
-        // A pane bound to another session never moves to one whose
-        // reporting process runs in another pane's tree (a pane with no
-        // session yet may take a report sent for it from elsewhere).
-        let moves = self
+    ) -> Result<Vec<TerminalId>, ClaimRefusal> {
+        let is_switching_session = self
             .state
             .terminals
             .get(terminal_id)
             .and_then(crate::terminal::TerminalState::persistable_agent_session)
-            .is_some_and(|current| {
-                current.session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
-                    && current.session_ref.value != id
-            });
-        if let (true, SessionClaim::Report { chain: Some(chain) }) = (moves, claim) {
+            .is_some_and(|current| is_id(&current.session_ref) && current.session_ref.value != id);
+        if let (true, SessionClaim::Report { chain: Some(chain) }) = (is_switching_session, claim) {
             if let Some(foreign) = self.state.terminals.keys().find(|other| {
                 *other != terminal_id
                     && self
@@ -241,17 +412,18 @@ impl App {
                 });
             }
         }
-        let Some(holder) = self.state.agent_session_holder(Some(terminal_id), id) else {
-            return Ok(None);
+        let holders = self.state.agent_session_holders(Some(terminal_id), id);
+        let Some(first) = holders.first().cloned() else {
+            return Ok(holders);
         };
-        let parked = self
-            .state
-            .terminals
-            .get(&holder)
-            .is_some_and(|terminal| terminal.suspended_agent.is_some());
-        if parked {
+        if let Some(parked) = holders.iter().find(|holder| {
+            self.state
+                .terminals
+                .get(*holder)
+                .is_some_and(|terminal| terminal.suspended_agent.is_some())
+        }) {
             return Err(ClaimRefusal::Held {
-                holder,
+                holder: parked.clone(),
                 parked: true,
             });
         }
@@ -260,326 +432,98 @@ impl App {
                 let ours = self
                     .pane_process(terminal_id)
                     .is_some_and(|pid| chain.contains(&pid));
-                let theirs = self
-                    .pane_process(&holder)
-                    .is_some_and(|pid| chain.contains(&pid));
+                let theirs = holders.iter().any(|holder| {
+                    self.pane_process(holder)
+                        .is_some_and(|pid| chain.contains(&pid))
+                });
                 ours && !theirs
             }
             SessionClaim::Report { chain: None } | SessionClaim::Lineage => false,
         };
-        if !take {
-            return Err(ClaimRefusal::Held {
-                holder,
+        if take {
+            Ok(holders)
+        } else {
+            Err(ClaimRefusal::Held {
+                holder: first,
                 parked: false,
-            });
+            })
         }
-        if let Some(terminal) = self.state.terminals.get_mut(&holder) {
-            terminal.release_agent_session(id);
-        }
-        tracing::warn!(
-            session = id,
-            from = ?self.public_pane_of_terminal(&holder),
-            to = ?self.public_pane_of_terminal(terminal_id),
-            "an agent session another pane recorded moved to the pane whose process runs it"
-        );
-        self.state.mark_session_dirty();
-        Ok(Some(holder))
     }
 
-    /// Fork (session binding): [`Self::claim_agent_session`] logged; true
-    /// when the terminal may name the session.
-    pub(crate) fn claim_agent_session_logged(
-        &mut self,
+    /// Fork (session binding): a claim that may not take a session from
+    /// anyone ([`SessionClaim::Lineage`]); logged at info when refused.
+    /// True when the terminal may name the session.
+    pub(crate) fn may_bind_agent_session(
+        &self,
         terminal_id: &TerminalId,
         id: &str,
-        claim: SessionClaim<'_>,
         what: &'static str,
     ) -> bool {
-        match self.claim_agent_session(terminal_id, id, claim) {
+        match self.plan_agent_session_claim(terminal_id, id, SessionClaim::Lineage) {
             Ok(_) => true,
             Err(refusal) => {
-                let (holder, parked, foreign) = match &refusal {
-                    ClaimRefusal::Held { holder, parked } => (Some(holder), *parked, false),
-                    ClaimRefusal::ForeignProcess { pane } => (Some(pane), false, true),
-                };
-                tracing::info!(
-                    session = id,
-                    pane = ?self.public_pane_of_terminal(terminal_id),
-                    other = ?holder.and_then(|holder| self.public_pane_of_terminal(holder)),
-                    parked,
-                    foreign_process = foreign,
-                    what,
-                    "an agent session another pane records (or runs) is not bound here"
-                );
+                self.log_claim_refusal(terminal_id, id, &refusal, what);
                 false
             }
         }
     }
-}
 
-// ----- agent.rebind ---------------------------------------------------------
-
-fn claude_session(
-    session_ref: crate::agent_resume::AgentSessionRef,
-) -> crate::agent_resume::PersistedAgentSession {
-    crate::agent_resume::PersistedAgentSession {
-        source: "herdr:claude".into(),
-        agent: "claude".into(),
-        session_ref,
-        transcript_path: None,
-    }
-}
-
-fn is_claude_id(session: &crate::agent_resume::PersistedAgentSession) -> bool {
-    (session.source.as_str(), session.agent.as_str()) == ("herdr:claude", "claude")
-        && session.session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
-}
-
-impl App {
-    /// `agent.rebind` (fork: session binding).
-    pub(crate) fn handle_agent_rebind(
-        &mut self,
-        id: String,
-        params: crate::api::schema::agent_rebind::AgentRebindParams,
-    ) -> String {
-        let result = self
-            .rebind_agent(&params)
-            .map(|rebind| crate::api::schema::ResponseResult::AgentRebind { rebind });
-        Self::model_reply(id, result)
-    }
-
-    /// The session the live Claude agent in `terminal_id` runs, from its
-    /// own records: the session its foreground command line names
-    /// (`--resume`, `--session-id`), else the pane's recorded one, advanced
-    /// to the newest session of its transcript's `continued-in` chain
-    /// unless the pane started that session after the link was written (it
-    /// was resumed in place). `None` for another agent, a parked or remote
-    /// one, or no session at all. One process read; request paths only.
-    pub(crate) fn derive_pane_claude_session(
+    pub(crate) fn log_claim_refusal(
         &self,
         terminal_id: &TerminalId,
-    ) -> Option<crate::agent_resume::PersistedAgentSession> {
-        let terminal = self.state.terminals.get(terminal_id)?;
-        if terminal.suspended_agent.is_some()
-            || terminal.agent_remote().is_some()
-            || terminal.effective_known_agent() != Some(crate::detect::Agent::Claude)
-        {
-            return None;
-        }
-        let (argvs, _) = self.agent_process_argvs(terminal_id, true);
-        let from_argv = argvs.into_iter().flatten().find_map(|argv| {
-            crate::agent_resume::persisted_session_from_process_argv(
-                crate::detect::Agent::Claude,
-                &argv,
-            )
-        });
-        let current = terminal.persistable_agent_session().filter(is_claude_id);
-        let start = from_argv.or_else(|| current.clone()).filter(is_claude_id)?;
-        let mut start = terminal.attach_transcript_path(start);
-        // A transcript lives next to the pane's other ones (one project
-        // directory per working directory).
-        if start.transcript_path.is_none() {
-            start.transcript_path = current
-                .as_ref()
-                .and_then(|current| current.transcript_path.as_deref())
-                .and_then(std::path::Path::parent)
-                .map(|dir| dir.join(format!("{}.jsonl", start.session_ref.value)))
-                .filter(|path| path.is_file());
-        }
-        let Some(next) = crate::agent_session_chain::advance_for_read(&start) else {
-            return Some(start);
+        id: &str,
+        refusal: &ClaimRefusal,
+        what: &'static str,
+    ) {
+        let (other, parked, foreign) = match refusal {
+            ClaimRefusal::Held { holder, parked } => (holder, *parked, false),
+            ClaimRefusal::ForeignProcess { pane } => (pane, false, true),
         };
-        let resumed_in_place = self
-            .agents_model
-            .claude_session_starts
-            .get(terminal_id)
-            .is_some_and(|(started, started_ms)| {
-                *started == start.session_ref.value
-                    && crate::integration::home_dir()
-                        .ok()
-                        .and_then(|home| crate::agent_session_chain::continued_at_in(&start, &home))
-                        .is_some_and(|at| *started_ms > at)
-            });
-        Some(if resumed_in_place { start } else { next })
+        tracing::info!(
+            session = id,
+            pane = ?self.public_pane_of_terminal(terminal_id),
+            other = ?self.public_pane_of_terminal(other),
+            parked,
+            foreign_process = foreign,
+            what,
+            "an agent session another pane records (or runs) is not bound here"
+        );
     }
 
-    fn rebind_agent(
-        &mut self,
-        params: &crate::api::schema::agent_rebind::AgentRebindParams,
-    ) -> crate::app::agents_model::ModelResult<crate::api::schema::agent_rebind::AgentRebindResult>
-    {
-        use crate::app::agents_model::ModelError;
-        let resolved = self.resolve_agent_target(&params.target).map_err(|err| {
-            let body = self.agent_target_error_body(err);
-            ModelError::new(&body.code, body.message)
-        })?;
-        let terminal_id = self
-            .state
-            .terminal_id_for_pane(resolved.ws_idx, resolved.pane_id)
-            .ok_or_else(|| ModelError::new("agent_not_found", "the agent's pane is gone"))?;
-        let pane = self
-            .public_pane_id(resolved.ws_idx, resolved.pane_id)
-            .unwrap_or_else(|| params.target.clone());
-        let (parked, claude, remote, current) = {
-            let terminal =
-                self.state.terminals.get(&terminal_id).ok_or_else(|| {
-                    ModelError::new("agent_not_found", "the agent's pane is gone")
-                })?;
-            (
-                terminal.suspended_agent.is_some(),
-                terminal.effective_known_agent() == Some(crate::detect::Agent::Claude),
-                terminal.agent_remote().is_some(),
-                terminal.persistable_agent_session().filter(is_claude_id),
-            )
-        };
-        if parked {
-            return Err(ModelError::new(
-                "agent_parked",
-                format!("{pane} is suspended; activate it first"),
-            ));
-        }
-        if !claude || remote {
-            return Err(ModelError::new(
-                "not_claude",
-                format!("{pane} runs no local Claude Code agent"),
-            ));
-        }
-        let target = match params.session.as_deref().map(str::trim) {
-            Some(value) => {
-                let invalid =
-                    || ModelError::new("invalid_session", format!("{value} is not a session id"));
-                let session_ref = crate::agent_resume::AgentSessionRef::id(value)
-                    .filter(|_| crate::agent_session_chain::is_session_id(value))
-                    .ok_or_else(invalid)?;
-                let session = claude_session(session_ref);
-                self.state
-                    .terminals
-                    .get(&terminal_id)
-                    .map(|terminal| terminal.attach_transcript_path(session.clone()))
-                    .unwrap_or(session)
-            }
-            None => self.derive_pane_claude_session(&terminal_id).ok_or_else(|| {
-                ModelError::new(
-                    "session_unknown",
-                    format!(
-                        "herdr cannot tell which session {pane}'s Claude runs (its command line names none); pass --session <id>"
-                    ),
-                )
-            })?,
-        };
-        let to = target.session_ref.value.clone();
-        let from = current.map(|current| current.session_ref.value);
-        let mut released = None;
-        if let Some(holder) = self.state.agent_session_holder(Some(&terminal_id), &to) {
-            let holder_pane = self
-                .public_pane_of_terminal(&holder)
-                .unwrap_or_else(|| holder.to_string());
-            if self
-                .state
-                .terminals
-                .get(&holder)
-                .is_some_and(|terminal| terminal.suspended_agent.is_some())
-            {
-                return Err(ModelError::new(
-                    "session_parked",
-                    format!("{to} is parked in {holder_pane}; activate or close it first"),
-                ));
-            }
-            // The holder's own process names another session: its binding
-            // is the wrong one.
-            let own = self
-                .derive_pane_claude_session(&holder)
-                .filter(|own| own.session_ref.value != to);
-            if own.is_none() && !params.force {
-                return Err(ModelError::new(
-                    "session_held",
-                    format!(
-                        "{to} is bound to {holder_pane}, and nothing shows that is wrong; pass --force to move it"
-                    ),
-                ));
-            }
-            if let Some(terminal) = self.state.terminals.get_mut(&holder) {
-                terminal.release_agent_session(&to);
-            }
-            let mut now = None;
-            if let Some(own) = own {
-                let own_id = own.session_ref.value.clone();
-                if self.claim_agent_session_logged(
-                    &holder,
-                    &own_id,
-                    SessionClaim::Lineage,
-                    "rebind",
-                ) && self
-                    .state
-                    .terminals
-                    .get_mut(&holder)
-                    .is_some_and(|terminal| terminal.rebind_agent_session(own))
-                {
-                    self.note_claude_session_start(&holder, &own_id);
-                    now = Some(own_id);
-                }
-            }
+    /// Fork (session binding): a launch or reopen herdr makes with its own
+    /// chosen session keeps it; a session another pane already records is
+    /// logged so the duplicate is visible (`agent rebind` settles it).
+    pub(crate) fn warn_if_session_held(
+        &self,
+        terminal_id: &TerminalId,
+        id: &str,
+        what: &'static str,
+    ) {
+        let holders = self.state.agent_session_holders(Some(terminal_id), id);
+        if !holders.is_empty() {
             tracing::warn!(
-                session = %to,
-                from_pane = %holder_pane,
-                to_pane = %pane,
-                holder_now = ?now,
-                forced = params.force,
-                "agent rebind: took the session from the pane holding it"
-            );
-            released = Some(crate::api::schema::agent_rebind::AgentRebindReleased {
-                pane_id: holder_pane,
-                session: now,
-            });
-        }
-        let changed = from.as_deref() != Some(to.as_str());
-        if changed || released.is_some() {
-            let lineage = changed
-                && self
-                    .state
-                    .terminals
-                    .get(&terminal_id)
-                    .is_some_and(|terminal| {
-                        terminal
-                            .persistable_agent_session()
-                            .filter(is_claude_id)
-                            .is_some_and(|current| {
-                                crate::agent_session_chain::is_later_in_chain(&current, &to)
-                            })
-                    });
-            if !self
-                .state
-                .terminals
-                .get_mut(&terminal_id)
-                .is_some_and(|terminal| terminal.rebind_agent_session(target))
-            {
-                return Err(ModelError::new(
-                    "not_claude",
-                    format!("{pane} runs no local Claude Code agent"),
-                ));
-            }
-            self.note_claude_session_start(&terminal_id, &to);
-            // Queued and quiet messages follow only the pane's own
-            // conversation (not the session it was wrongly bound to).
-            if let (true, Some(from)) = (lineage, from.as_deref()) {
-                self.follow_queued_session(from, &to);
-            }
-            self.state.mark_session_dirty();
-            tracing::info!(
-                pane = %pane,
-                from = ?from,
-                to = %to,
-                forced = params.force,
-                "agent rebind: the pane's agent session is bound"
+                session = id,
+                pane = ?self.public_pane_of_terminal(terminal_id),
+                holders = ?holders,
+                what,
+                "herdr bound a session other panes record"
             );
         }
-        Ok(crate::api::schema::agent_rebind::AgentRebindResult {
-            pane_id: pane,
-            from,
-            session: to,
-            changed,
-            released,
-        })
+    }
+
+    /// Fork (session binding): the pane's own Claude process reported
+    /// `session` now (its report applied; the reporter ran in the pane).
+    /// [`Self::derive_pane_claude_session`] prefers it over an older
+    /// command line (a `/clear` after `--resume`). Runtime only.
+    pub(crate) fn note_own_session_report(&mut self, terminal_id: &TerminalId, session: &str) {
+        let terminals = &self.state.terminals;
+        self.agents_model
+            .own_session_reports
+            .retain(|id, _| terminals.contains_key(id));
+        self.agents_model.own_session_reports.insert(
+            terminal_id.clone(),
+            (session.to_string(), crate::codex_sessions::now_unix_ms()),
+        );
     }
 }
 
@@ -590,13 +534,14 @@ mod tests {
     #[test]
     fn a_chain_without_the_background_host_is_kept_whole() {
         crate::agent_session_chain::test_support::use_roster(None);
-        let placement = PeerPlacement::of_chain(&[40, 30, 1]);
+        let placement = PeerPlacement::of_chain(&[40, 30, 1], true, &[]);
         assert_eq!(
             placement,
             PeerPlacement {
                 chain: vec![40, 30],
                 background: false,
                 worker_session: None,
+                rooted: true,
             }
         );
     }

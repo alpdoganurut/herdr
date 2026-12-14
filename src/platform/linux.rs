@@ -784,6 +784,13 @@ fn process_allows_remote_memory_read(state: char, comm: &str, running_inside_wsl
         && (!running_inside_wsl || crate::detect::identify_agent(comm).is_none())
 }
 
+/// Fork (session binding): a process's command line (argv), when it can
+/// be read: Claude's background host is recognised by its own (`daemon
+/// run`, `--bg-pty-host`).
+pub(crate) fn process_command_argv(pid: u32) -> Option<Vec<String>> {
+    process_argv(pid)
+}
+
 fn process_argv(pid: u32) -> Option<Vec<String>> {
     let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     if bytes.is_empty() {
