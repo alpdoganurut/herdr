@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('__herdrCompanion', {
   focus: (viewId) => call('focus', viewId),
   paint: (args) => call('paint', args), // {view_id, ms}: a hidden view paints for a capture (ms 0: let go)
   close: (viewId) => call('close', viewId),
+  revive: (viewId) => call('revive', viewId), // a crashed page loads its address again (a new renderer)
   show: (args) => call('show', args),
   showRemote: (args) => call('showRemote', args), // a remote companion's: {tab_id, opened_by, token, rel, focus, title}
   views: () => call('views'),
@@ -22,6 +23,8 @@ contextBridge.exposeInMainWorld('__herdrCompanion', {
   // test hooks (HERDR_COMPANION_TEST_HOOKS=1 only; unknown_op otherwise)
   __crash: () => call('__crash'),
   __hang: () => call('__hang'),
+  __layout: (args) => call('__layout', args), // {width, height}: the room for pages from now on (null: the window's); answers the views' bounds
+  __crash_view: (args) => call('__crash_view', args), // {view_id}: its renderer crashes
   dock_debug: () => call('dock_debug'), // the dock's inputs, decision and window bounds
   page_menu: (args) => call('page_menu', args), // the last page context menu ({close}: closes it)
   sessions_menu: () => call('sessions_menu'), // the pill menu's items as last built

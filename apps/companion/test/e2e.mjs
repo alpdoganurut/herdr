@@ -14,6 +14,7 @@ import { reapOnExit, awaitExit } from './e2e-reap.mjs';
 const require = createRequire(import.meta.url);
 const electronBin = require('electron');
 const { Connection } = require('../src/herdr-api.js');
+const { chromium } = require('playwright-core');
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hc-e2e-'));
@@ -177,6 +178,26 @@ const web = http.createServer((req, res) => {
       try { window.opener.postMessage({ profile: { name: 'Ada', email: 'ada@example.test' } }, location.origin); } catch (e) { document.title = 'no opener: ' + e.message; }
       setTimeout(() => window.close(), 200);
     </script>callback`);
+  // the Unity Asset Store's pattern (an endless loop at a viewport of width or height 0), bounded:
+  // it records what it saw and stops after 2000 buttons instead of running out of memory
+  if (u === '/viewport')
+    return res.end(`<title>viewport</title><div id=row></div><script>
+      function lay() {
+        const w = document.documentElement.clientWidth, h = window.innerHeight;
+        const rows = Math.ceil(12 / Math.floor(w / 48)), cols = Math.ceil(12 / Math.floor(h / 48));
+        let made = 0;
+        const row = document.getElementById('row');
+        row.textContent = '';
+        for (let i = 0; i < rows * cols; i++) {
+          if (made >= 2000) break;
+          row.appendChild(document.createElement('button'));
+          made++;
+        }
+        window.viewport = { w, h, rows, cols, runaway: made >= 2000 };
+      }
+      lay();
+      addEventListener('resize', lay);
+    </script>`);
   res.end('<title>web</title>web');
 });
 await new Promise((r) => web.listen(0, '127.0.0.1', r));
@@ -240,6 +261,57 @@ try {
   await p1.click('#b');
   const png = await p1.screenshot();
   check('a hidden view clicks and screenshots', (await p1.evaluate(() => window.c)) === 1 && png.length > 1000, { bytes: png.length });
+
+  // A page view never gets an empty area: with no room for pages (a hidden window, a band of
+  // height 0) a page that divides by its viewport (the Unity Asset Store) looped until its
+  // renderer ran out of memory. Views keep a real size; the fixture stops itself (bounded).
+  const spareTab = (await api('mock.create_tab', { label: 'spare' })).tab_id;
+  {
+    const before = await ctl('__herdrCompanion.__layout(null)');
+    const good = before && before.find((v) => v.view_id === o1.view_id);
+    for (const area of [{ width: 0, height: 0 }, { width: 1280, height: 0 }, { width: 1, height: 900 }]) {
+      const list = await ctl(`__herdrCompanion.__layout(${JSON.stringify(area)})`);
+      const tiny = (list || []).filter((v) => v.bounds.width < 320 || v.bounds.height < 200);
+      check(`no view is laid out at ${area.width}x${area.height}`, list && list.length >= 2 && tiny.length === 0, { list, good: good && good.bounds });
+      // a page opened (in the background, for another herdr tab) while there is no room
+      const ov = await ctl(`__herdrCompanion.open({tab_id:${JSON.stringify(spareTab)}, url:'http://127.0.0.1:${webPort}/viewport'})`);
+      const pv = ov && (await waitFor(() => pageForTarget(ov.target_id), 5000));
+      const seen = pv && (await waitFor(() => pv.evaluate(() => window.viewport || null).catch(() => null), 5000));
+      check(`… a page opened then lays out at a real size (no endless loop) at ${area.width}x${area.height}`, seen && !seen.runaway && seen.w >= 320 && seen.h >= 200, seen);
+      if (ov) await ctl(`__herdrCompanion.close(${JSON.stringify(ov.view_id)})`);
+    }
+    const after = await ctl('__herdrCompanion.__layout(null)');
+    const back = after && after.find((v) => v.view_id === o1.view_id);
+    check('the window\'s own room again: the views take it', back && good && back.bounds.width === good.bounds.width && back.bounds.height === good.bounds.height, { back, good });
+  }
+
+  // A crashed page: herdr hears why and the exit code (its agents' ops fail at once with it),
+  // and `revive` loads the page again in a new renderer under the same target.
+  {
+    const oc = await ctl(`__herdrCompanion.open({tab_id:${JSON.stringify(spareTab)}, url:'http://127.0.0.1:${webPort}/web'})`);
+    const pc = oc && (await waitFor(() => pageForTarget(oc.target_id), 5000));
+    if (pc) await pc.waitForLoadState('load').catch(() => {});
+    const crash = await ctl(`__herdrCompanion.__crash_view(${JSON.stringify({ view_id: oc && oc.view_id })})`);
+    const rep = await waitFor(() => mock.state.reports.find((r) => r.kind === 'page_error' && r.error === 'crashed' && r.target === (oc && oc.target_id)), 5000);
+    check('a crashed page is reported with its reason and exit code', crash && crash.ok && rep && /\(exit code -?\d+\)$/.test(rep.text), rep);
+    const revived = await ctl(`__herdrCompanion.revive(${JSON.stringify(oc && oc.view_id)})`);
+    check('revive answers that its renderer was gone', revived && revived.ok && revived.crashed === true, revived);
+    // the mock's Playwright page of it is crashed for good (as the sidecar's): a new DevTools
+    // session to the same target (as the sidecar's own) finds it answering again
+    const answered = pc && (await waitFor(async () => {
+      const sess = await pc.context().newCDPSession(pc);
+      try {
+        const r = await sess.send('Runtime.evaluate', { expression: 'document.title', returnByValue: true });
+        return r && r.result && r.result.value === 'web' ? true : null;
+      } finally {
+        await sess.detach().catch(() => {});
+      }
+    }, 8000, 200));
+    check('… the same target answers again after revive', answered === true, answered);
+    const none = await ctl(`__herdrCompanion.revive('v-none')`);
+    check('revive of an unknown view is view_not_found', none && none.error && none.error.code === 'view_not_found', none);
+    if (oc) await ctl(`__herdrCompanion.close(${JSON.stringify(oc.view_id)})`);
+  }
 
   // page dialogs: alert / confirm / prompt in the companion's own card (Electron has no prompt())
   {

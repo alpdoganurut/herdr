@@ -8,7 +8,7 @@
 use sha2::{Digest, Sha256};
 
 /// The app's version (`apps/companion/package.json`), checked by a test.
-pub const COMPANION_APP_VERSION: &str = "0.2.16";
+pub const COMPANION_APP_VERSION: &str = "0.2.17";
 
 /// File name (relative to the app directory) and content, in write order.
 pub const COMPANION_ASSETS: &[(&str, &[u8])] = &[
@@ -87,6 +87,10 @@ pub const COMPANION_ASSETS: &[(&str, &[u8])] = &[
     (
         "src/page-api.js",
         include_bytes!("../../apps/companion/src/page-api.js"),
+    ),
+    (
+        "src/page-bounds.js",
+        include_bytes!("../../apps/companion/src/page-bounds.js"),
     ),
     (
         "src/popups.js",

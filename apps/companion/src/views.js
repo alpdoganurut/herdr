@@ -16,6 +16,7 @@ const remote = require('./remote.js');
 const { FILE_SCHEME, cleanText, isFileToken, parseFileUrl, fileResponse } = require('./remote-rules.js');
 const { DownloadBook } = require('./downloads.js');
 const { openKind, popupWindowOptions, clampBounds, POPUP_CAP } = require('./popups.js');
+const { pageBounds, usableArea } = require('./page-bounds.js');
 // The longest a hidden view paints for one capture hold (holdPaint); the sidecar asks for
 // what is left of its screenshot's deadline and lets go when its captures settle.
 const PAINT_HOLD_MAX_MS = 60000;
@@ -210,6 +211,9 @@ class ViewManager {
     this.autoAnswered = new Set(); // `${kind}|${origin}` already logged (a popup's dialog or permission)
     // the last layout(): {shownViewId, bounds}; null until the first (views are placed by it)
     this.placed = null;
+    // the last usable room for pages: a view placed while there is none keeps this size
+    // (page-bounds.js: never an empty or tiny viewport)
+    this.lastGood = null;
     this.downloadBook = null; // src/downloads.js, made at the first download
     this.onDownload = (item, wc) => this.handleDownload(item, wc);
   }
@@ -537,6 +541,17 @@ class ViewManager {
     if (this.live.get(viewId) === rec) this._place(viewId, rec);
   }
 
+  // Every view's bounds and visibility (a test hook: no page is laid out at an empty area).
+  boundsList() {
+    const out = [];
+    for (const [id, rec] of this.live) {
+      try {
+        out.push({ view_id: id, bounds: rec.view.getBounds(), visible: rec.view.getVisible() });
+      } catch {}
+    }
+    return out;
+  }
+
   // The pages in the host window's stacking order, bottom first: {view_id, visible} (a test
   // hook: a view held for a capture must sit under the shown one).
   stack() {
@@ -657,6 +672,9 @@ class ViewManager {
     const rec = { view, entry, rootReal, target: null, ready: null, grants: new Set(), pageApi, pageToken: null, paintHeld: false, paintTimer: null, waiting: null, committed: false, down: null };
     this.live.set(entry.view_id, rec);
     view.setVisible(false);
+    // a real size before the first load: a view created hidden had 0x0 until a layout placed
+    // it (page-bounds.js)
+    view.setBounds(this.pageArea());
     (this.host || win).contentView.addChildView(view);
     this.raiseOverlays(win);
     this._wire(rec);
@@ -742,7 +760,9 @@ class ViewManager {
     });
     wc.on('render-process-gone', (_e, d) => {
       if (this.hooks.onDialogsEnd) this.hooks.onDialogsEnd(id, null);
-      this.hooks.onError(id, 'crashed', d.reason);
+      // herdr answers agents' later ops on the tab with this (tab_crashed): why and the exit code
+      const code = d && Number.isFinite(d.exitCode) ? ` (exit code ${d.exitCode})` : '';
+      this.hooks.onError(id, 'crashed', `${(d && d.reason) || 'crashed'}${code}`);
     });
     // a frame leaving its document cancels its dialogs and those of the frames inside it (the
     // main frame: every one of the view)
@@ -850,6 +870,16 @@ class ViewManager {
     if (this.hooks.onGone) this.hooks.onGone(viewId);
   }
 
+  // A crashed page loads its address again in a new renderer (herdr navigates it on from
+  // there). Answers whether its renderer was gone; null: no such view.
+  revive(viewId) {
+    const wc = liveWc(this.live.get(viewId));
+    if (!wc) return null;
+    const crashed = wc.isCrashed();
+    wc.loadURL(wc.getURL() || 'about:blank').catch(() => {}); // failures surface as did-fail-load
+    return crashed;
+  }
+
   navState(viewId) {
     const wc = this.wcOf(viewId);
     if (!wc) return { canGoBack: false, canGoForward: false, loading: false };
@@ -862,9 +892,17 @@ class ViewManager {
   }
 
   // Shows exactly one view (or none) in `bounds`; every other view stays a hidden child.
+  // `bounds` is the room the window has for pages, as it is: a page is never laid out at an
+  // empty or tiny size (page-bounds.js; the last usable size is kept for it).
   layout(shownViewId, bounds) {
-    this.placed = { shownViewId, bounds };
+    if (usableArea(bounds)) this.lastGood = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
+    this.placed = { shownViewId, bounds: pageBounds(bounds, this.lastGood) };
     for (const [id, rec] of this.live) this._place(id, rec);
+  }
+
+  // The bounds a view takes now: the last layout's, else the last usable size or the default.
+  pageArea() {
+    return this.placed && this.placed.bounds ? this.placed.bounds : pageBounds(null, this.lastGood);
   }
 
   // One view where the last layout() puts it: hidden views keep the same size so agents'
@@ -872,7 +910,13 @@ class ViewManager {
   // under the shown page, and only while a live page is shown to cover it.
   _place(id, rec) {
     const p = this.placed;
-    if (!p || !p.bounds) return;
+    if (!p || !p.bounds) {
+      // no layout yet (no host window): a real size, still hidden
+      try {
+        rec.view.setBounds(this.pageArea());
+      } catch {}
+      return;
+    }
     const shown = id === p.shownViewId;
     const covered = !!p.shownViewId && this.live.has(p.shownViewId);
     const held = !shown && !!rec.paintHeld && covered;

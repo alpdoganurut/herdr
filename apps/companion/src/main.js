@@ -699,7 +699,10 @@ class Companion {
       this.win.setWindowButtonVisibility(g.pinned || !!this.barReport.win.shown || !this.activeEntry());
     }
     const e = this.activeEntry();
-    this.views.layout(e ? e.view_id : null, { x: 0, y: top, width: w, height: Math.max(0, h - top) });
+    // the room for pages, as it is (the views never lay a page out smaller than
+    // page-bounds.js allows: a hidden window, a band of height 0); a test run may force one
+    const area = this.testArea ? { x: 0, y: top, width: this.testArea.width, height: this.testArea.height } : { x: 0, y: top, width: w, height: Math.max(0, h - top) };
+    this.views.layout(e ? e.view_id : null, area);
     // the sign-in popups of the shown herdr tab's pages show, the others hide with their tab
     const sg = this.shownGroup();
     this.views.showPopupsOf(sg ? sg.entries.map((x) => x.view_id) : []);
@@ -1368,6 +1371,13 @@ class Companion {
           if (held === null) return errOut('view_not_found', `no view ${r.view_id}`);
           return { ok: true, view_id: String(r.view_id), held };
         }
+        case 'revive': {
+          // a view id: its crashed page loads its address again in a new renderer (herdr's
+          // navigate or reload of a crashed tab; herdr navigates it on from there)
+          const crashed = this.views.revive(String(a || ''));
+          if (crashed === null) return errOut('view_not_found', `no view ${a}`);
+          return { ok: true, view_id: String(a), crashed };
+        }
         case 'close': {
           const hit = this.closeView(a);
           if (!hit) return errOut('view_not_found', `no view ${a}`);
@@ -1473,6 +1483,22 @@ class Companion {
             return [bmp[i + 2], bmp[i + 1], bmp[i], bmp[i + 3]];
           });
           return { size, bounds, visible: rec.view.getVisible(), pixels };
+        }
+        case '__layout': {
+          // {width, height}: the room for pages from now on, as if the window had only that
+          // (null: the window's own again); answers every view's bounds after the layout
+          if (!MANAGED.testHooks) return errOut('unknown_op', 'unknown control op __layout');
+          this.testArea = a && typeof a === 'object' ? { width: Number(a.width) || 0, height: Number(a.height) || 0 } : null;
+          this.layout();
+          return this.views.boundsList();
+        }
+        case '__crash_view': {
+          // {view_id}: the view's renderer crashes (render-process-gone, as an out-of-memory page)
+          if (!MANAGED.testHooks) return errOut('unknown_op', 'unknown control op __crash_view');
+          const wc = this.views.wcOf(a && a.view_id);
+          if (!wc) return errOut('view_not_found', `no view ${a && a.view_id}`);
+          wc.forcefullyCrashRenderer();
+          return { ok: true };
         }
         case '__hang':
           if (!MANAGED.testHooks) return errOut('unknown_op', 'unknown control op __hang');
