@@ -528,6 +528,11 @@ fn serve_connection(
             let response = crate::browser::serve::host_lease(request_id.clone(), method_body);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
+        // Fork (sidecar health): the sidecar restart waits for the new one's hello.
+        Method::BrowserSidecarRestart(_) => {
+            let response = crate::browser::serve::sidecar_restart(request_id.clone());
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
         // Fork (companion launcher): the host's long poll of the clients'
         // placements and its report on one, on the connection thread.
         Method::BrowserPlacements(params) => {

@@ -751,8 +751,11 @@ impl BrowserState {
             "closed" => self.close_tab(&key, now),
             "crashed" => {
                 if let Some(record) = self.tabs.get_mut(&key) {
-                    record.title = format!("(crashed) {}", record.title);
-                    self.bump();
+                    // once, however often it crashes before a new title
+                    if !record.title.starts_with("(crashed) ") {
+                        record.title = format!("(crashed) {}", record.title);
+                        self.bump();
+                    }
                 }
             }
             // Fork (companion browser): an uncaught page error counts like

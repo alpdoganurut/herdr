@@ -37,6 +37,13 @@ use super::companion_app::SidecarProblem;
 #[path = "companion_host.rs"]
 mod companion_host;
 use companion_host::ShowRequest;
+// Fork (sidecar health): the sidecar's watchdog, restart and crashed tabs, a child module
+// like it.
+#[path = "sidecar_health.rs"]
+mod sidecar_health;
+#[cfg(test)]
+pub use sidecar_health::tab_crashed;
+pub use sidecar_health::RESTART_HINT as SIDECAR_RESTART_HINT;
 // Fork (remote browser): the linked browser, a child module like it.
 #[path = "link_hub.rs"]
 mod link_hub;
@@ -75,6 +82,8 @@ struct HostLink {
     playwright: String,
     attached: HashSet<String>,
     missed_pings: u32,
+    /// Fork (sidecar health): CDP pings failed in a row while the browser answered.
+    cdp_failures: u32,
 }
 
 /// The checks and fixes behind `browser.settings` / `browser.fix`.
@@ -172,6 +181,17 @@ struct Inner {
     /// Fork (page API): page openers' identities (runtime; the boot id is
     /// new with each server process).
     openers: Mutex<super::agent_ops::Openers>,
+    /// Fork (sidecar health): tabs whose page crashed (why, and the exit code when the
+    /// companion said); their ops answer tab_crashed until a revive or a close.
+    crashed_tabs: Mutex<HashMap<TabKey, String>>,
+    /// Fork (sidecar health): tabs a navigate or reload just revived (a late crash report of
+    /// theirs marks nothing).
+    revived_tabs: Mutex<HashMap<TabKey, Instant>>,
+    /// Fork (sidecar health): the last automatic sidecar restart (the watchdog's cooldown).
+    watchdog_restart_at: Mutex<Option<Instant>>,
+    /// Tests: what a browser's `/json/version` answers (`None`: the real probe).
+    #[cfg(test)]
+    devtools_probe_for_test: Mutex<Option<bool>>,
 }
 
 /// The new tab page's snapshot goes out at most this often.
@@ -352,6 +372,11 @@ impl BrowserHub {
                 openers: Mutex::new(super::agent_ops::Openers::new(super::session::random_hex(
                     16,
                 ))),
+                crashed_tabs: Mutex::new(HashMap::new()),
+                revived_tabs: Mutex::new(HashMap::new()),
+                watchdog_restart_at: Mutex::new(None),
+                #[cfg(test)]
+                devtools_probe_for_test: Mutex::new(None),
             }),
         }
     }
@@ -442,6 +467,7 @@ impl BrowserHub {
             playwright: "fake".into(),
             attached: HashSet::new(),
             missed_pings: 0,
+            cdp_failures: 0,
         });
         self.inner
             .state
@@ -3041,8 +3067,9 @@ impl BrowserHub {
                     return Err(BrowserError::new(
                         "attach_blocked",
                         format!(
-                            "the browser did not accept the attach within {} s (twice): {clause}. Your tabs are safe and herdr did not restart the browser; a restart would restore the same tabs, so do not stop it for this",
-                            ATTACH_TIMEOUT.as_secs()
+                            "the browser did not accept the attach within {} s (twice): {clause}. Your tabs are safe and herdr did not restart the browser; a restart would restore the same tabs, so do not stop it for this. If it keeps happening, {}",
+                            ATTACH_TIMEOUT.as_secs(),
+                            sidecar_health::RESTART_HINT
                         ),
                     ));
                 }
@@ -3324,6 +3351,7 @@ impl BrowserHub {
             playwright: String::new(),
             attached: HashSet::new(),
             missed_pings: 0,
+            cdp_failures: 0,
         });
         self.spawn_reader(generation, spawned.reader);
         drop(_guard);
@@ -3415,6 +3443,13 @@ impl BrowserHub {
             HostEvent::Tab(tab) if tab.kind == "console_error" || tab.kind == "page_error")
             && !matches!(&event, HostEvent::Log { .. } | HostEvent::Unknown);
         match event {
+            HostEvent::Tab(tab) if tab.kind == "crashed" && is_companion(&tab.profile) => {
+                // Fork (sidecar health): the sidecar sees a companion page crash first and
+                // only marks it; the companion's own report (why, the exit code) is the one
+                // the ledger and the agent hear
+                self.note_tab_crashed(TabKey::new(&tab.profile, &tab.target), None);
+                return;
+            }
             HostEvent::Tab(tab) => {
                 let mut state = self.inner.state.lock().unwrap();
                 state.apply_tab_event(&tab, now);
@@ -3425,6 +3460,17 @@ impl BrowserHub {
                     "page_error" | "console_error" | "load_failed" | "crashed"
                 ) {
                     self.queue_page_error(&state, &tab, now);
+                }
+                // Fork (sidecar health): its later ops answer tab_crashed until it is revived
+                match tab.kind.as_str() {
+                    "crashed" => self.note_tab_crashed(
+                        TabKey::new(&tab.profile, &tab.target),
+                        tab.text.as_deref(),
+                    ),
+                    "closed" => {
+                        self.forget_tab_crash(&TabKey::new(&tab.profile, &tab.target), false)
+                    }
+                    _ => {}
                 }
                 if tab.kind == "load_failed" {
                     let key = TabKey::new(&tab.profile, &tab.target);
@@ -3605,6 +3651,33 @@ impl BrowserHub {
         op: &str,
         profile: Option<&str>,
         target: Option<&str>,
+        mut args: Value,
+        deadline: Duration,
+    ) -> Result<HostReply, BrowserError> {
+        // Fork (sidecar health): a crashed tab answers at once; navigate / reload revive it
+        let revives = self.crash_gate(op, profile, target, &mut args)?;
+        let reply = self.request_inner(op, profile, target, args, deadline);
+        if let (Some(profile), Some(target)) = (profile, target) {
+            let key = TabKey::new(profile, target);
+            match &reply {
+                Ok(_) if revives => self.forget_tab_crash(&key, true),
+                // the sidecar saw the crash first (the companion's report with why and the
+                // exit code comes in its next batch): later ops answer here, with it once known
+                Err(err) if err.code == "tab_crashed" => {
+                    self.note_tab_crashed(key.clone(), None);
+                    return Err(self.crashed_error(&key));
+                }
+                _ => {}
+            }
+        }
+        reply
+    }
+
+    fn request_inner(
+        &self,
+        op: &str,
+        profile: Option<&str>,
+        target: Option<&str>,
         args: Value,
         deadline: Duration,
     ) -> Result<HostReply, BrowserError> {
@@ -3701,31 +3774,10 @@ impl BrowserHub {
             self.check_profile_alive(&name, None);
         }
         self.expire_host_lease(Instant::now());
-        let has_host = self.inner.host.lock().unwrap().is_some();
-        if has_host && !self.inner.test_mode.load(Ordering::Relaxed) {
-            match self.request("ping", None, None, Value::Null, PING_TIMEOUT) {
-                Ok(_) => {
-                    if let Some(link) = self.inner.host.lock().unwrap().as_mut() {
-                        link.missed_pings = 0;
-                    }
-                }
-                Err(err) if err.code == "browser_timeout" => {
-                    let wedged = {
-                        let mut host = self.inner.host.lock().unwrap();
-                        match host.as_mut() {
-                            Some(link) => {
-                                link.missed_pings += 1;
-                                (link.missed_pings >= PING_MISSES).then_some(link.generation)
-                            }
-                            None => None,
-                        }
-                    };
-                    if let Some(generation) = wedged {
-                        self.drop_host(generation, Some("sidecar missed two pings; killed".into()));
-                    }
-                }
-                Err(_) => {}
-            }
+        // the stdio ping, then one DevTools round trip per attached profile (sidecar_health);
+        // test hubs call it themselves
+        if !self.inner.test_mode.load(Ordering::Relaxed) {
+            self.check_sidecar_health();
         }
         self.inner.state.lock().unwrap().prune(unix_now());
         self.flush();

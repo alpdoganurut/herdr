@@ -1914,3 +1914,34 @@ export async function reloadKeepingState(page, { log = () => {}, settleMs = 1500
     return { report: null, ours: left && !(await reset()) };
   }
 }
+
+// ---------------------------------------------------------------------------
+// Fork (sidecar health): the loopback DevTools websocket without permessage-deflate.
+// Playwright's ws client offers the extension and Chromium accepts it, so every CDP message
+// went through zlib on libuv's thread pool: a stalled inflate stopped the sidecar reading the
+// socket for good (process and stdio alive, 0% CPU) while the companion's DevTools buffered
+// 256 MB for it. Compression buys nothing on loopback. ws builds its handshake with
+// `http.request(options)`, looked up at call time: this wraps it for the sidecar's process and
+// drops the offer from an upgrade to 127.0.0.1 / localhost only (no node_modules patch; a ws
+// that builds it differently passes through untouched, and herdr's watchdog still restarts a
+// sidecar that stops reading). `onRx(port)` hears every receive on such a socket.
+export function hookLoopbackUpgrades(httpModule, onRx = () => {}) {
+  const plain = httpModule.request;
+  const hooked = function loopbackRequest(...args) {
+    const opts = args[0];
+    const loopback = opts && typeof opts === 'object' && !(opts instanceof URL) && ['127.0.0.1', 'localhost'].includes(String(opts.hostname || opts.host || ''));
+    const headers = loopback && opts.headers && typeof opts.headers === 'object' ? opts.headers : null;
+    const upgrade = headers && Object.keys(headers).some((k) => k.toLowerCase() === 'upgrade' && /^websocket$/i.test(String(headers[k])));
+    if (!upgrade) return plain.apply(this, args);
+    for (const k of Object.keys(headers)) if (k.toLowerCase() === 'sec-websocket-extensions') delete headers[k];
+    const port = Number(opts.port) || 0;
+    const req = plain.apply(this, args);
+    req.once('upgrade', (_res, socket) => {
+      onRx(port);
+      socket.on('data', () => onRx(port));
+    });
+    return req;
+  };
+  httpModule.request = hooked;
+  return () => { if (httpModule.request === hooked) httpModule.request = plain; };
+}

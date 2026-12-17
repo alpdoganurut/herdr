@@ -54,6 +54,8 @@ Act (refs from browser snapshot; a password field is refused, ask the user):
 
   status [--json]   log [-n 50] [--pane ID] [--tab T] [--json]   start|stop [--profile P] [--all]
   companion status|start|stop|restart|focus|log   the companion browser herdr runs (it starts on the first open)
+  sidecar restart [--json]   restart herdr's browser driver (the Playwright sidecar) when the browser stops answering
+        agents (attach_blocked); the browsers and their tabs stay, the next call attaches again
   profile list | create [--temp] NAME | delete NAME
   setup [--companion [--yes]] [--claude] [--codex] [--no-mcp] [--node PATH]   doctor   mcp
   wrap <codex|claude> -- ARGS…   alias of `herdr agent wrap` ([agents] wrap; setup --shell hooks plain codex/claude)
@@ -90,6 +92,7 @@ pub(super) fn run_browser_command(args: &[String]) -> std::io::Result<i32> {
         "start" => start_stop(rest, true),
         "stop" => start_stop(rest, false),
         "companion" => browser_companion::run(rest),
+        "sidecar" => sidecar(rest),
         "profile" => profile(rest),
         _ => run_op(verb, rest),
     }
@@ -997,6 +1000,42 @@ fn start_stop(args: &[String], start: bool) -> std::io::Result<i32> {
     Ok(0)
 }
 
+/// Fork (sidecar health): `herdr browser sidecar restart [--json]`.
+fn sidecar(args: &[String]) -> std::io::Result<i32> {
+    let usage = "usage: herdr browser sidecar restart [--json]";
+    match args.first().map(String::as_str) {
+        Some("restart") => {}
+        Some("help" | "--help" | "-h") => {
+            println!("{usage}");
+            return Ok(0);
+        }
+        _ => {
+            eprintln!("{usage}");
+            return Ok(2);
+        }
+    }
+    let json = args[1..].iter().any(|a| a == "--json");
+    if let Some(other) = args[1..].iter().find(|a| *a != "--json") {
+        eprintln!("unexpected argument {other:?}\n{usage}");
+        return Ok(2);
+    }
+    let response = super::send_request(&Request {
+        id: "cli:browser:sidecar:restart".into(),
+        method: Method::BrowserSidecarRestart(EmptyParams::default()),
+    })?;
+    if response.get("error").is_some() || json {
+        return super::print_response(&response);
+    }
+    let host = &response["result"]["browser"]["host"];
+    match host["pid"].as_u64() {
+        Some(pid) => {
+            println!("browser sidecar restarted (pid {pid}); the next browser call attaches again")
+        }
+        None => println!("browser sidecar restarted; the next browser call attaches again"),
+    }
+    Ok(0)
+}
+
 fn profile(args: &[String]) -> std::io::Result<i32> {
     let usage = "usage: herdr browser profile list [--json] | create [--temp] NAME | delete NAME";
     match args.first().map(String::as_str) {
@@ -1511,6 +1550,11 @@ fn doctor(args: &[String]) -> std::io::Result<i32> {
                 live.host.state,
                 live.profiles.len(),
                 crate::integration::browser_assets::COMPANION_VERSION
+            );
+            // Fork (sidecar health): the one fix for a driver that stopped answering
+            println!(
+                "info sidecar: agents get attach_blocked or browser calls time out while the browser answers? {}",
+                crate::browser::hub::SIDECAR_RESTART_HINT
             );
             for profile in &live.profiles {
                 if let Some(companion) = profile.companion.as_deref() {

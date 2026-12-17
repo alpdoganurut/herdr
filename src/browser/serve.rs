@@ -88,6 +88,21 @@ pub fn host_lease(request_id: String, method: Method) -> String {
     }
 }
 
+/// Fork (sidecar health): `browser.sidecar_restart` on the connection lane (it waits for the
+/// new sidecar's hello): the browser state after it.
+pub fn sidecar_restart(request_id: String) -> String {
+    let hub = super::hub();
+    match hub.sidecar_restart_now() {
+        Ok(()) => encode_success(
+            request_id,
+            ResponseResult::BrowserGet {
+                browser: hub.get(None),
+            },
+        ),
+        Err(err) => encode_error(request_id, err.code(), err.message()),
+    }
+}
+
 /// Fork (companion launcher): `browser.placements` on the connection lane:
 /// the live companion's long poll of every client's placement (blocks this
 /// connection's thread only, at most `wait_ms` ≤ 25 s, never past the

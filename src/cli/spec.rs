@@ -674,6 +674,12 @@ fn browser_command() -> Command {
                 .subcommand(Command::new("focus").about("Bring its window up (from a plain terminal: with the keyboard)").arg(json_flag()))
                 .subcommand(Command::new("log").about("Its log").arg(option("lines", "N"))),
         )
+        // Fork (sidecar health): restart herdr's browser driver.
+        .subcommand(
+            Command::new("sidecar")
+                .about("herdr's browser driver (the Playwright sidecar)")
+                .subcommand(Command::new("restart").about("Restart it now (the browsers and their tabs stay; the next call attaches again)").arg(json_flag())),
+        )
         .subcommand(
             Command::new("profile")
                 .about("List, create or delete browser profiles")
@@ -1536,6 +1542,8 @@ mod tests {
         for verb in ["status", "start", "stop", "restart", "focus", "log"] {
             command_path(&cmd, &["browser", "companion", verb]);
         }
+        // Fork (sidecar health)
+        command_path(&cmd, &["browser", "sidecar", "restart"]);
         assert!(has_option(
             command_path(&cmd, &["browser", "setup"]),
             "companion"

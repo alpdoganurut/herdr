@@ -268,6 +268,11 @@ pub fn process_exists(_pid: u32) -> bool {
     false
 }
 
+/// Fork (sidecar health): no stuck-process diagnostics on this platform.
+pub(crate) fn process_diagnostic_commands(_pid: u32) -> Vec<super::DiagnosticCommand> {
+    Vec::new()
+}
+
 /// Unsupported platform stub.
 pub fn write_clipboard(_bytes: &[u8]) -> bool {
     false

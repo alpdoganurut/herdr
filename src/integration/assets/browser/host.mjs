@@ -13,10 +13,13 @@ import { chromium } from 'playwright-core';
 import { createRequire } from 'node:module';
 import readline from 'node:readline';
 import fs from 'node:fs';
+import http from 'node:http';
 import { EXTRACT_SOURCE, LINKS_SOURCE } from './extract.mjs';
 import { Overlay, Companion, NUDGE_URL, dismissPanes, CaptureLane, laneShot, shotParams, firstShot, cleanCapture, clearClipEmulation, PaintHolds, SELECT_BUDGET_MS, describe, probePages, ControlPage, ViewWatches, viewRefs, cssRefs, reloadKeepingState, refsInside, isFurnitureUrl, VIEW_MARKER, CompanionDialog, reconcileDialogs, pruneAnswered, DIALOG_BINDING } from './activity.mjs';
 // Fork (remote browser), used only by a profile attached with `remote: true`
 import { InputLane, releaseModifiers, isRemoteTabUrl, remoteRefusal, isRemoteFile } from './activity.mjs';
+// Fork (sidecar health)
+import { hookLoopbackUpgrades } from './activity.mjs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import nodePath from 'node:path';
 // the act's change probe and timeout message (on a line of their own)
@@ -39,6 +42,29 @@ const HTML_CAP = 200 * 1024;
 const SCREENSHOT_STALL_MS = 5000;
 /** The largest picture that goes back in an answer (a remote profile's screenshots). */
 const REMOTE_SHOT_MAX = 32 * 1024 * 1024;
+
+// Fork (sidecar health): bounds of the calls that used to wait forever. A CDP call that never
+// answers held the profile's serial chain (every later open / show behind it) for good.
+const CDP_CALL_MS = 5000;
+/** A browser connection's close (it only disconnects; a wedged socket never confirms it). */
+const CLOSE_MS = 2000;
+/** cdp_ping's default budget per profile. */
+const CDP_PING_MS = 2000;
+
+// Fork (sidecar health): the loopback DevTools websocket without permessage-deflate, and its
+// last receive per port (`ping` answers it as cdp_last_rx); see hookLoopbackUpgrades.
+const cdpRx = new Map(); // port -> ms of the last bytes read on a DevTools socket to it
+hookLoopbackUpgrades(http, (port) => cdpRx.set(port, Date.now()));
+/** Per attached profile: ms since its DevTools socket last received anything (null: never). */
+function cdpLastRx() {
+  const out = {};
+  for (const profile of profiles.values()) {
+    if (!profile.browser || !profile.port) continue;
+    const at = cdpRx.get(Number(profile.port));
+    out[profile.name] = at ? Date.now() - at : null;
+  }
+  return out;
+}
 
 const profiles = new Map(); // name -> Profile
 // Fork (companion browser): file watches of HTML views (`show`, `watch`).
@@ -92,6 +118,14 @@ class PageState {
     this.dialog = null;
     this.inflight = 0;
     this.closed = false;
+    // Fork (sidecar health): the renderer crashed (Playwright's page is dead for good: every
+    // later op would wait out its deadline); ops fail at once with tab_crashed, an op running
+    // then is cut, navigate / reload revive it (revive)
+    this.crashed = null;
+    this.crashSignal = new Promise((_, reject) => { this.crashNow = reject; });
+    this.crashSignal.catch(() => {});
+    // replaced by a fresh connection to the same target (a revive's re-attach): its events go
+    this.retired = false;
     this.paneKey = null; // the agent pane whose directive last touched this page
     this.overlay = new Overlay(this);
     this.overlay.log = (text) => log('debug', text);
@@ -134,10 +168,15 @@ class Profile {
     this.dialogSeq = 0;
     this.dialogs = new Map();
     this.dialogsAnswered = new Set();
+    // Fork (sidecar health): what the companion attach was given (a revive attaches again)
+    this.nonce = '';
+    this.pinDashboard = undefined;
   }
   // One at a time per profile (tab creation and its extension-tab adoption must not interleave).
-  serial(fn) {
-    const run = this.chain.then(fn, fn);
+  // Bounded inside the chain: a step that never ends no longer holds every later one.
+  serial(fn, ms = 30000) {
+    const step = () => withTimeout(Promise.resolve().then(fn), ms, 'browser_timeout', `a tab operation did not finish within ${ms} ms`);
+    const run = this.chain.then(step, step);
     this.chain = run.catch(() => {});
     return run;
   }
@@ -148,9 +187,16 @@ class Profile {
 
 async function targetIdOf(profile, page) {
   // the page's own context (a companion's views may live in several)
-  const session = await (page.context ? page.context() : profile.ctx).newCDPSession(page);
+  const opened = (page.context ? page.context() : profile.ctx).newCDPSession(page);
+  let session;
   try {
-    const { targetInfo } = await session.send('Target.getTargetInfo');
+    session = await withTimeout(opened, CDP_CALL_MS, 'browser_timeout', 'the page did not answer DevTools');
+  } catch (err) {
+    opened.then((late) => late.detach().catch(() => {}), () => {});
+    throw err;
+  }
+  try {
+    const { targetInfo } = await withTimeout(session.send('Target.getTargetInfo'), CDP_CALL_MS, 'browser_timeout', 'the page did not answer DevTools');
     return { targetId: targetInfo.targetId, session };
   } catch (err) {
     await session.detach().catch(() => {});
@@ -170,7 +216,7 @@ async function track(profile, page, initiator) {
     state.session = session;
     if (profile.kind === 'companion') syncCompanionDialogs(profile); // one it pushed before the page was tracked
     // Page events are per session: without Page.enable on ours, javascriptDialogClosed never arrives.
-    await session.send('Page.enable').catch(() => {});
+    await withTimeout(session.send('Page.enable'), CDP_CALL_MS, 'x', 'x').catch(() => {});
     session.on('Page.javascriptDialogClosed', () => {
       if (state.dialog) {
         state.dialog = null;
@@ -219,15 +265,24 @@ async function track(profile, page, initiator) {
     });
     page.on('close', () => {
       state.closed = true;
+      state.overlay.dispose();
+      profile.pending.delete(page);
+      // a page of a connection a revive replaced: the tab lives on under the new one
+      if (state.retired) return;
       watches.disarm(targetId);
       if (profile.control) profile.control.forget(targetId);
-      state.overlay.dispose();
       profile.companion.forget(targetId);
-      profile.pages.delete(targetId);
-      profile.pending.delete(page);
+      if (profile.pages.get(targetId) === state) profile.pages.delete(targetId);
       event('tab', { profile: profile.name, target: targetId, kind: 'closed' });
     });
-    page.on('crash', () => { if (profile.kind !== 'companion') event('tab', { profile: profile.name, target: targetId, kind: 'crashed' }); });
+    page.on('crash', () => {
+      if (state.retired) return;
+      state.crashed = { at: Date.now() };
+      state.crashNow(new OpError('tab_crashed', crashedText()));
+      // herdr marks the tab at once; a companion's own report (with the reason and exit code)
+      // is the one its ledger and agents hear
+      event('tab', { profile: profile.name, target: targetId, kind: 'crashed' });
+    });
     page.on('response', (res) => {
       if (!res.request().isNavigationRequest() || res.frame() !== page.mainFrame()) return;
       state.lastStatus = res.status();
@@ -261,6 +316,7 @@ async function attach(profile, port, deadlineMs, pinDashboard) {
     return { ...await tabs(profile), companion: profile.companion.info() };
   }
   profile.port = port;
+  profile.pinDashboard = pinDashboard;
   const t0 = Date.now();
   const stamp = () => `attach ${profile.name}:${port}`;
   // Restored tabs Chrome never loaded hang the connect (Playwright awaits
@@ -340,6 +396,8 @@ function wireContext(profile, ctx) {
 }
 function wireBrowser(profile, browser) {
   browser.on('disconnected', () => {
+    // a connection a revive (or a re-attach) replaced: the profile lives on under the new one
+    if (browser.herdrRetired || (profile.browser && profile.browser !== browser)) return;
     profile.browser = null;
     profile.ctx = null;
     profile.companion.close();
@@ -368,9 +426,10 @@ async function attachCompanion(profile, port, deadlineMs, nonce, remote = false)
     await profile.control.verify(nonce);
     return Object.assign(await tabs(profile), { companion: { state: 'host', detail: profile.hostDetail } });
   }
-  if (profile.browser) { await profile.browser.close().catch(() => {}); profile.browser = null; }
+  if (profile.browser) { await closeBounded(retire(profile)); }
   profile.port = port;
   profile.remote = remote;
+  profile.nonce = nonce;
   const t0 = Date.now();
   let browser;
   try {
@@ -380,7 +439,7 @@ async function attachCompanion(profile, port, deadlineMs, nonce, remote = false)
     fail(/Timeout/i.test(message) ? 'attach_timeout' : 'host_unreachable', `the companion did not accept the CDP connection: ${message}`);
   }
   const ctx = browser.contexts()[0];
-  if (!ctx) { await browser.close().catch(() => {}); fail('browser_start_failed', 'the companion has no browser context'); }
+  if (!ctx) { await closeBounded(browser); fail('browser_start_failed', 'the companion has no browser context'); }
   profile.browser = browser;
   profile.ctx = ctx;
   profile.control = new ControlPage({ pages: () => allPages(profile), evaluate: (page, fn, arg) => page.evaluate(fn, arg) });
@@ -388,7 +447,7 @@ async function attachCompanion(profile, port, deadlineMs, nonce, remote = false)
     await profile.control.verify(nonce);
   } catch (err) {
     profile.browser = null; profile.ctx = null; profile.control = null;
-    await browser.close().catch(() => {});
+    await closeBounded(browser);
     fail(err.code || 'host_verify_failed', err.message);
   }
   for (const context of browser.contexts()) wireContext(profile, context);
@@ -399,6 +458,52 @@ async function attachCompanion(profile, port, deadlineMs, nonce, remote = false)
   log('debug', `attach ${profile.name}:${port} (companion) in ${Date.now() - t0} ms`);
   event('browser', { profile: profile.name, kind: 'attached', detail: browser.version() });
   return Object.assign(await tabs(profile), { companion: { state: 'host', detail: profile.hostDetail } });
+}
+
+/** Fork (sidecar health): a browser connection's close, bounded (it only disconnects; a wedged
+ *  socket never confirms it). */
+async function closeBounded(browser) {
+  if (!browser) return;
+  await withTimeout(Promise.resolve().then(() => browser.close()), CLOSE_MS, 'x', 'x').catch(() => {});
+}
+/** Takes the profile's connection away quietly: its pages and its disconnect tell herdr
+ *  nothing (a revive's or a re-attach's fresh connection carries the same tabs on). */
+function retire(profile) {
+  const browser = profile.browser;
+  if (browser) browser.herdrRetired = true;
+  for (const state of profile.pages.values()) state.retired = true;
+  profile.browser = null;
+  profile.ctx = null;
+  profile.pages.clear();
+  profile.pending.clear();
+  return browser;
+}
+const crashedText = (detail) => `this tab's page crashed${detail ? ` (${detail})` : ''}; reload it (browser navigate to its address, or browser history reload) or close it`;
+/** Ops that still answer on a crashed tab: its buffers, closing it, and what revives it. */
+const CRASH_SAFE_OPS = new Set(['close', 'console', 'network', 'unwatch', 'navigate', 'history']);
+
+/** A crashed tab loads again: the renderer comes back (the companion's view loads its address
+ *  again; a Chromium tab through the sidecar's own DevTools session, which a crash does not
+ *  mark dead), then the profile is attached again quietly (Playwright's page of a crashed
+ *  target never answers again), and the fresh state of the same target is answered. */
+async function revive(profile, state, deadlineAt) {
+  const left = () => Math.max(500, deadlineAt - Date.now());
+  log('info', `revive ${profile.name}:${state.target}`);
+  let restarted = false;
+  if (profile.kind === 'companion' && profile.control) {
+    const view = await withTimeout(profile.control.viewOf(state.target), Math.min(3000, left()), 'browser_timeout', 'the companion did not answer').catch(() => null);
+    if (view) restarted = await withTimeout(profile.control.call('revive', view), Math.min(3000, left()), 'browser_timeout', 'the companion did not answer').then(() => true).catch((err) => { log('debug', `revive: companion: ${err.message}`); return false; });
+  }
+  if (!restarted && state.session) {
+    await withTimeout(state.session.send('Page.reload', {}), Math.min(CDP_CALL_MS, left()), 'browser_timeout', 'the tab did not reload').catch((err) => fail('tab_crashed', crashedText(`it did not load again: ${String(err.message).split('\n')[0]}`)));
+  }
+  const browser = retire(profile);
+  await closeBounded(browser);
+  if (profile.kind === 'companion') await attachCompanion(profile, profile.port, left(), profile.nonce, profile.remote);
+  else await attach(profile, profile.port, left(), profile.pinDashboard);
+  const fresh = await waitTracked(profile, state.target, Date.now() + Math.min(5000, left()));
+  if (fresh.crashed) fail('tab_crashed', crashedText('it crashed again'));
+  return fresh;
 }
 
 /** Fork (companion dialogs): pages' alert / confirm / prompt live in the
@@ -691,13 +796,14 @@ async function controlCall(profile, fn, target) {
 }
 
 async function createTarget(profile, url, background) {
-  const session = await profile.browser.newBrowserCDPSession();
+  const session = await withTimeout(profile.browser.newBrowserCDPSession(), CDP_CALL_MS, 'browser_timeout', 'the browser did not answer DevTools');
+  const send = (params) => withTimeout(session.send('Target.createTarget', params), CDP_CALL_MS, 'browser_timeout', 'the browser did not create the tab in time');
   try {
     try {
-      return (await session.send('Target.createTarget', { url, background })).targetId;
+      return (await send({ url, background })).targetId;
     } catch (err) {
       if (/window/i.test(err.message)) {
-        return (await session.send('Target.createTarget', { url, background, newWindow: true })).targetId;
+        return (await send({ url, background, newWindow: true })).targetId;
       }
       throw err;
     }
@@ -710,7 +816,8 @@ const ops = {
   async hello() {
     return { host_protocol: HOST_PROTOCOL, playwright_version: PLAYWRIGHT_VERSION, node_version: process.version };
   },
-  async ping() { return {}; },
+  // `cdp_last_rx`: per attached profile, ms since its DevTools socket last received anything
+  async ping() { return { cdp_last_rx: cdpLastRx() }; },
 
   async attach({ profile: name, args, deadline_ms }) {
     let profile = profiles.get(name);
@@ -722,7 +829,7 @@ const ops = {
     const profile = profiles.get(name);
     if (profile) for (const target of profile.pages.keys()) watches.disarm(target);
     profiles.delete(name); // first: its close is no `disconnected` event
-    if (profile && profile.browser) await profile.browser.close().catch(() => {});
+    if (profile && profile.browser) await closeBounded(profile.browser);
     return {};
   },
   async close_browser({ profile: name }) {
@@ -759,7 +866,7 @@ const ops = {
         await withTimeout(profile.companion.adoptNew(id), 1500, 'x', 'x').catch((err) => log('debug', `companion adopt: ${err.message}`));
       }
       return id;
-    });
+    }, deadline_ms);
     const state = await waitTracked(profile, targetId, Date.now() + Math.min(deadline_ms, 10000));
     state.inflight++;
     try {
@@ -785,12 +892,16 @@ const ops = {
   },
 
   async navigate({ profile: name, target, args, deadline_ms }) {
-    const state = needPage(needProfile(name), target);
+    const profile = needProfile(name);
+    let state = needPage(profile, target);
+    const deadlineAt = Date.now() + deadline_ms;
+    // a crashed tab (seen here, or by herdr through the companion) loads again first
+    if (state.crashed || args.crashed) state = await revive(profile, state, deadlineAt);
     await guardDialog(state);
     state.inflight++;
     let response = null;
     try {
-      response = await state.page.goto(args.url, { waitUntil: waitUntilOf(args.wait), timeout: Math.max(1000, deadline_ms - 500) })
+      response = await state.page.goto(args.url, { waitUntil: waitUntilOf(args.wait), timeout: Math.max(1000, deadlineAt - Date.now() - 500) })
         .catch((err) => { throw new OpError(/Timeout/i.test(err.message) ? 'browser_timeout' : 'navigation_failed', err.message.split('\n')[0] + ' (page partially loaded; try browser read)'); });
       await settle(state, args.wait);
     } finally { state.inflight--; }
@@ -799,7 +910,17 @@ const ops = {
   },
 
   async history({ profile: name, target, args, deadline_ms }) {
-    const state = needPage(needProfile(name), target);
+    const profile = needProfile(name);
+    let state = needPage(profile, target);
+    const deadlineAt = Date.now() + deadline_ms;
+    if (state.crashed || args.crashed) {
+      // a crashed tab: only a reload brings it back (its history needs a live page)
+      if (args.action !== 'reload') fail('tab_crashed', crashedText());
+      state = await revive(profile, state, deadlineAt);
+      await state.page.waitForLoadState('domcontentloaded', { timeout: Math.max(1000, deadlineAt - Date.now() - 500) }).catch(() => {});
+      await settle(state, null);
+      return { result: { moved: true, revived: true }, page: await pageInfo(state) };
+    }
     await guardDialog(state);
     state.inflight++;
     let response = null;
@@ -1008,7 +1129,7 @@ const ops = {
       // region as the file: the element's box, the document or the viewport.
       const scale = maxPx / longEdge;
       if (Date.now() >= deadlineAt) fail('browser_timeout', 'the screenshot ran out of time before its inline copy');
-      const metrics = await state.session.send('Page.getLayoutMetrics');
+      const metrics = await withTimeout(state.session.send('Page.getLayoutMetrics'), Math.min(CDP_CALL_MS, left()), 'tab_not_rendered', 'the tab did not answer for the inline copy; try again');
       const vis = metrics.cssVisualViewport || metrics.visualViewport;
       const content = metrics.cssContentSize || metrics.contentSize;
       let clip;
@@ -1353,12 +1474,12 @@ const ops = {
     let viewId = null;
     let targetId;
     if (profile.kind === 'companion') {
-      const answer = await profile.serial(() => profile.control.call('show', { tab_id: args.tab_id || null, opened_by: args.opened_by || undefined, file, root: args.root || nodePath.dirname(file), allow_network: allowNetwork, page_api: Boolean(args.page_api) && !allowNetwork, opener: args.page_api && !allowNetwork && args.opener ? String(args.opener) : undefined, focus: Boolean(args.focus), title: args.title || null }));
+      const answer = await profile.serial(() => profile.control.call('show', { tab_id: args.tab_id || null, opened_by: args.opened_by || undefined, file, root: args.root || nodePath.dirname(file), allow_network: allowNetwork, page_api: Boolean(args.page_api) && !allowNetwork, opener: args.page_api && !allowNetwork && args.opener ? String(args.opener) : undefined, focus: Boolean(args.focus), title: args.title || null }), Math.min(deadline_ms, 10000));
       viewId = answer && answer.view_id ? String(answer.view_id) : null;
       targetId = await viewTarget(profile, answer, (u) => u === url || (viewId && u === VIEW_MARKER + viewId), deadlineAt);
       profile.control.remember(targetId, viewId);
     } else {
-      targetId = await profile.serial(() => createTarget(profile, 'about:blank', !args.focus));
+      targetId = await profile.serial(() => createTarget(profile, 'about:blank', !args.focus), Math.min(deadline_ms, 10000));
     }
     const state = await waitTracked(profile, targetId, deadlineAt);
     if (!allowNetwork) await blockNetwork(state).catch((err) => log('debug', `show: network block: ${err.message}`));
@@ -1417,6 +1538,40 @@ const ops = {
   },
 };
 
+// Fork (sidecar health): ops herdr sends only to its own sidecar, never over the remote
+// browser link (not link ops: a helper refuses them as unknown).
+const localOps = {
+  // Fork (sidecar health): one bounded DevTools round trip per attached profile (a fresh
+  // browser session, Browser.getVersion), never behind a profile's serial chain. A sidecar
+  // whose stdio answers but whose DevTools sockets are not read fails it: herdr restarts it.
+  async cdp_ping({ args }) {
+    const budget = Math.min(Math.max(Number(args.budget_ms) || CDP_PING_MS, 100), 10000);
+    const out = {};
+    await Promise.all([...profiles.values()].map(async (profile) => {
+      const browser = profile.browser;
+      if (!browser || !browser.isConnected()) { out[profile.name] = { attached: false }; return; }
+      const t0 = Date.now();
+      let late = false;
+      let session = null;
+      try {
+        await withTimeout((async () => {
+          const opened = await browser.newBrowserCDPSession();
+          if (late) { opened.detach().catch(() => {}); return; }
+          session = opened;
+          await session.send('Browser.getVersion');
+        })(), budget, 'cdp_timeout', `the browser's DevTools connection did not answer within ${budget} ms`);
+        out[profile.name] = { attached: true, ok: true, ms: Date.now() - t0 };
+      } catch (err) {
+        late = true;
+        out[profile.name] = { attached: true, ok: false, ms: Date.now() - t0, code: err.code || 'cdp_error', message: String(err && err.message || err).split('\n')[0].slice(0, 300) };
+      } finally {
+        if (session) session.detach().catch(() => {});
+      }
+    }));
+    return { profiles: out, cdp_last_rx: cdpLastRx() };
+  },
+};
+
 // Fork (remote browser): the ops of a remote profile only (for any other: unknown_op).
 const remoteOps = {
   // A file of the remote machine in a sandboxed view: never a path here, the companion
@@ -1427,7 +1582,7 @@ const remoteOps = {
     const { token, rel } = args;
     if (!isRemoteFile(token, rel)) fail('invalid_request', 'show_remote needs a file token and a relative path');
     const deadlineAt = Date.now() + Math.min(deadline_ms, 10000);
-    const answer = await profile.serial(() => profile.control.call('showRemote', { tab_id: args.tab_id || null, opened_by: args.opened_by || undefined, token, rel, focus: Boolean(args.focus), title: args.title || null }));
+    const answer = await profile.serial(() => profile.control.call('showRemote', { tab_id: args.tab_id || null, opened_by: args.opened_by || undefined, token, rel, focus: Boolean(args.focus), title: args.title || null }), Math.min(deadline_ms, 10000));
     const viewId = answer && answer.view_id ? String(answer.view_id) : null;
     const targetId = await viewTarget(profile, answer, (u) => u.startsWith(`herdr-file://${token}/`) || (viewId && u === VIEW_MARKER + viewId), deadlineAt);
     profile.control.remember(targetId, viewId);
@@ -1489,7 +1644,7 @@ const PASSWORD_SNAPSHOT_JS = `(() => {
 })()`;
 async function passwordSnapshot(state) {
   const contextId = await state.overlay.context();
-  const r = await state.session.send('Runtime.evaluate', { expression: PASSWORD_SNAPSHOT_JS, contextId, returnByValue: false });
+  const r = await withTimeout(state.session.send('Runtime.evaluate', { expression: PASSWORD_SNAPSHOT_JS, contextId, returnByValue: false }), CDP_CALL_MS, 'browser_timeout', 'password snapshot timed out');
   if (r.exceptionDetails || !r.result || !r.result.objectId) throw new Error('password snapshot failed');
   return r.result.objectId;
 }
@@ -1497,7 +1652,7 @@ async function passwordSnapshot(state) {
 // password); returns how many were restored, throws when the check cannot run.
 async function passwordCheck(state, objectId) {
   try {
-    const r = await state.session.send('Runtime.callFunctionOn', {
+    const r = await withTimeout(state.session.send('Runtime.callFunctionOn', {
       objectId,
       functionDeclaration: `function () {
         let restored = 0;
@@ -1510,7 +1665,7 @@ async function passwordCheck(state, objectId) {
         return restored;
       }`,
       returnByValue: true,
-    });
+    }), CDP_CALL_MS, 'browser_timeout', 'password check timed out');
     if (r.exceptionDetails) throw new Error('password check failed');
     return Number(r.result && r.result.value) || 0;
   } finally {
@@ -1546,6 +1701,11 @@ function imageSize(buffer, type) {
 
 // Ops that work on a page: the activity frame pulses while they run and stays, calmer, for the directive's window after.
 const PAGE_OPS = new Set(['navigate', 'history', 'read', 'links', 'screenshot', 'console', 'network', 'wait', 'scroll', 'eval', 'act', 'dialog', 'focus', 'select']);
+function pageOf(name, target) {
+  const profile = profiles.get(name);
+  const state = profile && target ? profile.pages.get(target) : null;
+  return state && !state.closed ? state : null;
+}
 function activityPage(name, target) {
   const profile = profiles.get(name);
   const state = profile && target ? profile.pages.get(target) : null;
@@ -1564,7 +1724,7 @@ function activityEnd(state, activity) {
 
 async function handle(req) {
   const remote = remoteProfile(req.profile);
-  const op = ops[req.op] || (remote && remoteOps[req.op]);
+  const op = ops[req.op] || localOps[req.op] || (remote && remoteOps[req.op]);
   if (!op) return send({ id: req.id, ok: false, error: { code: 'unknown_op', message: `unknown op ${req.op}; run herdr browser setup` } });
   const deadline = Number(req.deadline_ms || 30000);
   const activity = req.activity && typeof req.activity === 'object' ? req.activity : null;
@@ -1572,6 +1732,10 @@ async function handle(req) {
     if (remote) remoteCheck(remote, req); // once more: the page may have moved while the overlay went up
     return op({ profile: req.profile, target: req.target, args: req.args || {}, deadline_ms: ms, activity });
   };
+  // Fork (sidecar health): a crashed tab answers at once (its page is dead for good); an op
+  // running when it crashes is cut then
+  const crashWatch = req.target && !CRASH_SAFE_OPS.has(req.op) ? pageOf(req.profile, req.target) : null;
+  if (crashWatch && crashWatch.crashed) return send({ id: req.id, ok: false, error: { code: 'tab_crashed', message: crashedText() } });
   let state = activity && PAGE_OPS.has(req.op) ? activityPage(req.profile, req.target) : null;
   // Fork (remote browser): checked before the overlay touches the page; an act takes its place
   // in the page's queue now and starts once its overlay is up
@@ -1588,7 +1752,8 @@ async function handle(req) {
   begun();
   try {
     if (refused) throw refused;
-    const out = await (queued || withTimeout(call(deadline), deadline, 'browser_timeout', `${req.op} exceeded ${deadline} ms`));
+    const run = () => (crashWatch ? Promise.race([call(deadline), crashWatch.crashSignal]) : call(deadline));
+    const out = await (queued || withTimeout(run(), deadline, 'browser_timeout', `${req.op} exceeded ${deadline} ms`));
     if (activity && req.op === 'open' && out && out.result && out.result.target) {
       // The tab an agent just opened: frame up, grouped.
       state = activityPage(req.profile, out.result.target);

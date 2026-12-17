@@ -612,6 +612,30 @@ pub(crate) use unix_common::{
 };
 
 mod client_state;
+
+/// Fork (sidecar health): one command that describes a stuck process (a stack sample, its
+/// open files), as each platform's `process_diagnostic_commands` lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiagnosticCommand {
+    pub label: &'static str,
+    pub program: &'static str,
+    pub args: Vec<String>,
+}
+
+impl DiagnosticCommand {
+    #[cfg_attr(
+        any(windows, not(any(target_os = "linux", target_os = "macos"))),
+        allow(dead_code)
+    )] // no diagnostics on these platforms
+    pub(crate) fn new(label: &'static str, program: &'static str, args: &[&str]) -> Self {
+        Self {
+            label,
+            program,
+            args: args.iter().map(|arg| (*arg).to_string()).collect(),
+        }
+    }
+}
+
 /// Fork (external sources): token files and their random bytes.
 mod secret_files;
 pub(crate) use secret_files::{

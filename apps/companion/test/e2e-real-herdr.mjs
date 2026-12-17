@@ -260,6 +260,43 @@ try {
     check('screenshot of the (hidden-or-shown) view', !s.error && size > 1000, s.error || { bytes: size });
   });
 
+  // a page whose renderer crashed (an out-of-memory page): herdr answers the agent's ops at
+  // once with tab_crashed, naming why and the exit code, instead of waiting out the deadline;
+  // navigate revives it (a new renderer, the sidecar attaches again) and the tab works again
+  await section('a crashed tab fails fast and navigate revives it', async () => {
+    const o = await browser(['open', `${W}/c`], p1);
+    check('the agent opens a page', !o.error, o.error);
+    const view = await waitFor(async () => (await views()).find((x) => x.url.startsWith(`${W}/c`)), 5000);
+    const crash = view && (await within(insp.control().evaluate((id) => globalThis.__herdrCompanion.__crash_view({ view_id: id }), view.view_id), 10000, '__crash_view'));
+    check('its renderer crashes', crash && crash.ok, crash);
+    const t0 = Date.now();
+    const first = await waitFor(async () => {
+      const r = await browser(['read', '--format', 'text'], p1, 20000);
+      return r.error && r.error.code === 'tab_crashed' ? r : null;
+    }, 15000, 500);
+    check('a read answers tab_crashed', first, first);
+    // the companion's report (why, the exit code) reaches herdr in its next batch
+    const failed = await waitFor(async () => {
+      const r = await browser(['read', '--format', 'text'], p1, 20000);
+      return r.error && r.error.code === 'tab_crashed' && /\(exit code -?\d+\)/.test(r.error.message) ? r : null;
+    }, 15000, 500);
+    check('… naming why and the exit code', failed && /reload it .* or close it/.test(failed.error.message), (failed || first) && (failed || first).error.message);
+    const t1 = Date.now();
+    const again = await browser(['screenshot', '--out', path.join(T, 'crashed.png')], p1, 20000);
+    check('… at once, not at the deadline', again.error && again.error.code === 'tab_crashed' && Date.now() - t1 < 5000, { ms: Date.now() - t1, error: again.error, waited: t1 - t0 });
+    const nav = await browser(['navigate', `${W}/d`], p1, 60000);
+    check('navigate revives it', !nav.error && /page d/.test(text(nav)), nav.error || text(nav).slice(0, 160));
+    const r = await browser(['read', '--format', 'text'], p1);
+    check('the tab is read again', !r.error && /D/.test(text(r)), r.error || text(r).slice(0, 160));
+    const same = await waitFor(async () => (await views()).find((x) => x.view_id === view.view_id && x.url.startsWith(`${W}/d`)), 5000);
+    check('in the same companion view', same, same);
+    // the sections after this one drive the first page again
+    const closed = await browser(['close'], p1);
+    check('the revived tab closes', !closed.error, closed.error);
+    const back = await browser(['use', 't1'], p1);
+    check('the agent is back on its first page', !back.error, back.error);
+  });
+
   // a page's sign-in popup (window.open with features) is a child window of the companion's,
   // not a companion tab: herdr's browser tools keep working while it is open, list it as a tab
   // "opened by you" (any page target of the companion) until it closes, and the agent's

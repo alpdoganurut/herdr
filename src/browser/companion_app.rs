@@ -59,6 +59,9 @@ pub const REGISTER_WAIT: Duration = Duration::from_secs(45);
 pub const REGISTER_DEADLINE: Duration = Duration::from_secs(60);
 /// A managed lease gone this long while its process lives: stopped (a crash).
 pub const LEASE_LOST_LIMIT: Duration = Duration::from_secs(30);
+/// Fork (sidecar health): how often one process's registration deadline counts again
+/// because herdr restarted its own stuck sidecar (`hold_for_sidecar`).
+pub const SIDECAR_HOLDS: u32 = 2;
 /// An adopted companion gets this long to re-register before the rule above runs.
 pub const ADOPT_GRACE: Duration = Duration::from_secs(15);
 /// The stop: the control page's quit, then the wait for the exit, SIGTERM, SIGKILL.
@@ -367,6 +370,9 @@ pub struct Core {
     /// The last driver pass that saw a browser repair in flight: the
     /// register deadline counts from it (`hold`).
     held_at: Option<Instant>,
+    /// Fork (sidecar health): the register deadline restarted for a sidecar restart (this
+    /// process).
+    sidecar_holds: u32,
     crashes: VecDeque<Instant>,
     next_retry: Option<Instant>,
     pub next_retry_unix: Option<u64>,
@@ -409,6 +415,7 @@ impl Core {
             unregistered: false,
             lease_lost_since: None,
             held_at: None,
+            sidecar_holds: 0,
             crashes: VecDeque::new(),
             next_retry: None,
             next_retry_unix: None,
@@ -484,6 +491,7 @@ impl Core {
         self.spawning = true;
         self.registered = false;
         self.unregistered = false;
+        self.sidecar_holds = 0;
         self.kill_reason = None;
         self.term_sent_at = None;
         self.kill_sent = false;
@@ -566,6 +574,7 @@ impl Core {
         self.has_child = false;
         self.registered = false;
         self.unregistered = false;
+        self.sidecar_holds = 0;
         self.kill_reason = None;
         self.term_sent_at = None;
         self.kill_sent = false;
@@ -725,6 +734,19 @@ impl Core {
     pub fn hold(&mut self, now: Instant) {
         self.held_at = Some(now);
         self.lease_lost_since = None;
+    }
+
+    /// Fork (sidecar health): herdr restarted its own sidecar because the companion's attach
+    /// was stuck on it while the companion answered: the register deadline counts afresh, so
+    /// the healthy companion is not killed for it. At most [`SIDECAR_HOLDS`] times per
+    /// process; whether it held.
+    pub fn hold_for_sidecar(&mut self, now: Instant) -> bool {
+        if self.registered || self.pid.is_none() || self.sidecar_holds >= SIDECAR_HOLDS {
+            return false;
+        }
+        self.sidecar_holds += 1;
+        self.hold(now);
+        true
     }
 
     /// One driver pass at `now`; `lease_live` is whether a lease lives.

@@ -490,7 +490,7 @@ footer{max-width:1180px;margin:0 auto;padding:2rem 1.25rem 3rem;border-top:1px s
 <section id="browser">
   <p class="eyebrow">04 · browser</p>
   <h2>Browser <code>[browser]</code></h2>
-  <p class="lede">The browser herdr runs for agents: the herdr+ companion browser. <code>herdr browser setup --companion</code> installs it; the first page an agent opens starts it; <code>herdr browser companion</code>, Settings → Browser and the Browser overlay start, stop, restart and focus it. The herdr+ Chromium window is off unless <code>[browser] window = true</code>.</p>
+  <p class="lede">The browser herdr runs for agents: the herdr+ companion browser. <code>herdr browser setup --companion</code> installs it; the first page an agent opens starts it; <code>herdr browser companion</code>, Settings → Browser and the Browser overlay start, stop, restart and focus it. herdr's browser driver (the sidecar) restarts itself when it stops reading the browser; <code>herdr browser sidecar restart</code> restarts it by hand (the browsers and their tabs stay). The herdr+ Chromium window is off unless <code>[browser] window = true</code>.</p>
   <div class="rows">
     <div class="row head"><span>Feature</span><span>Default</span><span>Where to change</span><span>In Settings?</span></div>
     <div class="row">

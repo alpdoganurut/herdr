@@ -2852,6 +2852,11 @@ pub fn process_exists(pid: u32) -> bool {
     ok && exit_code == STILL_ACTIVE
 }
 
+/// Fork (sidecar health): no stuck-process diagnostics on this platform.
+pub(crate) fn process_diagnostic_commands(_pid: u32) -> Vec<super::DiagnosticCommand> {
+    Vec::new()
+}
+
 static LAST_CLIPBOARD_WRITE_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
 pub fn write_clipboard(bytes: &[u8]) -> bool {

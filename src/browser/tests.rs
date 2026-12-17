@@ -58,6 +58,10 @@ pub(crate) struct FakeHostState {
     /// The URL act, navigate and history replies report instead of their
     /// defaults (an action that leaves the URL as it was).
     page_url: Option<String>,
+    /// Fork (sidecar health): what `cdp_ping` answers (default: no profile), and how many
+    /// came (kept out of `ops`, as the supervisor's pings are).
+    cdp_ping: Option<Value>,
+    cdp_pings: u32,
 }
 
 pub(crate) type Shared = Arc<Mutex<FakeHostState>>;
@@ -101,6 +105,8 @@ pub(crate) fn fake_host(hub: &BrowserHub) -> (Shared, UnixStream) {
                 let mut state = state.lock().unwrap();
                 if op == "ntp" {
                     state.ntp.push(args.clone());
+                } else if op == "cdp_ping" || op == "ping" {
+                    state.cdp_pings += u32::from(op == "cdp_ping");
                 } else {
                     state.ops.push((op.clone(), target.clone(), args.clone()));
                 }
@@ -137,6 +143,13 @@ pub(crate) fn fake_host(hub: &BrowserHub) -> (Shared, UnixStream) {
                             json!({ "id": id, "ok": true, "result": { "host_protocol": 1, "playwright_version": "1.63.0", "node_version": "v22" } })
                         }
                         "ping" => json!({ "id": id, "ok": true, "result": {} }),
+                        "cdp_ping" => {
+                            let result = state
+                                .cdp_ping
+                                .clone()
+                                .unwrap_or_else(|| json!({ "profiles": {} }));
+                            json!({ "id": id, "ok": true, "result": result })
+                        }
                         "attach" => {
                             let companion = state
                                 .companion
@@ -3827,5 +3840,273 @@ fn fork_smoke_a_companion_download_is_told_to_its_agent_once_and_listed() {
         .expect("downloads");
     assert_eq!(after.data["downloads"][0]["id"], "d2-x");
     assert_eq!(after.data["downloads"][0]["state"], "interrupted");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// ----- Fork (sidecar health) -------------------------------------------------
+
+/// A sidecar whose stdio ping answers but whose DevTools connection does not (the 2026-12-17
+/// wedge) is restarted after two failed CDP pings while the browser itself answers; the
+/// browser is never stopped, and a browser that does not answer is not the sidecar's fault.
+#[test]
+fn fork_smoke_a_sidecar_that_stops_reading_the_browser_is_restarted_not_the_browser() {
+    let (hub, shared, _stream, home) = hub("sidecar-cdp-wedge");
+    let actor = pane("w2:pA");
+    hub.run(&actor, params(open_op("https://a.test/")))
+        .expect("open attaches main");
+    hub.set_devtools_probe_for_test(Some(true));
+    // a healthy connection: nothing happens
+    shared.lock().unwrap().cdp_ping =
+        Some(json!({ "profiles": { "main": { "attached": true, "ok": true, "ms": 3 } } }));
+    hub.check_sidecar_health();
+    hub.check_sidecar_health();
+    hub.check_sidecar_health();
+    assert!(hub.has_host(), "a sidecar that answers stays");
+    // the DevTools connection stops answering, the browser does not: once is not enough
+    shared.lock().unwrap().cdp_ping = Some(
+        json!({ "profiles": { "main": { "attached": true, "ok": false, "code": "cdp_timeout" } } }),
+    );
+    hub.set_devtools_probe_for_test(Some(false));
+    hub.check_sidecar_health();
+    hub.check_sidecar_health();
+    assert!(
+        hub.has_host(),
+        "a browser that does not answer is not the sidecar's fault"
+    );
+    hub.set_devtools_probe_for_test(Some(true));
+    hub.check_sidecar_health();
+    assert!(hub.has_host(), "one failed CDP ping is not enough");
+    hub.check_sidecar_health();
+    assert!(
+        !hub.has_host(),
+        "two in a row while the browser answers restart the sidecar"
+    );
+    assert_eq!(shared.lock().unwrap().cdp_pings, 7);
+    let names: Vec<String> = shared
+        .lock()
+        .unwrap()
+        .ops
+        .iter()
+        .map(|(op, _, _)| op.clone())
+        .collect();
+    assert!(
+        !names.iter().any(|n| n == "close_browser" || n == "detach"),
+        "the browser is never stopped for it: {names:?}"
+    );
+    assert!(
+        hub.with_state(|state| matches!(
+            state.profile("main"),
+            crate::browser::state::ProfileStatus::Running { .. }
+        )),
+        "the profile stays running (the next call attaches again)"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// An older sidecar without cdp_ping (unknown_op) and a sidecar with nothing attached are
+/// never restarted by the watchdog.
+#[test]
+fn the_cdp_watchdog_leaves_an_older_or_idle_sidecar_alone() {
+    let (hub, shared, _stream, home) = hub("sidecar-cdp-idle");
+    hub.set_devtools_probe_for_test(Some(true));
+    for _ in 0..3 {
+        hub.check_sidecar_health();
+    }
+    assert!(hub.has_host());
+    assert_eq!(
+        shared.lock().unwrap().cdp_pings,
+        0,
+        "nothing attached: no CDP ping"
+    );
+    let actor = pane("w2:pA");
+    hub.run(&actor, params(open_op("https://a.test/")))
+        .expect("open attaches main");
+    shared
+        .lock()
+        .unwrap()
+        .errors
+        .push(("cdp_ping".into(), "unknown_op".into(), "cdp_ping".into()));
+    for _ in 0..3 {
+        hub.check_sidecar_health();
+    }
+    assert!(hub.has_host(), "an older sidecar has no verdict");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A companion attach that times out twice while the companion's DevTools answers restarts
+/// the sidecar (not the companion) and asks for a retry; one whose DevTools does not answer
+/// is attach_blocked as before, with the restart command named.
+#[test]
+fn fork_smoke_a_blocked_companion_attach_restarts_the_sidecar_not_the_companion() {
+    let (hub, shared, _stream, home) = hub("sidecar-attach-blocked");
+    shared.lock().unwrap().errors.push((
+        "attach".into(),
+        "attach_timeout".into(),
+        "the companion did not accept the CDP connection: Timeout 14000ms exceeded".into(),
+    ));
+    hub.set_devtools_probe_for_test(Some(false));
+    let err = hub.host_register(&register_params("a")).unwrap_err();
+    assert_eq!(err.code, "attach_blocked", "{}", err.message);
+    assert!(
+        err.message
+            .contains("`herdr browser sidecar restart` restarts herdr's browser driver"),
+        "{}",
+        err.message
+    );
+    assert!(hub.has_host(), "nothing answers: no restart");
+    hub.set_devtools_probe_for_test(Some(true));
+    let err = hub.host_register(&register_params("a")).unwrap_err();
+    assert_eq!(err.code, "browser_host_restarted", "{}", err.message);
+    assert!(
+        err.message.contains("herdr restarted its browser driver"),
+        "{}",
+        err.message
+    );
+    assert!(!hub.has_host(), "the sidecar was restarted");
+    let names: Vec<String> = shared
+        .lock()
+        .unwrap()
+        .ops
+        .iter()
+        .map(|(op, _, _)| op.clone())
+        .collect();
+    assert_eq!(
+        names.iter().filter(|n| *n == "attach").count(),
+        4,
+        "two attaches per registration: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n == "control_quit"),
+        "the companion is never stopped: {names:?}"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A tab whose page crashed answers tab_crashed at once (with the companion's reason and exit
+/// code) without reaching the sidecar; its console still answers; navigate revives it.
+#[test]
+fn fork_smoke_a_crashed_tab_fails_fast_until_navigate_revives_it() {
+    let (hub, shared, _stream, home) = hub("sidecar-crashed-tab");
+    let actor = pane("w2:pA");
+    let opened = hub
+        .run(&actor, params(open_op("https://a.test/")))
+        .expect("open");
+    let target = opened
+        .tab
+        .as_deref()
+        .and_then(|tab| {
+            hub.with_state(|state| state.resolve_tab("main", tab).map(|r| r.target_id.clone()))
+        })
+        .expect("target");
+    // the sidecar's crash event (a Chromium tab), then the companion's richer word
+    shared.lock().unwrap().events.push(
+        json!({ "event": "tab", "profile": "main", "target": target, "kind": "crashed" })
+            .to_string(),
+    );
+    hub.run(
+        &actor,
+        params(BrowserOp::Console {
+            level: None,
+            since: None,
+            max: None,
+        }),
+    )
+    .expect("console still answers (and carries the event in)");
+    assert!(hub.tab_crashed_for_test("main", &target));
+    let before = shared.lock().unwrap().ops.len();
+    let started = Instant::now();
+    let err = hub
+        .run(
+            &actor,
+            params(BrowserOp::Read {
+                format: None,
+                selector: None,
+                ref_: None,
+                offset: None,
+                max: None,
+                all: false,
+                interactive: false,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "tab_crashed", "{}", err.message);
+    assert!(
+        err.message.contains("reload it") && err.message.contains("or close it"),
+        "{}",
+        err.message
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        shared.lock().unwrap().ops.len(),
+        before,
+        "nothing reached the sidecar"
+    );
+    hub.run(
+        &actor,
+        params(BrowserOp::Navigate {
+            url: "https://a.test/again".into(),
+            wait: None,
+        }),
+    )
+    .expect("navigate revives it");
+    let navigate = shared
+        .lock()
+        .unwrap()
+        .ops
+        .iter()
+        .rev()
+        .find(|(op, _, _)| op == "navigate")
+        .cloned()
+        .expect("navigate sent");
+    assert_eq!(
+        navigate.2["crashed"], true,
+        "the sidecar is told to revive it"
+    );
+    assert!(!hub.tab_crashed_for_test("main", &target));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The companion's crash report carries why and the exit code into tab_crashed.
+#[test]
+fn a_companion_crash_report_names_the_reason_in_tab_crashed() {
+    let err = super::hub::tab_crashed(Some("oom (exit code 5)"));
+    assert_eq!(err.code, "tab_crashed");
+    assert!(
+        err.message
+            .starts_with("this tab's page crashed (oom (exit code 5)); reload it"),
+        "{}",
+        err.message
+    );
+    let (hub, _shared, _stream, home) = hub("sidecar-companion-crash");
+    hub.note_host_page_error("T9", "crashed", "oom (exit code 5)");
+    assert!(hub.tab_crashed_for_test(crate::browser::hub::COMPANION_PROFILE, "T9"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The sidecar sees a crash first (the companion's report comes in its next batch): its
+/// tab_crashed marks the tab, so later ops answer in herdr without reaching the sidecar.
+#[test]
+fn a_crash_the_sidecar_saw_first_marks_the_tab() {
+    let (hub, shared, _stream, home) = hub("sidecar-crash-first");
+    let actor = pane("w2:pA");
+    hub.run(&actor, params(open_op("https://a.test/")))
+        .expect("open");
+    shared.lock().unwrap().errors.push((
+        "links".into(),
+        "tab_crashed".into(),
+        "this tab's page crashed; reload it".into(),
+    ));
+    let links = || {
+        params(BrowserOp::Links {
+            filter: None,
+            max: None,
+        })
+    };
+    let err = hub.run(&actor, links()).unwrap_err();
+    assert_eq!(err.code, "tab_crashed", "{}", err.message);
+    let sent = shared.lock().unwrap().ops.len();
+    let err = hub.run(&actor, links()).unwrap_err();
+    assert_eq!(err.code, "tab_crashed", "{}", err.message);
+    assert_eq!(shared.lock().unwrap().ops.len(), sent, "answered by herdr");
     let _ = std::fs::remove_dir_all(&home);
 }

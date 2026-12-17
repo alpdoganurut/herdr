@@ -11686,6 +11686,23 @@
           "type": "object"
         },
         {
+          "description": "Fork (sidecar health): restart the browser sidecar now (`herdr browser sidecar\nrestart`); on the connection thread (src/browser/serve.rs), never the App lane.",
+          "properties": {
+            "method": {
+              "const": "browser.sidecar_restart",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "method": {
               "const": "browser.focus",

@@ -608,14 +608,28 @@ impl BrowserHub {
                     std::thread::sleep(Duration::from_millis(500));
                 }
                 Err(err) if err.code == "browser_timeout" || err.code == "attach_timeout" => {
+                    // Fork (sidecar health): the companion's DevTools still answers, so the
+                    // sidecar is the one stuck: it restarts (not the companion) and the
+                    // companion's next registration meets a fresh one
+                    if self.restart_sidecar_for_blocked_attach(port) {
+                        tracing::warn!(event = "browser.host.attach.sidecar_restart", message = %err.message, "the companion answers DevTools but did not accept the attach twice; restarted the sidecar");
+                        return Err(BrowserError::new(
+                            "browser_host_restarted",
+                            format!(
+                                "the companion did not accept the attach within {} s (twice) while its DevTools answered, so herdr restarted its browser driver (the sidecar); retry",
+                                ATTACH_TIMEOUT.as_secs()
+                            ),
+                        ));
+                    }
                     return Err(BrowserError::new(
                         "attach_blocked",
                         format!(
-                            "the companion did not accept the attach within {} s (twice): {}",
+                            "the companion did not accept the attach within {} s (twice): {}. If it keeps happening, {}",
                             ATTACH_TIMEOUT.as_secs(),
-                            err.message
+                            err.message,
+                            super::SIDECAR_RESTART_HINT
                         ),
-                    ))
+                    ));
                 }
                 Err(err) => return Err(err),
             }
@@ -1373,6 +1387,11 @@ impl BrowserHub {
             selected: None,
             text: Some(text.chars().take(300).collect()),
         };
+        // Fork (sidecar health): its later ops answer tab_crashed (with why and the exit
+        // code) until it is revived or closed
+        if kind == "crashed" {
+            self.note_tab_crash_report(super::TabKey::new(COMPANION_PROFILE, target), text);
+        }
         let mut state = self.inner.state.lock().unwrap();
         state.apply_tab_event(&event, unix_now());
         self.queue_page_error(&state, &event, unix_now());

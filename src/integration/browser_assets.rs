@@ -406,6 +406,16 @@ mod tests {
         run_node_check("scripts/test_browser_view_reload.mjs");
     }
 
+    /// Fork (sidecar health): cdp_ping fails within its budget on a DevTools connection that
+    /// stops answering, closes are bounded, a stuck serial step does not hold the next, a
+    /// crashed tab answers tab_crashed at once and navigate / reload revive it quietly, and
+    /// the loopback DevTools websocket goes without permessage-deflate
+    /// (scripts/test_browser_sidecar_health.mjs; a fake playwright-core, no browser).
+    #[test]
+    fn fork_smoke_the_sidecar_bounds_its_devtools_calls_and_fails_crashed_tabs_fast() {
+        run_node_check("scripts/test_browser_sidecar_health.mjs");
+    }
+
     /// The act's change report (an in-page modal, the title, the focus) and
     /// its action_timeout message (scripts/test_browser_tools.mjs; its
     /// headless-browser part runs by hand, not here).

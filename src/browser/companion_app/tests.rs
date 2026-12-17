@@ -1768,3 +1768,41 @@ fn a_crash_restart_due_after_the_config_turned_the_companion_off_does_not_launch
     assert_eq!(hub.companion_app_info().state, DISABLED_STATE);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Fork (sidecar health): herdr restarting its own stuck sidecar restarts the companion's
+/// register deadline (no kill of a healthy companion for it), at most SIDECAR_HOLDS times per
+/// process, never for a registered one or one not running.
+#[test]
+fn a_sidecar_restart_holds_the_register_deadline_a_few_times_per_process() {
+    let t0 = Instant::now();
+    let term = |core: &Core, pid: u32| Action::Signal {
+        pid,
+        generation: core.generation,
+        signal: StopSignal::Term,
+    };
+    let mut core = Core::new(0);
+    assert!(!core.hold_for_sidecar(t0), "nothing running: no hold");
+    run_one(&mut core, StartReason::OnDemand, 40, t0);
+    let first = t0 + Duration::from_secs(50);
+    assert!(core.hold_for_sidecar(first));
+    assert!(core.due(t0 + REGISTER_DEADLINE, false).is_empty());
+    let second = first + Duration::from_secs(50);
+    assert!(core.hold_for_sidecar(second));
+    assert!(core.due(first + REGISTER_DEADLINE, false).is_empty());
+    assert!(
+        !core.hold_for_sidecar(second + Duration::from_secs(50)),
+        "capped per process"
+    );
+    assert_eq!(
+        core.due(second + REGISTER_DEADLINE, false),
+        vec![term(&core, 40)],
+        "past the holds the deadline stops it as before"
+    );
+    // a new process gets its own holds; a registered one needs none
+    let mut core = Core::new(0);
+    run_one(&mut core, StartReason::OnDemand, 41, t0);
+    assert!(core.hold_for_sidecar(t0));
+    let token = core.token.clone();
+    assert!(core.registered(token.as_deref(), 0));
+    assert!(!core.hold_for_sidecar(t0), "registered: no hold");
+}
