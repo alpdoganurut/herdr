@@ -347,6 +347,15 @@ console.log('ok: a revive whose load times out still clears the crash');
   }
   const grown = (await heap()) - before;
   check(grown < 12 * 1024 * 1024, `120 ops of 256 KiB results leave the heap flat (${Math.round(grown / 1024)} KiB grown)`);
+  // ops the request's deadline answers while they still hang take their waiter off too
+  await host.fake('(fake.evalHangs = true)');
+  for (let i = 0; i < 20; i++) {
+    const r = await host.call('eval', { target: 'T-web', args: { expr: 'x' }, deadline_ms: 200 });
+    check(r.error && r.error.code === 'browser_timeout', `a hung op times out (${JSON.stringify(r)})`);
+  }
+  const ping = await host.call('ping', { profile: undefined });
+  check(ping.ok && ping.result.crash_waiters === 0, `20 timed-out ops leave no crash waiter (${JSON.stringify(ping.result)})`);
+  await host.fake('(fake.evalHangs = false)');
   await host.stop();
 }
 console.log('ok: no op result outlives its op');

@@ -74,6 +74,14 @@ pub const RESPAWN_WINDOW: Duration = Duration::from_secs(60);
 /// How long `stop` waits for a graceful exit before SIGTERM.
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
 
+/// Fork (sidecar health): a sidecar taken off the hub, not stopped yet. Its stdin stays open
+/// until the caller drops it: the sidecar exits on EOF, and a stuck one is sampled first.
+struct Unlinked {
+    pid: u32,
+    child: Option<std::process::Child>,
+    stdin: Box<dyn HostWriter>,
+}
+
 struct HostLink {
     generation: u64,
     pid: u32,
@@ -456,6 +464,31 @@ impl BrowserHub {
         }
         *self.inner.ledger_path.lock().unwrap() = Some(ledger);
         *self.inner.activity_path.lock().unwrap() = Some(activity);
+    }
+
+    /// Tests: a child process of this test as the sidecar (its stdin and stdout piped), to
+    /// see what a restart does to a real process.
+    #[cfg(test)]
+    pub fn install_child_host_for_test(&self, mut child: std::process::Child) -> u64 {
+        self.inner.test_mode.store(true, Ordering::Relaxed);
+        let pid = child.id();
+        let writer: Box<dyn HostWriter> = Box::new(child.stdin.take().expect("piped stdin"));
+        let reader: Box<dyn std::io::BufRead + Send> = Box::new(std::io::BufReader::new(
+            child.stdout.take().expect("piped stdout"),
+        ));
+        let generation = self.inner.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        *self.inner.host.lock().unwrap() = Some(HostLink {
+            generation,
+            pid,
+            child: Some(child),
+            writer,
+            playwright: "child".into(),
+            attached: HashSet::new(),
+            missed_pings: 0,
+            cdp_failures: 0,
+        });
+        self.spawn_reader(generation, reader);
+        generation
     }
 
     /// Tests: a sidecar on the far end of a pipe, no child process.
@@ -3561,29 +3594,30 @@ impl BrowserHub {
 
     /// The sidecar went away (EOF, kill): fail its pending calls, forget it.
     fn drop_host(&self, generation: u64, error: Option<String>) {
-        if let Some((pid, Some(mut child))) = self.unlink_host(generation, error) {
+        if let Some(Unlinked {
+            pid,
+            child: Some(mut child),
+            ..
+        }) = self.unlink_host(generation, error)
+        {
             host::kill_group(pid);
             let _ = child.wait();
         }
     }
 
     /// The sidecar of `generation` is forgotten (its pending calls fail, the next call starts
-    /// a fresh one) without being stopped: its pid and child (this process's own) for the
-    /// caller to stop. `None` when that generation is not the current one.
-    fn unlink_host(
-        &self,
-        generation: u64,
-        error: Option<String>,
-    ) -> Option<(u32, Option<std::process::Child>)> {
+    /// a fresh one) without being stopped: its pid, child (this process's own) and stdin for
+    /// the caller to stop. `None` when that generation is not the current one.
+    fn unlink_host(&self, generation: u64, error: Option<String>) -> Option<Unlinked> {
         let mut host = self.inner.host.lock().unwrap();
-        let link = host.as_mut()?;
-        if link.generation != generation {
+        if host.as_ref()?.generation != generation {
             return None;
         }
-        let child = link.child.take();
-        let pid = link.pid;
-        *host = None;
+        let link = host.take()?;
         drop(host);
+        let pid = link.pid;
+        let child = link.child;
+        let stdin = link.writer;
         self.inner.pending.lock().unwrap().clear();
         let mut state = self.inner.state.lock().unwrap();
         match error {
@@ -3595,7 +3629,7 @@ impl BrowserHub {
         if !matches!(state.host, HostStatus::Failed { .. }) {
             state.set_host(HostStatus::Absent);
         }
-        Some((pid, child))
+        Some(Unlinked { pid, child, stdin })
     }
 
     /// Fork (page API): an agent's request on a companion page that fires

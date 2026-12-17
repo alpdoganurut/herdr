@@ -280,11 +280,11 @@ impl BrowserHub {
             *stamp.lock().unwrap() = Some(Instant::now());
         }
         let reason = why.reason();
-        let Some((pid, child)) =
-            self.unlink_host(generation, Some(format!("{reason}; restarting")))
+        let Some(unlinked) = self.unlink_host(generation, Some(format!("{reason}; restarting")))
         else {
             return false;
         };
+        let super::Unlinked { pid, child, stdin } = unlinked;
         // only this process's own child is ever sampled or signalled (a test's fake has none)
         let Some(mut child) = child else {
             return true;
@@ -294,6 +294,7 @@ impl BrowserHub {
         let spawned = std::thread::Builder::new()
             .name("herdr-browser-sidecar-stop".into())
             .spawn(move || {
+                // its stdin stays open through the capture: the sidecar exits on EOF
                 if capture {
                     if let Some(path) =
                         crate::browser::diagnostics::capture(&home, "sidecar", pid, reason)
@@ -301,6 +302,7 @@ impl BrowserHub {
                         tracing::warn!(event = "browser.host.diagnostics", pid, path = %path.display(), "captured the stuck sidecar's stack sample and open files");
                     }
                 }
+                drop(stdin);
                 super::host::kill_group(pid);
                 let _ = child.wait();
             });
@@ -454,6 +456,12 @@ impl BrowserHub {
         }
         args["crashed"] = json!(true);
         Ok(true)
+    }
+
+    /// Tests: a watchdog restart of the current sidecar.
+    #[cfg(test)]
+    pub fn restart_sidecar_for_test(&self) -> bool {
+        self.restart_sidecar(SidecarRestart::CdpPings)
     }
 
     /// Tests: what `/json/version` answers (`None`: the real probe).

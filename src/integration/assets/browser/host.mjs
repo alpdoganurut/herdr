@@ -872,7 +872,7 @@ const ops = {
     return { host_protocol: HOST_PROTOCOL, playwright_version: PLAYWRIGHT_VERSION, node_version: process.version };
   },
   // `cdp_last_rx`: per attached profile, ms since its DevTools socket last received anything
-  async ping() { return { cdp_last_rx: cdpLastRx() }; },
+  async ping() { return { cdp_last_rx: cdpLastRx(), crash_waiters: crashWaiterCount() }; },
 
   async attach({ profile: name, args, deadline_ms }) {
     let profile = profiles.get(name);
@@ -1779,11 +1779,24 @@ function imageSize(buffer, type) {
 // Ops that work on a page: the activity frame pulses while they run and stays, calmer, for the directive's window after.
 const PAGE_OPS = new Set(['navigate', 'history', 'read', 'links', 'screenshot', 'console', 'network', 'wait', 'scroll', 'eval', 'act', 'dialog', 'focus', 'select']);
 /** `promise`, cut with tab_crashed when the page crashes first; its waiter goes with it. */
-function untilCrash(state, promise) {
+/** A waiter on `state`'s crash for one op: `race(promise)` cuts it with tab_crashed when the
+ *  page crashes first; `release()` takes the waiter off, whoever ends the op (its own end,
+ *  or the request's deadline while the op still hangs). */
+function crashWaiter(state) {
   let cut;
   const crashed = new Promise((_, reject) => { cut = reject; });
+  crashed.catch(() => {});
   state.crashWaiters.add(cut);
-  return Promise.race([promise, crashed]).finally(() => state.crashWaiters.delete(cut));
+  return {
+    race: (promise) => Promise.race([promise, crashed]),
+    release: () => { state.crashWaiters.delete(cut); },
+  };
+}
+/** Every op's crash waiters still registered (`ping` answers it: they must not pile up). */
+function crashWaiterCount() {
+  let n = 0;
+  for (const profile of profiles.values()) for (const state of profile.pages.values()) n += state.crashWaiters.size;
+  return n;
 }
 function pageOf(name, target) {
   const profile = profiles.get(name);
@@ -1819,6 +1832,8 @@ async function handle(req) {
   // Fork (sidecar health): a crashed tab answers at once (its page is dead for good); an op
   // running when it crashes is cut then
   const crashWatch = req.target && !CRASH_PASS_OPS.has(req.op) ? pageOf(req.profile, req.target) : null;
+  // taken off in the finally below: also when the deadline answers while the op hangs
+  const waiter = crashWatch && !crashWatch.crashed ? crashWaiter(crashWatch) : null;
   const startedOn = req.target ? pageOf(req.profile, req.target) : null;
   if (crashWatch && crashWatch.crashed) return send({ id: req.id, ok: false, error: { code: 'tab_crashed', message: crashedText() } });
   let state = activity && PAGE_OPS.has(req.op) ? activityPage(req.profile, req.target) : null;
@@ -1837,7 +1852,7 @@ async function handle(req) {
   begun();
   try {
     if (refused) throw refused;
-    const run = () => (crashWatch ? untilCrash(crashWatch, call(deadline)) : call(deadline));
+    const run = () => (waiter ? waiter.race(call(deadline)) : call(deadline));
     const out = await (queued || withTimeout(run(), deadline, 'browser_timeout', `${req.op} exceeded ${deadline} ms`));
     if (activity && req.op === 'open' && out && out.result && out.result.target) {
       // The tab an agent just opened: frame up, grouped.
@@ -1855,6 +1870,7 @@ async function handle(req) {
     if (err && err.target) error.target = String(err.target);
     send({ id: req.id, ok: false, error });
   } finally {
+    if (waiter) waiter.release();
     if (state && !state.closed) activityEnd(state, activity);
   }
 }

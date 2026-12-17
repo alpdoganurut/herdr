@@ -4326,3 +4326,50 @@ fn an_attach_carries_the_shown_pages_without_network() {
     assert_eq!(attach.2["no_network"], json!([target]));
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A stuck sidecar is sampled while it still runs: its stdin (it exits on EOF) stays open
+/// until the capture is done, then it is stopped.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_restarted_sidecar_keeps_its_stdin_open_through_the_capture() {
+    use std::os::unix::process::CommandExt;
+    let home = temp_home("sidecar-capture-stdin");
+    let hub = BrowserHub::with_home(window_config(), home.clone());
+    // `cat` exits as soon as its stdin closes, as host.mjs does
+    let child = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("spawn cat");
+    let pid = child.id();
+    hub.install_child_host_for_test(child);
+    assert!(hub.restart_sidecar_for_test());
+    assert!(!hub.has_host(), "unlinked at once");
+    let dir = home.join(crate::browser::diagnostics::DIAGNOSTICS_DIR);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let capture = loop {
+        let found = std::fs::read_dir(&dir).ok().and_then(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|x| x == "txt"))
+        });
+        if let Some(path) = found.filter(|_| !crate::platform::process_exists(pid)) {
+            break path;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no capture, or the child still runs"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let text = std::fs::read_to_string(&capture).unwrap();
+    let lsof = text.split("== lsof:").nth(1).unwrap_or_default();
+    assert!(
+        lsof.lines().any(|line| line.starts_with("cat ")),
+        "the process was alive for lsof:\n{text}"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
