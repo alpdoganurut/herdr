@@ -92,7 +92,8 @@ pub enum HostEvent {
     },
     Browser {
         profile: String,
-        /// `attached` or `disconnected`.
+        /// `attached`, `disconnected` or (fork, sidecar health) `detached`: a revive could
+        /// not attach again; the next call attaches it.
         kind: String,
         #[serde(default)]
         detail: String,

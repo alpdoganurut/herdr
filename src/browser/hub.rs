@@ -3505,6 +3505,14 @@ impl BrowserHub {
                 kind,
                 detail,
             } => {
+                // Fork (sidecar health): a revive whose re-attach failed: the next call
+                // attaches it again (the browser itself is fine)
+                if kind == "detached" {
+                    if let Some(link) = self.inner.host.lock().unwrap().as_mut() {
+                        link.attached.remove(&profile);
+                    }
+                    tracing::warn!(event = "browser.host.detached", profile = %profile, %detail, "the sidecar lost its attach; the next call attaches again");
+                }
                 if kind == "disconnected" {
                     if let Some(link) = self.inner.host.lock().unwrap().as_mut() {
                         link.attached.remove(&profile);

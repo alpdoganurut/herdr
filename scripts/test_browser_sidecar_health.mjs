@@ -95,6 +95,7 @@ const TARGETS = [['T-control', 'herdr-companion://control/'], ['T-web', 'https:/
 fake.revived = new Set();
 fake.crash = (target) => { const page = fake.pages.find((p) => p.target === target); page.dead = true; page.emit('crash'); };
 export const chromium = { async connectOverCDP() {
+  if (fake.failConnect) throw new Error('connect refused (fake)');
   fake.attaches++;
   // a fresh connection: new Page objects for the same targets (a revived page answers again)
   fake.pages = TARGETS.map(([t, u]) => new Page(t, u));
@@ -231,6 +232,19 @@ console.log('ok: cdp_ping, bounded closes');
   // herdr's word that a tab crashed (the companion told it) revives it too
   const told = await host.call('navigate', { target: 'T-other', args: { url: 'https://other.test/2', crashed: true } });
   check(told.ok && (await host.fake('fake.controlCalls.length')) === 2, `navigate with herdr's crashed mark revives (${JSON.stringify(told)})`);
+  // a revive whose re-attach fails: retryable, and herdr hears the profile is not attached
+  await host.fake("(fake.crash('T-web'), 1)");
+  await host.fake('(fake.failConnect = true)');
+  host.events.length = 0;
+  const failed = await host.call('navigate', { target: 'T-web', args: { url: 'https://example.test/3' } });
+  check(failed.error && failed.error.code === 'browser_host_restarted', `a failed re-attach is retryable (${JSON.stringify(failed)})`);
+  check(host.events.some((e) => e.event === 'browser' && e.kind === 'detached' && e.profile === 'companion'), `herdr hears the profile is not attached (${JSON.stringify(host.events)})`);
+  const gone = await host.call('read', { target: 'T-web' });
+  check(gone.error && gone.error.code === 'browser_host_restarted', `ops answer retry until herdr attaches again (${JSON.stringify(gone)})`);
+  check((await host.call('ping', { profile: undefined })).ok, 'the sidecar itself still answers');
+  // herdr's next call attaches again (fake state lives in the module: reached after the attach)
+  const reattached = await host.call('attach', { args: { kind: 'companion', port: 1, nonce: 'n-1' } });
+  check(!reattached.ok, 'while the browser refuses, the attach fails');
   await host.stop();
 }
 console.log('ok: crashed tabs fail fast and revive');

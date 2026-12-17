@@ -300,11 +300,12 @@ impl BrowserHub {
         if !self.watchdog_may_restart(ATTACH_RESTART_COOLDOWN) || !self.devtools_answers(port) {
             return false;
         }
-        if !self.restart_sidecar(SidecarRestart::AttachBlocked) {
+        if self.inner.host.lock().unwrap().is_none() {
             return false;
         }
+        // first: the capture before the kill takes seconds of the register deadline
         self.launcher().lock().hold_for_sidecar(Instant::now());
-        true
+        self.restart_sidecar(SidecarRestart::AttachBlocked)
     }
 
     // ----- crashed tabs ---------------------------------------------------

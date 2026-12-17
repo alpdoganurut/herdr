@@ -217,9 +217,6 @@ operations::define_operations! {
     BrowserRun(BrowserRunParams) => "browser.run", false, false;
     BrowserGet(BrowserGetParams) => "browser.get", false, true;
     BrowserStatus(EmptyParams) => "browser.status", false, false;
-    /// Fork (sidecar health): restart the browser sidecar now (`herdr browser sidecar
-    /// restart`); on the connection thread (src/browser/serve.rs), never the App lane.
-    BrowserSidecarRestart(EmptyParams) => "browser.sidecar_restart", false, false;
     BrowserFocus(BrowserTabTarget) => "browser.focus", false, true;
     BrowserStart(BrowserProfileTarget) => "browser.start", false, true;
     BrowserStop(BrowserStopParams) => "browser.stop", false, true;
@@ -396,6 +393,9 @@ operations::define_operations! {
     PluginPaneOpen(PluginPaneOpenParams) => "plugin.pane.open", true, false;
     PluginPaneFocus(PluginPaneFocusParams) => "plugin.pane.focus", true, false;
     PluginPaneClose(PluginPaneCloseParams) => "plugin.pane.close", true, false;
+    /// Fork (sidecar health): restart the browser sidecar now (`herdr browser sidecar
+    /// restart`); on the connection thread (src/browser/serve.rs), never the App lane.
+    BrowserSidecarRestart(EmptyParams) => "browser.sidecar_restart", false, false;
 }
 
 #[cfg(test)]

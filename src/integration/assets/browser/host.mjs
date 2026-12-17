@@ -171,6 +171,7 @@ class Profile {
     // Fork (sidecar health): what the companion attach was given (a revive attaches again)
     this.nonce = '';
     this.pinDashboard = undefined;
+    this.reviving = null; // a revive's re-attach under way
   }
   // One at a time per profile (tab creation and its extension-tab adoption must not interleave).
   // Bounded inside the chain: a step that never ends no longer holds every later one.
@@ -478,6 +479,8 @@ function retire(profile) {
   profile.pending.clear();
   return browser;
 }
+/** A revive's least budget for its re-attach. */
+const REVIVE_MIN_MS = 8000;
 const crashedText = (detail) => `this tab's page crashed${detail ? ` (${detail})` : ''}; reload it (browser navigate to its address, or browser history reload) or close it`;
 /** Ops that still answer on a crashed tab: its buffers, closing it, and what revives it. */
 const CRASH_SAFE_OPS = new Set(['close', 'console', 'network', 'unwatch', 'navigate', 'history']);
@@ -487,7 +490,15 @@ const CRASH_SAFE_OPS = new Set(['close', 'console', 'network', 'unwatch', 'navig
  *  mark dead), then the profile is attached again quietly (Playwright's page of a crashed
  *  target never answers again), and the fresh state of the same target is answered. */
 async function revive(profile, state, deadlineAt) {
-  const left = () => Math.max(500, deadlineAt - Date.now());
+  // one at a time per profile: each re-attaches the whole profile
+  while (profile.reviving) await profile.reviving.catch(() => {});
+  const run = reviveNow(profile, profile.pages.get(state.target) || state, deadlineAt);
+  profile.reviving = run;
+  try { return await run; } finally { if (profile.reviving === run) profile.reviving = null; }
+}
+async function reviveNow(profile, state, deadlineAt) {
+  // its own budget: a revive that starts late in its op still gets a real attach
+  const left = () => Math.max(REVIVE_MIN_MS, deadlineAt - Date.now());
   log('info', `revive ${profile.name}:${state.target}`);
   let restarted = false;
   if (profile.kind === 'companion' && profile.control) {
@@ -499,8 +510,14 @@ async function revive(profile, state, deadlineAt) {
   }
   const browser = retire(profile);
   await closeBounded(browser);
-  if (profile.kind === 'companion') await attachCompanion(profile, profile.port, left(), profile.nonce, profile.remote);
-  else await attach(profile, profile.port, left(), profile.pinDashboard);
+  try {
+    if (profile.kind === 'companion') await attachCompanion(profile, profile.port, left(), profile.nonce, profile.remote);
+    else await attach(profile, profile.port, left(), profile.pinDashboard);
+  } catch (err) {
+    // herdr attaches it again on its next call (the profile is not attached any more)
+    if (profiles.get(profile.name) === profile) event('browser', { profile: profile.name, kind: 'detached', detail: `revive: ${String(err && err.message).split('\n')[0].slice(0, 200)}` });
+    throw new OpError('browser_host_restarted', `the tab's page loads again, but the browser connection could not be renewed (${String(err && err.message).split('\n')[0].slice(0, 200)}); retry`);
+  }
   const fresh = await waitTracked(profile, state.target, Date.now() + Math.min(5000, left()));
   if (fresh.crashed) fail('tab_crashed', crashedText('it crashed again'));
   return fresh;
@@ -708,6 +725,7 @@ function needProfile(name) {
 }
 function needPage(profile, target) {
   const state = profile.pages.get(target);
+  if (!state && profile.reviving) fail('browser_host_restarted', 'the browser connection is being renewed (a crashed tab is loading again); retry');
   if (!state || state.closed) fail('tab_closed', 'that browser tab is gone; open another or pick one with browser tabs');
   return state;
 }
@@ -1735,6 +1753,7 @@ async function handle(req) {
   // Fork (sidecar health): a crashed tab answers at once (its page is dead for good); an op
   // running when it crashes is cut then
   const crashWatch = req.target && !CRASH_SAFE_OPS.has(req.op) ? pageOf(req.profile, req.target) : null;
+  const startedOn = req.target ? pageOf(req.profile, req.target) : null;
   if (crashWatch && crashWatch.crashed) return send({ id: req.id, ok: false, error: { code: 'tab_crashed', message: crashedText() } });
   let state = activity && PAGE_OPS.has(req.op) ? activityPage(req.profile, req.target) : null;
   // Fork (remote browser): checked before the overlay touches the page; an act takes its place
@@ -1762,8 +1781,11 @@ async function handle(req) {
     if (out && typeof out === 'object' && 'result' in out && 'page' in out) send({ id: req.id, ok: true, result: out.result, page: out.page });
     else send({ id: req.id, ok: true, result: out || {} });
   } catch (err) {
-    const code = err instanceof OpError || (err && err.herdr && typeof err.code === 'string') ? err.code : (/Target closed|has been closed/i.test(err.message) ? 'tab_closed' : 'browser_error');
-    const error = { code, message: String(err && err.message || err).split('\n')[0].slice(0, 500) };
+    let code = err instanceof OpError || (err && err.herdr && typeof err.code === 'string') ? err.code : (/Target closed|has been closed/i.test(err.message) ? 'tab_closed' : 'browser_error');
+    let message = String(err && err.message || err).split('\n')[0].slice(0, 500);
+    // its page's connection was renewed under it (another tab's revive): retry, not gone
+    if (code === 'tab_closed' && startedOn && startedOn.retired) { code = 'browser_host_restarted'; message = 'the browser connection was renewed during the call (a crashed tab loaded again); retry'; }
+    const error = { code, message };
     if (err && err.target) error.target = String(err.target);
     send({ id: req.id, ok: false, error });
   } finally {

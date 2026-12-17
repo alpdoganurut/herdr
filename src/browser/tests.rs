@@ -4110,3 +4110,33 @@ fn a_crash_the_sidecar_saw_first_marks_the_tab() {
     assert_eq!(shared.lock().unwrap().ops.len(), sent, "answered by herdr");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A revive whose re-attach failed (`detached`): the next call attaches the profile again.
+#[test]
+fn a_detached_profile_is_attached_again_by_the_next_call() {
+    let (hub, shared, _stream, home) = hub("sidecar-detached");
+    let actor = pane("w2:pA");
+    hub.run(&actor, params(open_op("https://a.test/")))
+        .expect("open attaches main");
+    let attaches = |shared: &Shared| {
+        shared
+            .lock()
+            .unwrap()
+            .ops
+            .iter()
+            .filter(|(op, _, _)| op == "attach")
+            .count()
+    };
+    assert_eq!(attaches(&shared), 1);
+    shared.lock().unwrap().events.push(
+        json!({ "event": "browser", "profile": "main", "kind": "detached", "detail": "revive: refused" })
+            .to_string(),
+    );
+    // the event comes in with this call's reply; the call after it attaches again
+    hub.run(&actor, params(open_op("https://b.test/")))
+        .expect("open");
+    hub.run(&actor, params(open_op("https://c.test/")))
+        .expect("open attaches again");
+    assert_eq!(attaches(&shared), 2);
+    let _ = std::fs::remove_dir_all(&home);
+}

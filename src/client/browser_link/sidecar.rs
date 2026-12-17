@@ -483,8 +483,9 @@ impl Inner {
             return;
         };
         if value.get("event").is_some() {
+            // Fork (sidecar health): `detached`, a revive that could not attach again
             if value["event"] == "browser"
-                && value["kind"] == "disconnected"
+                && (value["kind"] == "disconnected" || value["kind"] == "detached")
                 && value["profile"] == COMPANION_PROFILE
             {
                 self.lock().attached = false;
