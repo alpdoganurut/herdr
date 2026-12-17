@@ -19,7 +19,7 @@ import { Overlay, Companion, NUDGE_URL, dismissPanes, CaptureLane, laneShot, sho
 // Fork (remote browser), used only by a profile attached with `remote: true`
 import { InputLane, releaseModifiers, isRemoteTabUrl, remoteRefusal, isRemoteFile } from './activity.mjs';
 // Fork (sidecar health)
-import { hookLoopbackUpgrades } from './activity.mjs';
+import { hookLoopbackUpgrades, rawEvaluate, CONTROL_URL_PREFIX } from './activity.mjs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import nodePath from 'node:path';
 // the act's change probe and timeout message (on a line of their own)
@@ -122,8 +122,9 @@ class PageState {
     // later op would wait out its deadline); ops fail at once with tab_crashed, an op running
     // then is cut, navigate / reload revive it (revive)
     this.crashed = null;
-    this.crashSignal = new Promise((_, reject) => { this.crashNow = reject; });
-    this.crashSignal.catch(() => {});
+    // the ops running on it, each with its own waiter (removed when the op ends: a shared
+    // never-settling promise kept every op's result alive for the tab's life)
+    this.crashWaiters = new Set();
     // replaced by a fresh connection to the same target (a revive's re-attach): its events go
     this.retired = false;
     this.paneKey = null; // the agent pane whose directive last touched this page
@@ -172,6 +173,9 @@ class Profile {
     this.nonce = '';
     this.pinDashboard = undefined;
     this.reviving = null; // a revive's re-attach under way
+    // shown pages without network: their block (a page.route of the connection) is put back
+    // on every fresh connection (a revive's or a restarted sidecar's: herdr sends the list)
+    this.noNetwork = new Set();
   }
   // One at a time per profile (tab creation and its extension-tab adoption must not interleave).
   // Bounded inside the chain: a step that never ends no longer holds every later one.
@@ -213,6 +217,8 @@ async function track(profile, page, initiator) {
   const promise = (async () => {
     const { targetId, session } = await targetIdOf(profile, page);
     const state = new PageState(profile, page, targetId);
+    // a page without network keeps its block on a fresh connection, before it is a tab
+    if (profile.noNetwork.has(targetId)) await blockNetwork(state).catch((err) => log('debug', `track: network block: ${err.message}`));
     profile.pages.set(targetId, state);
     state.session = session;
     if (profile.kind === 'companion') syncCompanionDialogs(profile); // one it pushed before the page was tracked
@@ -271,6 +277,7 @@ async function track(profile, page, initiator) {
       // a page of a connection a revive replaced: the tab lives on under the new one
       if (state.retired) return;
       watches.disarm(targetId);
+      profile.noNetwork.delete(targetId);
       if (profile.control) profile.control.forget(targetId);
       profile.companion.forget(targetId);
       if (profile.pages.get(targetId) === state) profile.pages.delete(targetId);
@@ -279,7 +286,8 @@ async function track(profile, page, initiator) {
     page.on('crash', () => {
       if (state.retired) return;
       state.crashed = { at: Date.now() };
-      state.crashNow(new OpError('tab_crashed', crashedText()));
+      for (const cut of [...state.crashWaiters]) cut(new OpError('tab_crashed', crashedText()));
+      state.crashWaiters.clear();
       // herdr marks the tab at once; a companion's own report (with the reason and exit code)
       // is the one its ledger and agents hear
       event('tab', { profile: profile.name, target: targetId, kind: 'crashed' });
@@ -432,9 +440,10 @@ async function attachCompanion(profile, port, deadlineMs, nonce, remote = false)
   profile.remote = remote;
   profile.nonce = nonce;
   const t0 = Date.now();
+  const revived = await reviveCrashedViews(profile, port);
   let browser;
   try {
-    browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { noDefaults: true, timeout: Math.max(1, deadlineMs - 1000) });
+    browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { noDefaults: true, timeout: Math.max(1, deadlineMs - (Date.now() - t0) - 1000) });
   } catch (err) {
     const message = String(err && err.message || err).split('\n')[0];
     fail(/Timeout/i.test(message) ? 'attach_timeout' : 'host_unreachable', `the companion did not accept the CDP connection: ${message}`);
@@ -458,6 +467,7 @@ async function attachCompanion(profile, port, deadlineMs, nonce, remote = false)
   profile.hostDetail = `electron ${browser.version()}`;
   log('debug', `attach ${profile.name}:${port} (companion) in ${Date.now() - t0} ms`);
   event('browser', { profile: profile.name, kind: 'attached', detail: browser.version() });
+  for (const target of revived) event('tab', { profile: profile.name, target, kind: 'revived' });
   return Object.assign(await tabs(profile), { companion: { state: 'host', detail: profile.hostDetail } });
 }
 
@@ -483,44 +493,71 @@ function retire(profile) {
 const REVIVE_MIN_MS = 8000;
 const crashedText = (detail) => `this tab's page crashed${detail ? ` (${detail})` : ''}; reload it (browser navigate to its address, or browser history reload) or close it`;
 /** Ops that still answer on a crashed tab: its buffers, closing it, and what revives it. */
-const CRASH_SAFE_OPS = new Set(['close', 'console', 'network', 'unwatch', 'navigate', 'history']);
+const CRASH_PASS_OPS = new Set(['close', 'console', 'network', 'unwatch', 'navigate', 'history']);
 
-/** A crashed tab loads again: the renderer comes back (the companion's view loads its address
- *  again; a Chromium tab through the sidecar's own DevTools session, which a crash does not
- *  mark dead), then the profile is attached again quietly (Playwright's page of a crashed
- *  target never answers again), and the fresh state of the same target is answered. */
-async function revive(profile, state, deadlineAt) {
-  // one at a time per profile: each re-attaches the whole profile
+/** A crashed tab loads again: its renderer comes back with `url` (navigate) or its own
+ *  address (reload) — the companion's view, only when it really crashed; a Chromium tab
+ *  through the sidecar's own DevTools session, which a crash does not mark dead. Only when
+ *  Playwright saw the crash (its page of a crashed target never answers again) is the
+ *  profile attached again, quietly. herdr hears `revived` (its crash mark goes, whatever the
+ *  load does next). Answers the tab's state now and whether `url` is loading in it. */
+async function revive(profile, state, deadlineAt, url) {
+  // one at a time per profile: a re-attach renews every tab's connection
   while (profile.reviving) await profile.reviving.catch(() => {});
-  const run = reviveNow(profile, profile.pages.get(state.target) || state, deadlineAt);
+  const run = reviveNow(profile, profile.pages.get(state.target) || state, deadlineAt, url);
   profile.reviving = run;
   try { return await run; } finally { if (profile.reviving === run) profile.reviving = null; }
 }
-async function reviveNow(profile, state, deadlineAt) {
+async function reviveNow(profile, state, deadlineAt, url) {
   // its own budget: a revive that starts late in its op still gets a real attach
   const left = () => Math.max(REVIVE_MIN_MS, deadlineAt - Date.now());
-  log('info', `revive ${profile.name}:${state.target}`);
-  let restarted = false;
+  const why = (err) => String(err && err.message).split('\n')[0].slice(0, 200);
+  let renderer = null; // the companion's answer: whether its renderer was gone
   if (profile.kind === 'companion' && profile.control) {
     const view = await withTimeout(profile.control.viewOf(state.target), Math.min(3000, left()), 'browser_timeout', 'the companion did not answer').catch(() => null);
-    if (view) restarted = await withTimeout(profile.control.call('revive', view), Math.min(3000, left()), 'browser_timeout', 'the companion did not answer').then(() => true).catch((err) => { log('debug', `revive: companion: ${err.message}`); return false; });
+    if (view) {
+      const answer = await withTimeout(profile.control.call('revive', { view_id: view, url: url || null }), Math.min(3000, left()), 'browser_timeout', 'the companion did not answer').catch((err) => { log('debug', `revive: companion: ${why(err)}`); return null; });
+      if (answer) renderer = Boolean(answer.crashed);
+    }
   }
-  if (!restarted && state.session) {
-    await withTimeout(state.session.send('Page.reload', {}), Math.min(CDP_CALL_MS, left()), 'browser_timeout', 'the tab did not reload').catch((err) => fail('tab_crashed', crashedText(`it did not load again: ${String(err.message).split('\n')[0]}`)));
+  let loading = renderer === true && Boolean(url);
+  if (renderer === null && state.session) {
+    // a Chromium tab, or an older companion without revive
+    const [method, params] = url ? ['Page.navigate', { url }] : ['Page.reload', {}];
+    await withTimeout(state.session.send(method, params), Math.min(CDP_CALL_MS, left()), 'browser_timeout', 'the tab did not load').catch((err) => fail('tab_crashed', crashedText(`it did not load again: ${why(err)}`)));
+    loading = Boolean(url);
   }
-  const browser = retire(profile);
-  await closeBounded(browser);
-  try {
-    if (profile.kind === 'companion') await attachCompanion(profile, profile.port, left(), profile.nonce, profile.remote);
-    else await attach(profile, profile.port, left(), profile.pinDashboard);
-  } catch (err) {
-    // herdr attaches it again on its next call (the profile is not attached any more)
-    if (profiles.get(profile.name) === profile) event('browser', { profile: profile.name, kind: 'detached', detail: `revive: ${String(err && err.message).split('\n')[0].slice(0, 200)}` });
-    throw new OpError('browser_host_restarted', `the tab's page loads again, but the browser connection could not be renewed (${String(err && err.message).split('\n')[0].slice(0, 200)}); retry`);
+  log('info', `revive ${profile.name}:${state.target} renderer ${renderer === null ? 'reloaded over CDP' : renderer ? 'was gone' : 'was alive'}${state.crashed ? ', attaching again' : ''}`);
+  let fresh = state;
+  if (state.crashed) {
+    const browser = retire(profile);
+    await closeBounded(browser);
+    try {
+      if (profile.kind === 'companion') await attachCompanion(profile, profile.port, left(), profile.nonce, profile.remote);
+      else await attach(profile, profile.port, left(), profile.pinDashboard);
+    } catch (err) {
+      // herdr attaches it again on its next call (the profile is not attached any more)
+      if (profiles.get(profile.name) === profile) event('browser', { profile: profile.name, kind: 'detached', detail: `revive: ${why(err)}` });
+      throw new OpError('browser_host_restarted', `the tab's page loads again, but the browser connection could not be renewed (${why(err)}); retry`);
+    }
+    fresh = await waitTracked(profile, state.target, Date.now() + Math.min(5000, left()));
+    if (fresh.crashed) fail('tab_crashed', crashedText('it crashed again'));
   }
-  const fresh = await waitTracked(profile, state.target, Date.now() + Math.min(5000, left()));
-  if (fresh.crashed) fail('tab_crashed', crashedText('it crashed again'));
-  return fresh;
+  event('tab', { profile: profile.name, target: state.target, kind: 'revived' });
+  return { state: fresh, loading };
+}
+
+/** Whether a page's renderer answers (a short evaluate). */
+const pageAnswers = (state) => withTimeout(state.page.evaluate('1'), 1500, 'x', 'x').then(() => true, () => false);
+
+/** Before a connection to a companion: every crashed view loads again (a crashed target's
+ *  page init can hold Playwright's connect), through the control page over a raw DevTools
+ *  socket. The tabs it revived are told to herdr once the profile is attached. */
+async function reviveCrashedViews(profile, port) {
+  const answer = await rawEvaluate(port, CONTROL_URL_PREFIX, 'globalThis.__herdrCompanion && globalThis.__herdrCompanion.reviveCrashed ? globalThis.__herdrCompanion.reviveCrashed() : []', 2500).catch((err) => { log('debug', `revive crashed views: ${err.message}`); return null; });
+  const revived = Array.isArray(answer) ? answer.filter((v) => v && v.target_id).map((v) => String(v.target_id)) : [];
+  if (revived.length) log('info', `attach ${profile.name}:${port}: ${revived.length} crashed view(s) loaded again first`);
+  return revived;
 }
 
 /** Fork (companion dialogs): pages' alert / confirm / prompt live in the
@@ -840,6 +877,8 @@ const ops = {
   async attach({ profile: name, args, deadline_ms }) {
     let profile = profiles.get(name);
     if (!profile) { profile = new Profile(name); profiles.set(name, profile); }
+    // herdr's list of its shown pages without network (a restarted sidecar knows none)
+    if (Array.isArray(args.no_network)) for (const target of args.no_network) if (typeof target === 'string' && target) profile.noNetwork.add(target);
     if (args.kind === 'companion') return attachCompanion(profile, args.port, deadline_ms, String(args.nonce || ''), args.remote === true);
     return attach(profile, args.port, deadline_ms, args.pin_dashboard);
   },
@@ -913,8 +952,23 @@ const ops = {
     const profile = needProfile(name);
     let state = needPage(profile, target);
     const deadlineAt = Date.now() + deadline_ms;
-    // a crashed tab (seen here, or by herdr through the companion) loads again first
-    if (state.crashed || args.crashed) state = await revive(profile, state, deadlineAt);
+    // a crashed tab (seen here, or by herdr through the companion: then only when its page
+    // does not answer) loads the address in a new renderer
+    if (state.crashed || (args.crashed && !(await pageAnswers(state)))) {
+      const before = state.page.url();
+      const revived = await revive(profile, state, deadlineAt, args.url);
+      state = revived.state;
+      if (revived.loading) {
+        state.inflight++;
+        try {
+          // the new address committed (or the same one asked again), then its load state
+          await state.page.waitForURL((u) => u.href === args.url || u.href !== before, { waitUntil: waitUntilOf(args.wait), timeout: Math.max(1000, deadlineAt - Date.now() - 500) })
+            .catch((err) => { throw new OpError(/Timeout/i.test(err.message) ? 'browser_timeout' : 'navigation_failed', err.message.split('\n')[0] + ' (the tab loads again; try browser read)'); });
+          await settle(state, args.wait);
+        } finally { state.inflight--; }
+        return { result: { revived: true }, page: await pageInfo(state) };
+      }
+    }
     await guardDialog(state);
     state.inflight++;
     let response = null;
@@ -931,10 +985,11 @@ const ops = {
     const profile = needProfile(name);
     let state = needPage(profile, target);
     const deadlineAt = Date.now() + deadline_ms;
-    if (state.crashed || args.crashed) {
+    if (state.crashed || (args.crashed && !(await pageAnswers(state)))) {
       // a crashed tab: only a reload brings it back (its history needs a live page)
       if (args.action !== 'reload') fail('tab_crashed', crashedText());
-      state = await revive(profile, state, deadlineAt);
+      const revived = await revive(profile, state, deadlineAt, null);
+      state = revived.state;
       await state.page.waitForLoadState('domcontentloaded', { timeout: Math.max(1000, deadlineAt - Date.now() - 500) }).catch(() => {});
       await settle(state, null);
       return { result: { moved: true, revived: true }, page: await pageInfo(state) };
@@ -1500,7 +1555,10 @@ const ops = {
       targetId = await profile.serial(() => createTarget(profile, 'about:blank', !args.focus), Math.min(deadline_ms, 10000));
     }
     const state = await waitTracked(profile, targetId, deadlineAt);
-    if (!allowNetwork) await blockNetwork(state).catch((err) => log('debug', `show: network block: ${err.message}`));
+    if (!allowNetwork) {
+      profile.noNetwork.add(targetId);
+      await blockNetwork(state).catch((err) => log('debug', `show: network block: ${err.message}`));
+    }
     state.inflight++;
     try {
       if (profile.kind === 'companion') await state.page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
@@ -1605,6 +1663,7 @@ const remoteOps = {
     const targetId = await viewTarget(profile, answer, (u) => u.startsWith(`herdr-file://${token}/`) || (viewId && u === VIEW_MARKER + viewId), deadlineAt);
     profile.control.remember(targetId, viewId);
     const state = await waitTracked(profile, targetId, deadlineAt);
+    profile.noNetwork.add(targetId);
     await blockNetwork(state).catch((err) => log('debug', `show_remote: network block: ${err.message}`));
     state.inflight++;
     // the file comes through the link: the view may still be at its blank marker page
@@ -1719,6 +1778,13 @@ function imageSize(buffer, type) {
 
 // Ops that work on a page: the activity frame pulses while they run and stays, calmer, for the directive's window after.
 const PAGE_OPS = new Set(['navigate', 'history', 'read', 'links', 'screenshot', 'console', 'network', 'wait', 'scroll', 'eval', 'act', 'dialog', 'focus', 'select']);
+/** `promise`, cut with tab_crashed when the page crashes first; its waiter goes with it. */
+function untilCrash(state, promise) {
+  let cut;
+  const crashed = new Promise((_, reject) => { cut = reject; });
+  state.crashWaiters.add(cut);
+  return Promise.race([promise, crashed]).finally(() => state.crashWaiters.delete(cut));
+}
 function pageOf(name, target) {
   const profile = profiles.get(name);
   const state = profile && target ? profile.pages.get(target) : null;
@@ -1752,7 +1818,7 @@ async function handle(req) {
   };
   // Fork (sidecar health): a crashed tab answers at once (its page is dead for good); an op
   // running when it crashes is cut then
-  const crashWatch = req.target && !CRASH_SAFE_OPS.has(req.op) ? pageOf(req.profile, req.target) : null;
+  const crashWatch = req.target && !CRASH_PASS_OPS.has(req.op) ? pageOf(req.profile, req.target) : null;
   const startedOn = req.target ? pageOf(req.profile, req.target) : null;
   if (crashWatch && crashWatch.crashed) return send({ id: req.id, ok: false, error: { code: 'tab_crashed', message: crashedText() } });
   let state = activity && PAGE_OPS.has(req.op) ? activityPage(req.profile, req.target) : null;
@@ -1771,7 +1837,7 @@ async function handle(req) {
   begun();
   try {
     if (refused) throw refused;
-    const run = () => (crashWatch ? Promise.race([call(deadline), crashWatch.crashSignal]) : call(deadline));
+    const run = () => (crashWatch ? untilCrash(crashWatch, call(deadline)) : call(deadline));
     const out = await (queued || withTimeout(run(), deadline, 'browser_timeout', `${req.op} exceeded ${deadline} ms`));
     if (activity && req.op === 'open' && out && out.result && out.result.target) {
       // The tab an agent just opened: frame up, grouped.

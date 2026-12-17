@@ -1315,11 +1315,24 @@ pub fn process_exists(pid: u32) -> bool {
     }
 }
 
-/// Fork (sidecar health): what describes a stuck process here: a 3 s stack sample and its
-/// open files. Run bounded by the caller.
-pub(crate) fn process_diagnostic_commands(pid: u32) -> Vec<super::DiagnosticCommand> {
+/// Fork (sidecar health): what describes a stuck process here: a 3 s stack sample (into
+/// `sample_file`) and its open files. Run bounded by the caller.
+pub(crate) fn process_diagnostic_commands(
+    pid: u32,
+    sample_file: &std::path::Path,
+) -> Vec<super::DiagnosticCommand> {
     vec![
-        super::DiagnosticCommand::new("sample", "/usr/bin/sample", &[&pid.to_string(), "3"]),
+        // -file: its report goes next to the capture, not to a copy under /tmp
+        super::DiagnosticCommand::new(
+            "sample",
+            "/usr/bin/sample",
+            &[
+                &pid.to_string(),
+                "3",
+                "-file",
+                &sample_file.to_string_lossy(),
+            ],
+        ),
         super::DiagnosticCommand::new(
             "lsof",
             "/usr/sbin/lsof",

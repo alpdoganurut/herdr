@@ -1833,6 +1833,12 @@
           "description": "Relaunch a profile that has run before with `--restore-last-session`, so the tabs from before a quit come back."
         },
         {
+          "key": "browser.sidecar_watchdog",
+          "type": "boolean",
+          "default": "true",
+          "description": "Restart herdr's browser driver (the Playwright sidecar) by itself when it stops reading the browser: two failed DevTools pings while the browser answers, or a companion attach blocked twice while the companion answers. A stack sample and its open files are saved under the browser home's `diagnostics/` first. `false` leaves it to `herdr browser sidecar restart`."
+        },
+        {
           "key": "browser.read_max_chars",
           "type": "integer",
           "default": "20000",

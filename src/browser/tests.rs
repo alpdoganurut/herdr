@@ -4140,3 +4140,189 @@ fn a_detached_profile_is_attached_again_by_the_next_call() {
     assert_eq!(attaches(&shared), 2);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+fn cdp_failing(shared: &Shared, profile: &str) {
+    shared.lock().unwrap().cdp_ping = Some(
+        json!({ "profiles": { profile: { "attached": true, "ok": false, "code": "cdp_timeout" } } }),
+    );
+}
+
+/// After a watchdog restart, the next one waits out its cooldown; `[browser] sidecar_watchdog =
+/// false` never restarts; a DevTools socket that received a moment ago is being read.
+#[test]
+fn the_watchdog_has_a_cooldown_a_switch_and_a_receive_veto() {
+    let (hub, shared, _stream, home) = hub("sidecar-cooldown");
+    let actor = pane("w2:pA");
+    hub.set_devtools_probe_for_test(Some(true));
+    hub.run(&actor, params(open_op("https://a.test/")))
+        .expect("open attaches main");
+    // received 500 ms ago: no failure counts
+    shared.lock().unwrap().cdp_ping = Some(json!({
+        "profiles": { "main": { "attached": true, "ok": false, "code": "cdp_timeout" } },
+        "cdp_last_rx": { "main": 500 }
+    }));
+    for _ in 0..3 {
+        hub.check_sidecar_health();
+    }
+    assert!(hub.has_host(), "a socket being read is not wedged");
+    cdp_failing(&shared, "main");
+    hub.check_sidecar_health();
+    hub.check_sidecar_health();
+    assert!(!hub.has_host(), "restarted");
+    // a fresh sidecar that wedges at once: the cooldown holds the next restart
+    let (shared, _stream2) = fake_host(&hub);
+    hub.run(&actor, params(open_op("https://b.test/")))
+        .expect("open attaches main again");
+    cdp_failing(&shared, "main");
+    for _ in 0..3 {
+        hub.check_sidecar_health();
+    }
+    assert!(hub.has_host(), "within the cooldown: no second restart");
+    let _ = std::fs::remove_dir_all(&home);
+
+    // the switch off: never
+    let home = temp_home("sidecar-switch");
+    let hub = BrowserHub::with_home(
+        BrowserConfig {
+            sidecar_watchdog: false,
+            ..window_config()
+        },
+        home.clone(),
+    );
+    hub.set_profile_running_for_test("main", 0, 4321);
+    let (shared, _stream3) = fake_host(&hub);
+    hub.set_devtools_probe_for_test(Some(true));
+    hub.run(&actor, params(open_op("https://a.test/")))
+        .expect("open attaches main");
+    cdp_failing(&shared, "main");
+    for _ in 0..4 {
+        hub.check_sidecar_health();
+    }
+    assert!(hub.has_host(), "sidecar_watchdog = false never restarts");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A blocked companion attach restarts the sidecar at most every 5 minutes, apart from the
+/// watchdog's own cooldown.
+#[test]
+fn a_blocked_companion_attach_restarts_the_sidecar_once_per_cooldown() {
+    let (hub, shared, _stream, home) = hub("sidecar-attach-cooldown");
+    let blocked = |shared: &Shared| {
+        shared.lock().unwrap().errors.push((
+            "attach".into(),
+            "attach_timeout".into(),
+            "the companion did not accept the CDP connection: Timeout".into(),
+        ));
+    };
+    blocked(&shared);
+    hub.set_devtools_probe_for_test(Some(true));
+    let err = hub.host_register(&register_params("a")).unwrap_err();
+    assert_eq!(err.code, "browser_host_restarted", "{}", err.message);
+    assert!(!hub.has_host());
+    let (shared, _stream2) = fake_host(&hub);
+    blocked(&shared);
+    let err = hub.host_register(&register_params("a")).unwrap_err();
+    assert_eq!(
+        err.code, "attach_blocked",
+        "within its cooldown: {}",
+        err.message
+    );
+    assert!(hub.has_host(), "not restarted twice in 5 minutes");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The sidecar's `revived` clears the crash mark whatever the navigation does next.
+#[test]
+fn a_revived_event_clears_the_crash_mark() {
+    let (hub, shared, _stream, home) = hub("sidecar-revived");
+    let actor = pane("w2:pA");
+    let opened = hub
+        .run(&actor, params(open_op("https://a.test/")))
+        .expect("open");
+    let target = opened
+        .tab
+        .as_deref()
+        .and_then(|tab| {
+            hub.with_state(|state| state.resolve_tab("main", tab).map(|r| r.target_id.clone()))
+        })
+        .expect("target");
+    shared.lock().unwrap().events.push(
+        json!({ "event": "tab", "profile": "main", "target": target, "kind": "crashed" })
+            .to_string(),
+    );
+    let console = || {
+        params(BrowserOp::Console {
+            level: None,
+            since: None,
+            max: None,
+        })
+    };
+    hub.run(&actor, console()).expect("console");
+    assert!(hub.tab_crashed_for_test("main", &target));
+    // the revive ran, then its navigation timed out: the tab is no longer crashed
+    {
+        let mut state = shared.lock().unwrap();
+        state.events.push(
+            json!({ "event": "tab", "profile": "main", "target": target, "kind": "revived" })
+                .to_string(),
+        );
+        state
+            .errors
+            .push(("navigate".into(), "browser_timeout".into(), "slow".into()));
+    }
+    let err = hub
+        .run(
+            &actor,
+            params(BrowserOp::Navigate {
+                url: "https://a.test/slow".into(),
+                wait: None,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "browser_timeout", "{}", err.message);
+    assert!(!hub.tab_crashed_for_test("main", &target));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A fresh sidecar is told the shown pages without network at its attach.
+#[test]
+fn an_attach_carries_the_shown_pages_without_network() {
+    let (hub, _shared, _stream, home) = hub("sidecar-no-network");
+    let actor = pane("w2:pD");
+    let file = home.join("report.html");
+    std::fs::write(&file, "<h1>hi</h1>").unwrap();
+    let shown = hub
+        .run(
+            &actor,
+            params(BrowserOp::Show {
+                file: file.display().to_string(),
+                allow_network: false,
+                page_api: false,
+                watch: false,
+                focus: false,
+                title: None,
+            }),
+        )
+        .expect("show");
+    let target = shown
+        .tab
+        .as_deref()
+        .and_then(|tab| {
+            hub.with_state(|state| state.resolve_tab("main", tab).map(|r| r.target_id.clone()))
+        })
+        .expect("target");
+    hub.sidecar_restart_now().expect("restart");
+    let (shared, _stream2) = fake_host(&hub);
+    hub.run(&actor, params(open_op("https://a.test/")))
+        .expect("open attaches again");
+    let attach = shared
+        .lock()
+        .unwrap()
+        .ops
+        .iter()
+        .find(|(op, _, _)| op == "attach")
+        .cloned()
+        .expect("attach");
+    assert_eq!(attach.2["no_network"], json!([target]));
+    let _ = std::fs::remove_dir_all(&home);
+}

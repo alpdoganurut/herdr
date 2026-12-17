@@ -214,6 +214,7 @@ class Companion {
       downloadContext: (id) => this.downloadContext(id),
     });
     this.pageRates = new Map(); // view_id -> RateLimit (page API)
+    this.testArea = null; // a test run's forced room for pages (`__layout`)
     // pages' alert / confirm / prompt (src/dialogs.js), shown in the dialog card over the page
     this.dialogs = new DialogBook({ onChange: () => this.onDialogsChanged() });
     this.dialogView = null;
@@ -1372,12 +1373,17 @@ class Companion {
           return { ok: true, view_id: String(r.view_id), held };
         }
         case 'revive': {
-          // a view id: its crashed page loads its address again in a new renderer (herdr's
-          // navigate or reload of a crashed tab; herdr navigates it on from there)
-          const crashed = this.views.revive(String(a || ''));
-          if (crashed === null) return errOut('view_not_found', `no view ${a}`);
-          return { ok: true, view_id: String(a), crashed };
+          // {view_id, url?} (or a bare view id): a crashed page loads again in a new renderer,
+          // `url` for herdr's navigate, its own address for a reload; a live one is left alone
+          const r = a && typeof a === 'object' ? a : { view_id: a };
+          const id = String(r.view_id || '');
+          const crashed = this.views.revive(id, typeof r.url === 'string' ? r.url : null);
+          if (crashed === null) return errOut('view_not_found', `no view ${id}`);
+          return { ok: true, view_id: id, crashed };
         }
+        case 'reviveCrashed':
+          // every crashed page loads its address again (the sidecar, before it connects)
+          return this.views.reviveCrashed();
         case 'close': {
           const hit = this.closeView(a);
           if (!hit) return errOut('view_not_found', `no view ${a}`);

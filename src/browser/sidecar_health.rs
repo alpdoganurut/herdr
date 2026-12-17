@@ -39,6 +39,8 @@ pub const ATTACH_RESTART_COOLDOWN: Duration = Duration::from_secs(300);
 /// A companion crash report this soon after the tab was revived is the revived crash's own
 /// (its reports come in batches, after the sidecar saw the crash): it marks nothing.
 const STALE_REPORT: Duration = Duration::from_secs(10);
+/// A DevTools socket that received anything this recently is being read: no restart.
+const CDP_RX_RECENT_MS: u64 = 3000;
 /// How long the browser's `/json/version` may take to show it is alive.
 const DEVTOOLS_PROBE: Duration = Duration::from_millis(1500);
 
@@ -73,8 +75,25 @@ impl SidecarRestart {
     }
 
     /// Captured before the kill: a stuck process only (not a hand restart).
-    fn diagnose(self) -> bool {
+    fn should_capture_diagnostics(self) -> bool {
         !matches!(self, Self::Manual)
+    }
+
+    /// The cooldown stamp it sets and obeys (none for a hand restart).
+    fn stamp(self, hub: &BrowserHub) -> Option<&std::sync::Mutex<Option<Instant>>> {
+        match self {
+            Self::MissedPings | Self::CdpPings => Some(&hub.inner.watchdog_restart_at),
+            Self::AttachBlocked => Some(&hub.inner.attach_restart_at),
+            Self::Manual => None,
+        }
+    }
+
+    /// The least time between two restarts of this kind.
+    fn cooldown(self) -> Duration {
+        match self {
+            Self::AttachBlocked => ATTACH_RESTART_COOLDOWN,
+            _ => WATCHDOG_COOLDOWN,
+        }
     }
 }
 
@@ -140,6 +159,7 @@ impl BrowserHub {
             self.set_cdp_failures(0);
             return;
         }
+        let mut last_rx = Value::Null;
         let failing: Vec<String> = match self.request(
             "cdp_ping",
             None,
@@ -147,16 +167,24 @@ impl BrowserHub {
             json!({ "budget_ms": CDP_PING_BUDGET.as_millis() as u64 }),
             CDP_PING_TIMEOUT,
         ) {
-            Ok(reply) => attached
-                .iter()
-                .filter(|name| {
-                    let profile = &reply.result["profiles"][name.as_str()];
-                    profile["attached"].as_bool() == Some(true)
-                        && profile["ok"].as_bool() == Some(false)
-                        && profile["code"].as_str() == Some("cdp_timeout")
-                })
-                .cloned()
-                .collect(),
+            Ok(reply) => {
+                last_rx = reply.result["cdp_last_rx"].clone();
+                attached
+                    .iter()
+                    .filter(|name| {
+                        let profile = &reply.result["profiles"][name.as_str()];
+                        // a socket that received a moment ago is being read (a slow browser)
+                        let reading = last_rx[name.as_str()]
+                            .as_u64()
+                            .is_some_and(|ms| ms < CDP_RX_RECENT_MS);
+                        profile["attached"].as_bool() == Some(true)
+                            && profile["ok"].as_bool() == Some(false)
+                            && profile["code"].as_str() == Some("cdp_timeout")
+                            && !reading
+                    })
+                    .cloned()
+                    .collect()
+            }
             // the stdio ping answered a moment ago: no answer at all counts too
             Err(err) if err.code == "browser_timeout" => attached,
             // an older sidecar (unknown_op) or a restart under way: no verdict
@@ -186,8 +214,9 @@ impl BrowserHub {
                 None => return,
             }
         };
-        tracing::warn!(event = "browser.host.cdp_ping", profiles = ?failing, failures, "the sidecar's DevTools connection did not answer while the browser did");
-        if failures >= CDP_PING_MISSES && self.watchdog_may_restart(WATCHDOG_COOLDOWN) {
+        let watchdog = self.config().sidecar_watchdog;
+        tracing::warn!(event = "browser.host.cdp_ping", profiles = ?failing, failures, cdp_last_rx = %last_rx, watchdog, "the sidecar's DevTools connection did not answer while the browser did");
+        if failures >= CDP_PING_MISSES && watchdog && self.may_restart(SidecarRestart::CdpPings) {
             self.restart_sidecar(SidecarRestart::CdpPings);
         }
     }
@@ -198,13 +227,14 @@ impl BrowserHub {
         }
     }
 
-    /// Outside `cooldown` since the last automatic restart.
-    pub(super) fn watchdog_may_restart(&self, cooldown: Duration) -> bool {
-        self.inner
-            .watchdog_restart_at
-            .lock()
-            .unwrap()
-            .is_none_or(|at| at.elapsed() >= cooldown)
+    /// Outside the cooldown of a restart of this kind.
+    fn may_restart(&self, why: SidecarRestart) -> bool {
+        why.stamp(self).is_none_or(|stamp| {
+            stamp
+                .lock()
+                .unwrap()
+                .is_none_or(|at| at.elapsed() >= why.cooldown())
+        })
     }
 
     /// The DevTools port of a profile herdr knows: the companion's lease, else the running
@@ -238,31 +268,47 @@ impl BrowserHub {
     /// process only, never a test's fake), then its process group goes; the next browser
     /// call starts a fresh one and attaches again (the browsers and their tabs stay). Whether
     /// one was running.
+    /// The stuck one is unlinked at once (the next call starts a fresh one); its capture and
+    /// its stop run on a thread of their own, outside every lock and caller (a companion's
+    /// attach holds its profile lock).
     pub(super) fn restart_sidecar(&self, why: SidecarRestart) -> bool {
-        let link = self
-            .inner
-            .host
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|link| (link.generation, link.pid, link.child.is_some()));
-        let Some((generation, pid, own_process)) = link else {
+        let generation = match self.inner.host.lock().unwrap().as_ref() {
+            Some(link) => link.generation,
+            None => return false,
+        };
+        if let Some(stamp) = why.stamp(self) {
+            *stamp.lock().unwrap() = Some(Instant::now());
+        }
+        let reason = why.reason();
+        let Some((pid, child)) =
+            self.unlink_host(generation, Some(format!("{reason}; restarting")))
+        else {
             return false;
         };
-        let reason = why.reason();
-        let diagnostics = (why.diagnose() && own_process)
-            .then(|| crate::browser::diagnostics::capture(&self.inner.home, "sidecar", pid, reason))
-            .flatten();
-        if let Some(path) = &diagnostics {
-            tracing::warn!(event = "browser.host.diagnostics", pid, path = %path.display(), "captured the stuck sidecar's stack sample and open files");
+        // only this process's own child is ever sampled or signalled (a test's fake has none)
+        let Some(mut child) = child else {
+            return true;
+        };
+        let home = self.inner.home.clone();
+        let capture = why.should_capture_diagnostics();
+        let spawned = std::thread::Builder::new()
+            .name("herdr-browser-sidecar-stop".into())
+            .spawn(move || {
+                if capture {
+                    if let Some(path) =
+                        crate::browser::diagnostics::capture(&home, "sidecar", pid, reason)
+                    {
+                        tracing::warn!(event = "browser.host.diagnostics", pid, path = %path.display(), "captured the stuck sidecar's stack sample and open files");
+                    }
+                }
+                super::host::kill_group(pid);
+                let _ = child.wait();
+            });
+        if let Err(err) = spawned {
+            // the child went with the closure: its process group is still ours to stop
+            tracing::warn!(event = "browser.host.exit", pid, %err, "no thread for the sidecar's stop; stopping it now");
+            super::host::kill_group(pid);
         }
-        if why != SidecarRestart::Manual {
-            *self.inner.watchdog_restart_at.lock().unwrap() = Some(Instant::now());
-        }
-        let note = diagnostics
-            .map(|path| format!("{reason}; restarted (diagnostics: {})", path.display()))
-            .unwrap_or_else(|| format!("{reason}; restarted"));
-        self.drop_host(generation, Some(note));
         true
     }
 
@@ -297,7 +343,10 @@ impl BrowserHub {
     /// registration deadline counts again, so the companion's next try meets a fresh sidecar
     /// instead of herdr killing a healthy companion. Whether it was restarted.
     pub(super) fn restart_sidecar_for_blocked_attach(&self, port: u16) -> bool {
-        if !self.watchdog_may_restart(ATTACH_RESTART_COOLDOWN) || !self.devtools_answers(port) {
+        if !self.config().sidecar_watchdog
+            || !self.may_restart(SidecarRestart::AttachBlocked)
+            || !self.devtools_answers(port)
+        {
             return false;
         }
         if self.inner.host.lock().unwrap().is_none() {
@@ -308,11 +357,24 @@ impl BrowserHub {
         self.restart_sidecar(SidecarRestart::AttachBlocked)
     }
 
+    /// The targets of `profile`'s shown pages without network (an attach's `no_network`).
+    pub(super) fn no_network_targets(&self, profile: &str) -> Vec<String> {
+        self.inner
+            .no_network_views
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|key| key.profile == profile)
+            .map(|key| key.target_id.clone())
+            .collect()
+    }
+
     // ----- crashed tabs ---------------------------------------------------
 
     /// A tab's page crashed (`detail`: why, and the exit code, when the companion said).
     pub(super) fn note_tab_crashed(&self, key: TabKey, detail: Option<&str>) {
         let detail = detail.unwrap_or_default().trim().to_string();
+        tracing::debug!(event = "browser.tab.crash_mark", profile = %key.profile, target = %key.target_id, %detail, "set");
         self.inner
             .crashed_tabs
             .lock()
@@ -341,15 +403,18 @@ impl BrowserHub {
         }
     }
 
-    /// The `tab_crashed` error of a marked tab, with what the companion said when it did.
-    pub(super) fn crashed_error(&self, key: &TabKey) -> BrowserError {
-        let detail = self.inner.crashed_tabs.lock().unwrap().get(key).cloned();
-        tab_crashed(detail.as_deref())
-    }
-
     /// The tab closed or came back (`revived`: a navigate or reload brought it back).
     pub(super) fn forget_tab_crash(&self, key: &TabKey, revived: bool) {
-        self.inner.crashed_tabs.lock().unwrap().remove(key);
+        if self
+            .inner
+            .crashed_tabs
+            .lock()
+            .unwrap()
+            .remove(key)
+            .is_some()
+        {
+            tracing::debug!(event = "browser.tab.crash_mark", profile = %key.profile, target = %key.target_id, revived, "cleared");
+        }
         let mut revived_tabs = self.inner.revived_tabs.lock().unwrap();
         revived_tabs.retain(|_, at| at.elapsed() < STALE_REPORT);
         if revived {

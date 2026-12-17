@@ -870,14 +870,33 @@ class ViewManager {
     if (this.hooks.onGone) this.hooks.onGone(viewId);
   }
 
-  // A crashed page loads its address again in a new renderer (herdr navigates it on from
-  // there). Answers whether its renderer was gone; null: no such view.
-  revive(viewId) {
-    const wc = liveWc(this.live.get(viewId));
+  // A crashed page loads again in a new renderer: `url` (herdr's navigate; a web page's
+  // only, through the remote gate like any load), else its own address (a reload). A page
+  // whose renderer lives is left alone. Answers whether its renderer was gone; null: no such
+  // view.
+  revive(viewId, url) {
+    const rec = this.live.get(viewId);
+    const wc = liveWc(rec);
     if (!wc) return null;
-    const crashed = wc.isCrashed();
-    wc.loadURL(wc.getURL() || 'about:blank').catch(() => {}); // failures surface as did-fail-load
-    return crashed;
+    if (!wc.isCrashed()) return false;
+    const to = url && rec.entry.kind !== 'html_view' && /^(https?:|about:blank)/i.test(url) ? url : null;
+    if (to) this._load(rec, wc, to);
+    else wc.loadURL(wc.getURL() || 'about:blank').catch(() => {}); // failures surface as did-fail-load
+    return true;
+  }
+
+  // Every crashed page loads its address again (before a DevTools client connects: a crashed
+  // target can hold its connect). Answers the views it revived, {view_id, target_id}.
+  reviveCrashed() {
+    const out = [];
+    for (const [id, rec] of this.live) {
+      const wc = liveWc(rec);
+      if (!wc || !wc.isCrashed()) continue;
+      wc.loadURL(wc.getURL() || 'about:blank').catch(() => {});
+      out.push({ view_id: id, target_id: rec.target });
+    }
+    if (out.length) this.log('revived crashed views', out.map((v) => v.view_id).join(' '));
+    return out;
   }
 
   navState(viewId) {

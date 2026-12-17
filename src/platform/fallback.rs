@@ -269,7 +269,10 @@ pub fn process_exists(_pid: u32) -> bool {
 }
 
 /// Fork (sidecar health): no stuck-process diagnostics on this platform.
-pub(crate) fn process_diagnostic_commands(_pid: u32) -> Vec<super::DiagnosticCommand> {
+pub(crate) fn process_diagnostic_commands(
+    _pid: u32,
+    _sample_file: &std::path::Path,
+) -> Vec<super::DiagnosticCommand> {
     Vec::new()
 }
 

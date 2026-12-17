@@ -959,7 +959,10 @@ pub fn process_exists(pid: u32) -> bool {
 
 /// Fork (sidecar health): what describes a stuck process here: its open files. Run bounded
 /// by the caller.
-pub(crate) fn process_diagnostic_commands(pid: u32) -> Vec<super::DiagnosticCommand> {
+pub(crate) fn process_diagnostic_commands(
+    pid: u32,
+    _sample_file: &std::path::Path,
+) -> Vec<super::DiagnosticCommand> {
     vec![super::DiagnosticCommand::new(
         "lsof",
         "lsof",

@@ -19,6 +19,7 @@ const OPENABLE = /^(https?|about):/i;
 const POPUP_CAP = 2;
 // A popup is never larger than this, nor than the work area of the display it opens on.
 const POPUP_MAX = { width: 1280, height: 1000 };
+const { MIN_PAGE_WIDTH, MIN_PAGE_HEIGHT } = require('./page-bounds.js');
 
 // window.open's features string as the HTML spec tokenizes it ("tokenize the features
 // argument"): name -> value, both lowercased; separators are ASCII whitespace, '=' and ','.
@@ -68,10 +69,16 @@ function noOpener(features) {
   return boolFeature(map, 'noopener') || boolFeature(map, 'noreferrer');
 }
 
-// A popup's bounds kept inside `area` (its display's work area) and at most POPUP_MAX.
+// A popup's bounds kept inside `area` (its display's work area), at most POPUP_MAX and at
+// least the smallest page size (page-bounds.js: a page laid out at a width or height near 0
+// can loop until it runs out of memory), as far as the area allows.
 function clampBounds(b, area) {
-  const width = Math.max(1, Math.min(b.width, area.width, POPUP_MAX.width));
-  const height = Math.max(1, Math.min(b.height, area.height, POPUP_MAX.height));
+  const fit = (want, room, max, min) => {
+    const n = Number.isFinite(want) ? want : min;
+    return Math.max(1, Math.min(Math.max(n, min), room, max));
+  };
+  const width = fit(b.width, area.width, POPUP_MAX.width, MIN_PAGE_WIDTH);
+  const height = fit(b.height, area.height, POPUP_MAX.height, MIN_PAGE_HEIGHT);
   const x = Math.min(Math.max(b.x, area.x), area.x + area.width - width);
   const y = Math.min(Math.max(b.y, area.y), area.y + area.height - height);
   return { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) };

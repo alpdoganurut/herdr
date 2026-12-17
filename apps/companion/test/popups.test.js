@@ -74,6 +74,10 @@ test('a popup is kept inside the work area and at most POPUP_MAX', () => {
   const off = clampBounds({ x: 5000, y: 5000, width: 400, height: 300 }, area);
   assert.deepStrictEqual(off, { x: 1040, y: 600, width: 400, height: 300 });
   assert.strictEqual(POPUP_CAP, 2);
+  // a tiny or empty popup gets the smallest page size (a page at 0 wide can loop), as far as
+  // the area allows
+  assert.deepStrictEqual(clampBounds({ x: 100, y: 100, width: 1, height: 0 }, area), { x: 100, y: 100, width: 320, height: 200 });
+  assert.deepStrictEqual(clampBounds({ x: 0, y: 0, width: NaN, height: 300 }, { x: 0, y: 0, width: 200, height: 900 }), { x: 0, y: 0, width: 200, height: 300 });
 });
 
 test("a remote companion's popups have no DevTools; a local one's are as before", () => {

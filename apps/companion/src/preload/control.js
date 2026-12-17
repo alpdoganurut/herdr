@@ -12,7 +12,8 @@ contextBridge.exposeInMainWorld('__herdrCompanion', {
   focus: (viewId) => call('focus', viewId),
   paint: (args) => call('paint', args), // {view_id, ms}: a hidden view paints for a capture (ms 0: let go)
   close: (viewId) => call('close', viewId),
-  revive: (viewId) => call('revive', viewId), // a crashed page loads its address again (a new renderer)
+  revive: (args) => call('revive', args), // {view_id, url?}: a crashed page loads again (a new renderer); a live one is left alone
+  reviveCrashed: () => call('reviveCrashed'), // every crashed page loads its address again: [{view_id, target_id}]
   show: (args) => call('show', args),
   showRemote: (args) => call('showRemote', args), // a remote companion's: {tab_id, opened_by, token, rel, focus, title}
   views: () => call('views'),

@@ -559,6 +559,8 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # extra_args = []
 # Relaunch a profile that has run before with --restore-last-session.
 # restore_tabs = true
+# Restart herdr's browser driver (the sidecar) by itself when it stops reading the browser.
+# sidecar_watchdog = true
 # Characters per page of `browser read` / `browser snapshot` (2000..200000).
 # read_max_chars = 20000
 # snapshot_max_chars = 16000

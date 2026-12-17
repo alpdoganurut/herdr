@@ -4,7 +4,7 @@
 //! `<browser home>/diagnostics/`, the newest few kept.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -22,45 +22,95 @@ const COMMAND_LIMIT: Duration = Duration::from_secs(10);
 /// a new file under `home/diagnostics/`; its path, or `None` when nothing could be written or
 /// this platform has no diagnostics. Blocks for a few seconds: never on a lock or the App lane.
 pub fn capture(home: &Path, what: &str, pid: u32, reason: &str) -> Option<PathBuf> {
-    let commands = crate::platform::process_diagnostic_commands(pid);
-    if commands.is_empty() || pid == 0 {
+    if pid == 0 {
         return None;
     }
     let dir = home.join(DIAGNOSTICS_DIR);
-    fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(format!("{what}-{}-{pid}.txt", super::unix_now()));
+    let stem = format!("{what}-{}-{pid}", super::unix_now());
+    let sample_file = dir.join(format!("{stem}.sample"));
+    let commands = crate::platform::process_diagnostic_commands(pid, &sample_file);
+    capture_with(
+        &dir,
+        &stem,
+        what,
+        &format!("herdr {what} diagnostics, pid {pid}: {reason}"),
+        &commands,
+        &sample_file,
+        Limits::default(),
+    )
+}
+
+/// How long one command may run and how large a capture file may grow.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    command: Duration,
+    file: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            command: COMMAND_LIMIT,
+            file: FILE_CAP,
+        }
+    }
+}
+
+/// [`capture`] with its commands, the file a command writes its own report to (folded into
+/// the capture, then removed) and its limits given.
+fn capture_with(
+    dir: &Path,
+    stem: &str,
+    what: &str,
+    header: &str,
+    commands: &[crate::platform::DiagnosticCommand],
+    side_file: &Path,
+    limits: Limits,
+) -> Option<PathBuf> {
+    if commands.is_empty() {
+        return None;
+    }
+    fs::create_dir_all(dir).ok()?;
+    let path = dir.join(format!("{stem}.txt"));
     let mut file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .open(&path)
         .ok()?;
-    let _ = writeln!(file, "herdr {what} diagnostics, pid {pid}: {reason}");
+    let _ = writeln!(file, "{header}");
     for command in commands {
         let _ = writeln!(
             file,
-            "\n== {} {} ==",
+            "\n== {}: {} {} ==",
+            command.label,
             command.program,
             command.args.join(" ")
         );
         let _ = file.flush();
-        if let Some(note) = run_bounded(&file, command.program, &command.args) {
+        if let Some(note) = run_bounded(&file, command.program, &command.args, limits.command) {
             let _ = writeln!(file, "({note})");
         }
     }
-    if file.metadata().is_ok_and(|meta| meta.len() > FILE_CAP) {
-        let _ = file.set_len(FILE_CAP);
+    // a report a command wrote to a file of its own (macOS sample's -file)
+    if let Ok(mut side) = File::open(side_file) {
+        let _ = writeln!(file, "\n== {} ==", side_file.display());
+        let _ = std::io::copy(&mut (&mut side).take(limits.file), &mut file);
+        let _ = fs::remove_file(side_file);
+    }
+    if file.metadata().is_ok_and(|meta| meta.len() > limits.file) {
+        let _ = file.set_len(limits.file);
         let _ = file.seek(SeekFrom::End(0));
-        let _ = writeln!(file, "\n(cut at {FILE_CAP} bytes)");
+        let _ = writeln!(file, "\n(cut at {} bytes)", limits.file);
     }
     drop(file);
-    prune(&dir, what);
+    prune(dir, what);
     Some(path)
 }
 
-/// Run `program` with its output appended to `file`, for at most [`COMMAND_LIMIT`]; a note
-/// when it could not run or was cut.
-fn run_bounded(file: &File, program: &str, args: &[String]) -> Option<String> {
+/// Run `program` with its output appended to `file`, for at most `limit`; a note when it
+/// could not run or was cut.
+fn run_bounded(file: &File, program: &str, args: &[String], limit: Duration) -> Option<String> {
     let out = file.try_clone().ok()?;
     let err = file.try_clone().ok()?;
     let mut child = match Command::new(program)
@@ -77,13 +127,13 @@ fn run_bounded(file: &File, program: &str, args: &[String]) -> Option<String> {
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return None,
-            Ok(None) if started.elapsed() >= COMMAND_LIMIT => {
+            Ok(None) if started.elapsed() >= limit => {
                 // our own child: stop it, the capture goes on
                 let _ = child.kill();
                 let _ = child.wait();
-                return Some(format!("cut after {} s", COMMAND_LIMIT.as_secs()));
+                return Some(format!("cut after {} ms", limit.as_millis()));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(err) => return Some(format!("wait failed: {err}")),
         }
     }
@@ -142,6 +192,56 @@ mod tests {
         );
         assert!(left.contains(&"other-1.txt".to_string()), "{left:?}");
         assert!(!left.contains(&"sidecar-0.txt".to_string()), "{left:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_past_its_limit_is_cut_and_the_file_is_capped() {
+        use crate::platform::DiagnosticCommand;
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-diag-limits-{}-{}",
+            std::process::id(),
+            super::super::unix_now()
+        ));
+        let side = dir.join("t.sample");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&side, "side report\n").unwrap();
+        let commands = [
+            DiagnosticCommand::new("slow", "/bin/sleep", &["5"]),
+            DiagnosticCommand::new(
+                "loud",
+                "/bin/sh",
+                &["-c", "head -c 5000 /dev/zero | tr '\\0' x"],
+            ),
+        ];
+        let started = Instant::now();
+        let path = capture_with(
+            &dir,
+            "sidecar-1-2",
+            "sidecar",
+            "header",
+            &commands,
+            &side,
+            Limits {
+                command: Duration::from_millis(200),
+                file: 1000,
+            },
+        )
+        .expect("captured");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the slow command was cut"
+        );
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with("header\n\n== slow: /bin/sleep 5 =="),
+            "{text}"
+        );
+        assert!(text.contains("(cut after 200 ms)"), "{text}");
+        assert!(text.ends_with("(cut at 1000 bytes)\n"), "{text}");
+        assert!(fs::metadata(&path).unwrap().len() < 1100);
+        assert!(!side.exists(), "the side report is folded in and removed");
         let _ = fs::remove_dir_all(&dir);
     }
 

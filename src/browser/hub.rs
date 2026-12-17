@@ -169,6 +169,9 @@ struct Inner {
     downloads: Mutex<super::downloads::DownloadLog>,
     /// Fork (companion browser): the tabs `show` opened (HTML views).
     html_views: Mutex<HashSet<TabKey>>,
+    /// Fork (sidecar health): the shown pages without network (a fresh sidecar is told them
+    /// at its attach, so it blocks them again).
+    no_network_views: Mutex<HashSet<TabKey>>,
     /// Fork (companion launcher): the companion app herdr starts and watches.
     launcher: super::companion_app::Launcher,
     /// Fork (companion launcher): tests shorten the routing wait (0 = the default).
@@ -187,8 +190,11 @@ struct Inner {
     /// Fork (sidecar health): tabs a navigate or reload just revived (a late crash report of
     /// theirs marks nothing).
     revived_tabs: Mutex<HashMap<TabKey, Instant>>,
-    /// Fork (sidecar health): the last automatic sidecar restart (the watchdog's cooldown).
+    /// Fork (sidecar health): the last automatic sidecar restart for missed or failed pings
+    /// (their cooldown).
     watchdog_restart_at: Mutex<Option<Instant>>,
+    /// Fork (sidecar health): the last sidecar restart for a blocked companion attach.
+    attach_restart_at: Mutex<Option<Instant>>,
     /// Tests: what a browser's `/json/version` answers (`None`: the real probe).
     #[cfg(test)]
     devtools_probe_for_test: Mutex<Option<bool>>,
@@ -365,6 +371,7 @@ impl BrowserHub {
                 page_errors: Mutex::new(Default::default()),
                 downloads: Mutex::new(Default::default()),
                 html_views: Mutex::new(HashSet::new()),
+                no_network_views: Mutex::new(HashSet::new()),
                 launcher: super::companion_app::Launcher::new(),
                 companion_wait_ms: AtomicU64::new(0),
                 view_cycle_keys: Mutex::new(Vec::new()),
@@ -375,6 +382,7 @@ impl BrowserHub {
                 crashed_tabs: Mutex::new(HashMap::new()),
                 revived_tabs: Mutex::new(HashMap::new()),
                 watchdog_restart_at: Mutex::new(None),
+                attach_restart_at: Mutex::new(None),
                 #[cfg(test)]
                 devtools_probe_for_test: Mutex::new(None),
             }),
@@ -3045,7 +3053,7 @@ impl BrowserHub {
                 "attach",
                 Some(name),
                 None,
-                json!({ "port": record.port, "pin_dashboard": config.show_activity && config.pin_dashboard }),
+                json!({ "port": record.port, "pin_dashboard": config.show_activity && config.pin_dashboard, "no_network": self.no_network_targets(name) }),
                 ATTACH_TIMEOUT,
             ) {
                 Ok(reply) => break reply,
@@ -3470,6 +3478,10 @@ impl BrowserHub {
                     "closed" => {
                         self.forget_tab_crash(&TabKey::new(&tab.profile, &tab.target), false)
                     }
+                    // the sidecar loaded it again (whatever its navigation does next)
+                    "revived" => {
+                        self.forget_tab_crash(&TabKey::new(&tab.profile, &tab.target), true)
+                    }
                     _ => {}
                 }
                 if tab.kind == "load_failed" {
@@ -3484,6 +3496,7 @@ impl BrowserHub {
                 }
                 if tab.kind == "closed" {
                     let key = TabKey::new(&tab.profile, &tab.target);
+                    self.inner.no_network_views.lock().unwrap().remove(&key);
                     self.inner.html_views.lock().unwrap().remove(&key);
                 }
             }
@@ -3548,17 +3561,26 @@ impl BrowserHub {
 
     /// The sidecar went away (EOF, kill): fail its pending calls, forget it.
     fn drop_host(&self, generation: u64, error: Option<String>) {
-        let mut host = self.inner.host.lock().unwrap();
-        let Some(link) = host.as_mut() else {
-            return;
-        };
-        if link.generation != generation {
-            return;
-        }
-        if let Some(mut child) = link.child.take() {
-            host::kill_group(link.pid);
+        if let Some((pid, Some(mut child))) = self.unlink_host(generation, error) {
+            host::kill_group(pid);
             let _ = child.wait();
         }
+    }
+
+    /// The sidecar of `generation` is forgotten (its pending calls fail, the next call starts
+    /// a fresh one) without being stopped: its pid and child (this process's own) for the
+    /// caller to stop. `None` when that generation is not the current one.
+    fn unlink_host(
+        &self,
+        generation: u64,
+        error: Option<String>,
+    ) -> Option<(u32, Option<std::process::Child>)> {
+        let mut host = self.inner.host.lock().unwrap();
+        let link = host.as_mut()?;
+        if link.generation != generation {
+            return None;
+        }
+        let child = link.child.take();
         let pid = link.pid;
         *host = None;
         drop(host);
@@ -3573,6 +3595,7 @@ impl BrowserHub {
         if !matches!(state.host, HostStatus::Failed { .. }) {
             state.set_host(HostStatus::Absent);
         }
+        Some((pid, child))
     }
 
     /// Fork (page API): an agent's request on a companion page that fires
@@ -3671,10 +3694,7 @@ impl BrowserHub {
                 Ok(_) if revives => self.forget_tab_crash(&key, true),
                 // the sidecar saw the crash first (the companion's report with why and the
                 // exit code comes in its next batch): later ops answer here, with it once known
-                Err(err) if err.code == "tab_crashed" => {
-                    self.note_tab_crashed(key.clone(), None);
-                    return Err(self.crashed_error(&key));
-                }
+                Err(err) if err.code == "tab_crashed" => self.note_tab_crashed(key, None),
                 _ => {}
             }
         }

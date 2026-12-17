@@ -1456,6 +1456,13 @@ impl App {
                     "browser.link_open is handled on its connection thread, not by the app runtime",
                 );
             }
+            Method::BrowserSidecarRestart(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "browser_lane",
+                    "browser.sidecar_restart is handled on its connection thread, not by the app runtime",
+                );
+            }
             Method::BrowserHostRegister(_)
             | Method::BrowserHostHeartbeat(_)
             | Method::BrowserHostUnregister(_) => {

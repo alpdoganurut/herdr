@@ -290,9 +290,36 @@ try {
     check('the tab is read again', !r.error && /D/.test(text(r)), r.error || text(r).slice(0, 160));
     const same = await waitFor(async () => (await views()).find((x) => x.view_id === view.view_id && x.url.startsWith(`${W}/d`)), 5000);
     check('in the same companion view', same, same);
+    // two crashed views: reviving one loads the other again too (a crashed target could hold
+    // the re-attach's connect), and herdr no longer answers tab_crashed for it
+    const tabOf = (r) => (/\[(companion:t\d+)/.exec(text(r)) || [])[1];
+    const oc = await browser(['open', `${W}/c`], p1);
+    const tabC = tabOf(oc);
+    const oe = await browser(['open', `${W}/e`], p1);
+    const tabE = tabOf(oe);
+    check('two more pages', tabC && tabE, { tabC, tabE });
+    const viewC = await waitFor(async () => (await views()).find((x) => x.url.startsWith(`${W}/c`)), 5000);
+    const viewE = await waitFor(async () => (await views()).find((x) => x.url.startsWith(`${W}/e`)), 5000);
+    for (const v of [viewC, viewE]) if (v) await within(insp.control().evaluate((id) => globalThis.__herdrCompanion.__crash_view({ view_id: id }), v.view_id), 10000, '__crash_view');
+    const both = await waitFor(async () => {
+      const r = await browser(['read', '--format', 'text'], p1, 20000);
+      return r.error && r.error.code === 'tab_crashed' ? r : null;
+    }, 15000, 500);
+    check('both crashed (the current one answers tab_crashed)', both, both);
+    const navE = await browser(['navigate', `${W}/b`], p1, 60000);
+    check('navigate revives one', !navE.error && /page b/.test(text(navE)), navE.error || text(navE).slice(0, 160));
+    const useC = await browser(['use', tabC], p1);
+    check('the other is current', !useC.error, useC.error);
+    const readC = await waitFor(async () => {
+      const r = await browser(['read', '--format', 'text'], p1, 20000);
+      return !r.error && /C/.test(text(r)) ? r : null;
+    }, 15000, 500);
+    check('… and was loaded again with it (read answers, no tab_crashed)', readC, readC ? text(readC).slice(0, 120) : null);
     // the sections after this one drive the first page again
-    const closed = await browser(['close'], p1);
-    check('the revived tab closes', !closed.error, closed.error);
+    for (const t of [tabOf(o), tabC, tabE]) {
+      const closed = await browser(['close', t], p1);
+      check(`the revived tab ${t} closes`, !closed.error, closed.error);
+    }
     const back = await browser(['use', 't1'], p1);
     check('the agent is back on its first page', !back.error, back.error);
   });

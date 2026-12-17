@@ -588,7 +588,7 @@ impl BrowserHub {
             return Ok(());
         }
         self.ensure_host()?;
-        let args = json!({ "port": port, "kind": "companion", "nonce": nonce });
+        let args = json!({ "port": port, "kind": "companion", "nonce": nonce, "no_network": self.no_network_targets(COMPANION_PROFILE) });
         let mut attempt = 0;
         let reply = loop {
             attempt += 1;
@@ -672,6 +672,11 @@ impl BrowserHub {
         // emits no `closed` for them).
         self.inner
             .html_views
+            .lock()
+            .unwrap()
+            .retain(|key| !is_companion(&key.profile));
+        self.inner
+            .no_network_views
             .lock()
             .unwrap()
             .retain(|key| !is_companion(&key.profile));
@@ -1138,6 +1143,14 @@ impl BrowserHub {
             }
         }
         self.inner.html_views.lock().unwrap().insert(key.clone());
+        // Fork (sidecar health): a fresh sidecar blocks it again at its attach
+        if !show.allow_network {
+            self.inner
+                .no_network_views
+                .lock()
+                .unwrap()
+                .insert(key.clone());
+        }
         let record = self.record(&key)?;
         let watching = reply.result["watching"].as_bool().unwrap_or(false);
         let mut data = json!({

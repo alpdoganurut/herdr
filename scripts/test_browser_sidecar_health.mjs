@@ -9,8 +9,12 @@
 // 127.0.0.1 goes without permessage-deflate, and its receives are heard.
 // Run: node scripts/test_browser_sidecar_health.mjs   (also run by
 // integration::browser_assets::tests when node is on PATH)
-import { hookLoopbackUpgrades } from '../src/integration/assets/browser/activity.mjs';
+import { hookLoopbackUpgrades, rawEvaluate } from '../src/integration/assets/browser/activity.mjs';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
+import net from 'node:net';
+import { existsSync } from 'node:fs';
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -19,6 +23,11 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 function check(cond, msg) { if (!cond) { console.error(`FAIL: ${msg}`); process.exit(1); } }
+// Playwright's bundled ws (the client the sidecar's connections use, and a server for the
+// fake control page); its checks are skipped without it, a failure under the fork gate
+const pwDir = [process.env.HERDR_TEST_PLAYWRIGHT_CORE, fileURLToPath(new URL('../apps/companion/node_modules/playwright-core', import.meta.url))].filter(Boolean).find((dir) => existsSync(join(dir, 'package.json')));
+if (!pwDir && process.env.HERDR_REQUIRE_BROWSER_TESTS === '1') check(false, 'no playwright-core (set HERDR_TEST_PLAYWRIGHT_CORE)');
+const wsBundle = pwDir ? createRequire(join(pwDir, 'package.json'))('./lib/utilsBundle.js') : null;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // The loopback upgrade hook, against a local server that only records the handshake.
@@ -58,11 +67,41 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 }
 console.log('ok: the loopback DevTools websocket goes without permessage-deflate');
 
+// The hook never takes the bytes that came with the 101 from ws: a server that sends the
+// upgrade and a frame in one write (Playwright's ws as the client)
+if (wsBundle) {
+  const server = net.createServer((socket) => {
+    let head = '';
+    socket.on('data', (chunk) => {
+      head += chunk.toString('latin1');
+      if (!head.includes('\r\n\r\n')) return;
+      const key = /sec-websocket-key: *([^\r\n]+)/i.exec(head)[1].trim();
+      const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+      const frame = Buffer.concat([Buffer.from([0x81, 5]), Buffer.from('hello')]);
+      socket.write(Buffer.concat([Buffer.from(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`), frame]));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const rx = [];
+  const unhook = hookLoopbackUpgrades(http, (p) => rx.push(p));
+  const got = await new Promise((resolve) => {
+    const client = new wsBundle.ws(`ws://127.0.0.1:${server.address().port}/devtools/browser/x`, [], { perMessageDeflate: { clientNoContextTakeover: true } });
+    const timer = setTimeout(() => { client.terminate(); resolve(null); }, 3000);
+    client.on('message', (data) => { clearTimeout(timer); client.terminate(); resolve(String(data)); });
+    client.on('error', () => {});
+  });
+  unhook();
+  server.close();
+  check(got === 'hello', `the frame that came with the 101 reaches ws (${got})`);
+  check(rx.length >= 1, 'and the receive is heard');
+  console.log('ok: the hook keeps the bytes that came with the upgrade');
+} else console.log('skip: no playwright-core for the ws head-bytes check');
+
 // host.mjs with a fake playwright-core. `fake.*` is reached through `eval` with a `fake:`
 // expression on the T-ctl page.
 const FAKE_PLAYWRIGHT = `
 import { EventEmitter } from 'node:events';
-export const fake = { attaches: 0, wedged: false, closeHangs: false, evalHangs: false, controlCalls: [], sessionSends: [] };
+export const fake = { attaches: 0, wedged: false, closeHangs: false, evalHangs: false, controlCalls: [], sessionSends: [], big: 0, rendererDead: new Set(), urls: {}, slowLoad: false, blockOnCrashed: false };
 const never = () => new Promise(() => {});
 class Page extends EventEmitter {
   constructor(target, at) { super(); this.target = target; this.at = at; this.frame = { url: () => this.at }; this.dead = false; }
@@ -75,11 +114,13 @@ class Page extends EventEmitter {
     if (typeof fn === 'string' && fn.startsWith('fake:')) return (0, eval)('(fake) => (' + fn.slice(5) + ')')(fake);
     if (this.at.startsWith('herdr-companion://control/')) { globalThis.__herdrCompanion = api; return fn(arg); }
     if (this.dead || (fake.evalHangs && this.target !== 'T-ctl')) return never();
+    if (fake.big && typeof fn === 'string') return 'x'.repeat(fake.big);
     if (typeof fn === 'function' && /visibilityState/.test(String(fn))) return true;
     if (typeof fn === 'function') return { markdown: '', full_markdown: '', main_chars: 0, headings: 0, links: 0, forms: 0, text_chars: 0 };
     return 'value of ' + this.target;
   }
   async waitForLoadState() {}
+  async waitForURL(match) { if (fake.slowLoad) return never(); for (let i = 0; i < 100 && !match(new URL(this.at)); i++) await sleep(10); }
   async goto(url) { if (this.dead) return never(); this.at = url; return { status: () => 200 }; }
   async reload() { if (this.dead) return never(); return { status: () => 200 }; }
   async exposeBinding() {}
@@ -89,16 +130,34 @@ const api = {
   nonce: () => 'n-1',
   views: () => fake.pages.map((p) => ({ view_id: 'v' + p.target, target_id: p.target })),
   dialogs: () => ({ seq: 0, dialogs: [] }),
-  revive: (view) => { fake.controlCalls.push(['revive', view]); fake.revived.add(view.slice(1)); return { ok: true, crashed: true }; },
+  revive: (arg) => {
+    const target = String(arg.view_id).slice(1);
+    const crashed = fake.rendererDead.delete(target);
+    fake.controlCalls.push(['revive', arg.view_id, arg.url, crashed]);
+    if (crashed && arg.url) {
+      fake.urls[target] = arg.url;
+      const page = fake.pages.find((p) => p.target === target);
+      if (page) page.at = arg.url;
+    }
+    return { ok: true, crashed };
+  },
 };
 const TARGETS = [['T-control', 'herdr-companion://control/'], ['T-web', 'https://example.test/'], ['T-other', 'https://other.test/'], ['T-ctl', 'https://ctl.test/']];
-fake.revived = new Set();
-fake.crash = (target) => { const page = fake.pages.find((p) => p.target === target); page.dead = true; page.emit('crash'); };
-export const chromium = { async connectOverCDP() {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+fake.crash = (target) => { const page = fake.pages.find((p) => p.target === target); page.dead = true; fake.rendererDead.add(target); page.emit('crash'); };
+export const chromium = { async connectOverCDP(url) {
   if (fake.failConnect) throw new Error('connect refused (fake)');
+  // a crashed view's page init holds the connect, unless the companion revived them first
+  // (the sidecar's sweep over the fake control page's own server)
+  if (fake.blockOnCrashed && fake.rendererDead.size) {
+    const port = new URL(url).port;
+    const swept = await fetch('http://127.0.0.1:' + port + '/swept').then((r) => r.json()).catch(() => []);
+    for (const target of swept) fake.rendererDead.delete(target);
+    if (fake.rendererDead.size) return never();
+  }
   fake.attaches++;
   // a fresh connection: new Page objects for the same targets (a revived page answers again)
-  fake.pages = TARGETS.map(([t, u]) => new Page(t, u));
+  fake.pages = TARGETS.map(([t, u]) => new Page(t, fake.urls[t] || u));
   ctx = new EventEmitter();
   ctx.pages = () => fake.pages;
   ctx.newCDPSession = async (page) => ({
@@ -133,7 +192,7 @@ writeFileSync(join(pw, 'package.json'), JSON.stringify({ name: 'playwright-core'
 writeFileSync(join(pw, 'index.mjs'), FAKE_PLAYWRIGHT);
 
 function startHost() {
-  const child = spawn(process.execPath, [join(tmp, 'host.mjs')], { cwd: tmp, stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, NODE_NO_WARNINGS: '1' } });
+  const child = spawn(process.execPath, ['--expose-gc', join(tmp, 'host.mjs')], { cwd: tmp, stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, NODE_NO_WARNINGS: '1' } });
   const waiting = new Map();
   const events = [];
   let nextId = 1;
@@ -221,7 +280,8 @@ console.log('ok: cdp_ping, bounded closes');
   const attachesBefore = await host.fake('fake.attaches');
   const nav = await host.call('navigate', { target: 'T-web', args: { url: 'https://example.test/again' } });
   check(nav.ok && nav.page.url === 'https://example.test/again', `navigate on a crashed tab revives it (${JSON.stringify(nav)})`);
-  check(JSON.stringify(await host.fake('fake.controlCalls')) === JSON.stringify([['revive', 'vT-web']]), 'through the companion\'s revive of its view');
+  check(JSON.stringify(await host.fake('fake.controlCalls')) === JSON.stringify([['revive', 'vT-web', 'https://example.test/again', true]]), `through the companion's revive of its view, with the new address (${JSON.stringify(await host.fake('fake.controlCalls'))})`);
+  check(host.events.some((e) => e.kind === 'revived' && e.target === 'T-web'), 'herdr hears it revived');
   check(await host.fake('fake.attaches') === attachesBefore + 1, 'and a fresh connection');
   check(!host.events.some((e) => e.kind === 'closed' || (e.event === 'browser' && e.kind === 'disconnected')), `no tab is reported closed, no disconnect (${JSON.stringify(host.events)})`);
   const after = await host.call('eval', { target: 'T-web', args: { expr: '1' } });
@@ -229,9 +289,18 @@ console.log('ok: cdp_ping, bounded closes');
   // the other crashed tab came back with the fresh connection too (its page is a new one)
   const other = await host.call('history', { target: 'T-other', args: { action: 'reload' }, deadline_ms: 5000 });
   check(other.ok, `reload of a tab that crashed before the re-attach answers (${JSON.stringify(other)})`);
-  // herdr's word that a tab crashed (the companion told it) revives it too
-  const told = await host.call('navigate', { target: 'T-other', args: { url: 'https://other.test/2', crashed: true } });
-  check(told.ok && (await host.fake('fake.controlCalls.length')) === 2, `navigate with herdr's crashed mark revives (${JSON.stringify(told)})`);
+  // herdr's word that a tab crashed (the companion told it) while its page answers: a plain
+  // navigate, no revive
+  const alive = await host.call('navigate', { target: 'T-other', args: { url: 'https://other.test/2', crashed: true } });
+  check(alive.ok && (await host.fake('fake.controlCalls.length')) === 1, `herdr's mark on a page that answers revives nothing (${JSON.stringify(alive)})`);
+  // … and while it does not answer: the companion loads the new address in a new renderer,
+  // no fresh connection (Playwright did not see a crash)
+  await host.fake('(fake.evalHangs = true)');
+  const attachesNow = await host.fake('fake.attaches');
+  const told = await host.call('navigate', { target: 'T-other', args: { url: 'https://other.test/3', crashed: true } });
+  await host.fake('(fake.evalHangs = false)');
+  const calls = await host.fake('fake.controlCalls');
+  check(told.ok && JSON.stringify(calls[1]) === JSON.stringify(['revive', 'vT-other', 'https://other.test/3', true]) && (await host.fake('fake.attaches')) === attachesNow, `navigate with herdr's mark on a dead page revives it in place (${JSON.stringify({ told, calls })})`);
   // a revive whose re-attach fails: retryable, and herdr hears the profile is not attached
   await host.fake("(fake.crash('T-web'), 1)");
   await host.fake('(fake.failConnect = true)');
@@ -248,6 +317,80 @@ console.log('ok: cdp_ping, bounded closes');
   await host.stop();
 }
 console.log('ok: crashed tabs fail fast and revive');
+
+// a revive whose navigation then times out: herdr still hears it revived (its crash mark
+// goes), the op answers the timeout
+{
+  const host = startHost();
+  check((await host.attach()).ok, 'attaches');
+  await host.fake("(fake.crash('T-web'), 1)");
+  await host.fake('(fake.slowLoad = true)');
+  host.events.length = 0;
+  const slow = await host.call('navigate', { target: 'T-web', args: { url: 'https://example.test/slow' }, deadline_ms: 9000 });
+  check(slow.error && slow.error.code === 'browser_timeout', `the slow load answers browser_timeout (${JSON.stringify(slow)})`);
+  check(host.events.some((e) => e.kind === 'revived' && e.target === 'T-web'), `and herdr heard it revived (${JSON.stringify(host.events)})`);
+  await host.stop();
+}
+console.log('ok: a revive whose load times out still clears the crash');
+
+// ops' results are not kept for the tab's life (each op's crash waiter goes with it)
+{
+  const host = startHost();
+  check((await host.attach()).ok, 'attaches');
+  const heap = () => host.fake('(globalThis.gc(), globalThis.gc(), process.memoryUsage().heapUsed)');
+  await host.fake('(fake.big = 256 * 1024)');
+  for (let i = 0; i < 10; i++) await host.call('eval', { target: 'T-web', args: { expr: 'big' } });
+  const before = await heap();
+  for (let i = 0; i < 120; i++) {
+    const r = await host.call('eval', { target: 'T-web', args: { expr: 'big' } });
+    check(r.ok, `eval ${i}`);
+  }
+  const grown = (await heap()) - before;
+  check(grown < 12 * 1024 * 1024, `120 ops of 256 KiB results leave the heap flat (${Math.round(grown / 1024)} KiB grown)`);
+  await host.stop();
+}
+console.log('ok: no op result outlives its op');
+
+// a second crashed view could hold the connect of a re-attach: every crashed view of the
+// companion loads again first, through the control page over a raw DevTools socket
+if (wsBundle) {
+  let swept = [];
+  const evaluated = [];
+  const server = http.createServer((req, res) => {
+    const port = server.address().port;
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/json/list') return res.end(JSON.stringify([{ url: 'herdr-companion://control/', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/ctl` }]));
+    if (req.url === '/swept') return res.end(JSON.stringify(swept));
+    res.end('{}');
+  });
+  const wss = new wsBundle.wsServer({ server });
+  wss.on('connection', (ws) => ws.on('message', (data) => {
+    const msg = JSON.parse(String(data));
+    evaluated.push(msg.params && msg.params.expression);
+    swept = ['T-other'];
+    ws.send(JSON.stringify({ id: msg.id, result: { result: { type: 'object', value: [{ view_id: 'vT-other', target_id: 'T-other' }] } } }));
+  }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  const value = await rawEvaluate(port, 'herdr-companion://control/', '1+1', 2000);
+  check(JSON.stringify(value) === JSON.stringify([{ view_id: 'vT-other', target_id: 'T-other' }]), `rawEvaluate answers the value (${JSON.stringify(value)})`);
+  check(await rawEvaluate(port, 'nothing://', '1', 2000) === null, 'no such page: null');
+  swept = [];
+  evaluated.length = 0;
+  const host = startHost();
+  check((await host.attach({ port })).ok, 'attaches');
+  await host.fake("(fake.crash('T-web'), fake.crash('T-other'), fake.blockOnCrashed = true, 1)");
+  host.events.length = 0;
+  const nav = await host.call('navigate', { target: 'T-web', args: { url: 'https://example.test/back' }, deadline_ms: 15000 });
+  check(nav.ok, `the revive's re-attach is not held by the other crashed view (${JSON.stringify(nav)})`);
+  check(evaluated.some((e) => /reviveCrashed/.test(e)), 'the companion was asked to revive its crashed views');
+  const revived = host.events.filter((e) => e.kind === 'revived').map((e) => e.target).sort();
+  check(JSON.stringify(revived) === JSON.stringify(['T-other', 'T-web']), `herdr hears both revived (${JSON.stringify(revived)})`);
+  await host.stop();
+  wss.close();
+  server.close();
+  console.log('ok: crashed views are revived before a re-attach');
+} else console.log('skip: no playwright-core for the crashed-views sweep');
 
 // a serial step that never ends no longer holds the next (open through the control page)
 {

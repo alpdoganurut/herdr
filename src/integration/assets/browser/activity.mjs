@@ -1938,10 +1938,44 @@ export function hookLoopbackUpgrades(httpModule, onRx = () => {}) {
     const req = plain.apply(this, args);
     req.once('upgrade', (_res, socket) => {
       onRx(port);
-      socket.on('data', () => onRx(port));
+      // after ws took the socket (its upgrade listener runs after this one and must see the
+      // bytes that came with the 101 first): a 'data' listener added now would switch the
+      // socket to flowing before ws attached and lose them
+      setImmediate(() => { if (!socket.destroyed) socket.on('data', () => onRx(port)); });
     });
     return req;
   };
   httpModule.request = hooked;
   return () => { if (httpModule.request === hooked) httpModule.request = plain; };
+}
+
+/** Fork (sidecar health): one Runtime.evaluate (awaited, by value) on the first page target
+ *  whose URL starts with `urlPrefix`, over a raw DevTools socket of its own (no Playwright
+ *  connection needed: this runs before one). Null when no such page; throws on a timeout or
+ *  an exception. */
+export async function rawEvaluate(port, urlPrefix, expression, capMs = 2500, open = (url) => new WebSocket(url)) {
+  const deadline = Date.now() + capMs;
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), capMs);
+  let list;
+  try {
+    list = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: abort.signal })).json();
+  } finally { clearTimeout(timer); }
+  const target = (Array.isArray(list) ? list : []).find((t) => t && String(t.url || '').startsWith(urlPrefix) && t.webSocketDebuggerUrl);
+  if (!target) return null;
+  return new Promise((resolve, reject) => {
+    let ws;
+    const end = (fn, value) => { clearTimeout(cut); try { ws.close(); } catch {} fn(value); };
+    const cut = setTimeout(() => end(reject, new Error(`no answer within ${capMs} ms`)), Math.max(1, deadline - Date.now()));
+    try { ws = open(target.webSocketDebuggerUrl); } catch (err) { return end(reject, err); }
+    ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }));
+    ws.onmessage = (e) => {
+      let msg;
+      try { msg = JSON.parse(String(e.data)); } catch { return; }
+      if (msg.id !== 1) return;
+      if (msg.error || !msg.result || msg.result.exceptionDetails) return end(reject, new Error((msg.error && msg.error.message) || 'the evaluation threw'));
+      end(resolve, msg.result.result ? msg.result.result.value : undefined);
+    };
+    ws.onerror = () => end(reject, new Error('the DevTools socket failed'));
+  });
 }

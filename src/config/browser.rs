@@ -50,6 +50,11 @@ pub struct BrowserConfig {
     pub extra_args: Vec<String>,
     /// Relaunch a profile that has run before with `--restore-last-session`. Default: true.
     pub restore_tabs: bool,
+    /// Fork (sidecar health): herdr restarts its browser sidecar by itself when it stops
+    /// reading the browser (two failed CDP pings while the browser answers, a companion
+    /// attach blocked twice while the companion answers). Default: true; `false` leaves it to
+    /// `herdr browser sidecar restart`.
+    pub sidecar_watchdog: bool,
     /// Characters a `read` returns per page when `--max` is not given. 2000..=200000.
     pub read_max_chars: u64,
     /// Characters a `snapshot` returns per page. 2000..=200000.
@@ -305,6 +310,7 @@ impl Default for BrowserConfig {
             node: String::new(),
             extra_args: Vec::new(),
             restore_tabs: true,
+            sidecar_watchdog: true,
             read_max_chars: 20_000,
             snapshot_max_chars: 16_000,
             screenshot_max_px: 1_568,
