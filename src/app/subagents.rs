@@ -142,6 +142,19 @@ impl App {
         self.sync_toast_deadline(previous_toast);
         // Fork (timers): clients hear of changed schedules or waits.
         self.sync_agent_timers();
+        // Fork (dead subagents): a subagent that starts (a resumed one too)
+        // is live whatever an earlier transcript check found.
+        if matches!(params.event, SubagentEvent::Start | SubagentEvent::Snapshot) {
+            if let Some(terminal_id) = self
+                .state
+                .workspaces
+                .get(ws_idx)
+                .and_then(|ws| ws.pane_state(pane_id))
+                .map(|pane| pane.attached_terminal_id.clone())
+            {
+                self.subagent_evidence.invalidate(&terminal_id);
+            }
+        }
         encode_success(id, ResponseResult::Ok {})
     }
 
@@ -265,6 +278,7 @@ impl App {
             terminal.id.clone(),
             Some(SubagentEvidenceJob {
                 terminal_id: terminal.id.clone(),
+                generation: self.subagent_evidence.generation(&terminal.id),
                 session_id,
                 dirs,
                 ids,
@@ -313,6 +327,10 @@ fn reported_transcript(
 #[derive(Debug, Clone)]
 pub(crate) struct SubagentEvidenceJob {
     terminal_id: crate::terminal::TerminalId,
+    /// The terminal's evidence generation when the job was made: a result
+    /// from before a subagent start, or for a terminal since deleted, is
+    /// dropped.
+    generation: u64,
     session_id: String,
     /// The `subagents` directories to look in, oldest session first.
     dirs: Vec<std::path::PathBuf>,
@@ -339,6 +357,10 @@ pub(crate) struct SubagentEvidence(std::sync::Arc<std::sync::Mutex<EvidenceState
 struct EvidenceState {
     verdicts: std::collections::HashMap<crate::terminal::TerminalId, Verdict>,
     in_flight: std::collections::HashSet<crate::terminal::TerminalId>,
+    /// Each checked terminal's current generation (bumped by a subagent
+    /// start, gone with the terminal).
+    generations: std::collections::HashMap<crate::terminal::TerminalId, u64>,
+    next_generation: u64,
 }
 
 #[derive(Debug)]
@@ -384,16 +406,62 @@ impl SubagentEvidence {
         })
     }
 
+    /// The terminal's current generation (a new one when it has none).
+    fn generation(&self, terminal_id: &crate::terminal::TerminalId) -> u64 {
+        let mut state = self.state();
+        if let Some(generation) = state.generations.get(terminal_id) {
+            return *generation;
+        }
+        state.next_generation += 1;
+        let generation = state.next_generation;
+        state.generations.insert(terminal_id.clone(), generation);
+        generation
+    }
+
+    /// A subagent of `terminal_id` started (a new one, or a resumed one a
+    /// verdict found dead): its verdict goes, and a check already running
+    /// for it is not used.
+    pub(crate) fn invalidate(&self, terminal_id: &crate::terminal::TerminalId) {
+        let mut state = self.state();
+        state.verdicts.remove(terminal_id);
+        if state.generations.contains_key(terminal_id) {
+            state.next_generation += 1;
+            let generation = state.next_generation;
+            state.generations.insert(terminal_id.clone(), generation);
+        }
+    }
+
+    /// The terminal is gone: forget it (a check still running for it
+    /// stores nothing).
+    pub(crate) fn forget(&self, terminal_id: &crate::terminal::TerminalId) {
+        let mut state = self.state();
+        state.verdicts.remove(terminal_id);
+        state.in_flight.remove(terminal_id);
+        state.generations.remove(terminal_id);
+    }
+
     fn store(&self, job: &SubagentEvidenceJob, dead: Vec<String>) {
+        let now = Instant::now();
         let mut state = self.state();
         state.in_flight.remove(&job.terminal_id);
+        // Expired verdicts go; nothing outlives its TTL.
+        state
+            .verdicts
+            .retain(|_, verdict| now.saturating_duration_since(verdict.at) < SUBAGENT_VERDICT_TTL);
+        if state.generations.get(&job.terminal_id) != Some(&job.generation) {
+            tracing::debug!(
+                terminal = %job.terminal_id,
+                "subagent transcript check dropped: a subagent started or the terminal went"
+            );
+            return;
+        }
         state.verdicts.insert(
             job.terminal_id.clone(),
             Verdict {
                 session_id: job.session_id.clone(),
                 checked: job.ids.clone(),
                 dead,
-                at: Instant::now(),
+                at: now,
             },
         );
     }
@@ -1494,6 +1562,7 @@ mod tests {
         let terminal_id = crate::terminal::TerminalId::alloc();
         let job = SubagentEvidenceJob {
             terminal_id: terminal_id.clone(),
+            generation: evidence.generation(&terminal_id),
             session_id: "s1".into(),
             dirs: Vec::new(),
             ids: vec!["a1".into(), "a2".into()],
@@ -1525,5 +1594,78 @@ mod tests {
             "stale"
         );
         assert!(!evidence.in_flight(&terminal_id));
+    }
+
+    #[test]
+    fn a_start_or_a_gone_terminal_drops_verdicts_and_late_results() {
+        let evidence = SubagentEvidence::default();
+        let terminal_id = crate::terminal::TerminalId::alloc();
+        let job = |evidence: &SubagentEvidence| SubagentEvidenceJob {
+            terminal_id: terminal_id.clone(),
+            generation: evidence.generation(&terminal_id),
+            session_id: "s1".into(),
+            dirs: Vec::new(),
+            ids: vec!["a1".into()],
+        };
+        let ids = vec!["a1".to_string()];
+        // A start drops the verdict.
+        evidence.store(&job(&evidence), ids.clone());
+        assert_eq!(
+            evidence.dead_for(&terminal_id, "s1", &ids, Instant::now()),
+            Some(ids.clone())
+        );
+        evidence.invalidate(&terminal_id);
+        assert_eq!(
+            evidence.dead_for(&terminal_id, "s1", &ids, Instant::now()),
+            None
+        );
+        // A check made before a start stores nothing.
+        let before = job(&evidence);
+        evidence.invalidate(&terminal_id);
+        evidence.store(&before, ids.clone());
+        assert_eq!(
+            evidence.dead_for(&terminal_id, "s1", &ids, Instant::now()),
+            None
+        );
+        // Nor one for a terminal since gone.
+        let before = job(&evidence);
+        evidence.forget(&terminal_id);
+        evidence.store(&before, ids.clone());
+        assert_eq!(
+            evidence.dead_for(&terminal_id, "s1", &ids, Instant::now()),
+            None
+        );
+        assert!(evidence.state().verdicts.is_empty());
+        assert!(evidence.state().generations.is_empty());
+    }
+
+    #[test]
+    fn expired_verdicts_are_evicted() {
+        let evidence = SubagentEvidence::default();
+        let Some(long_ago) = Instant::now().checked_sub(SUBAGENT_VERDICT_TTL * 2) else {
+            return;
+        };
+        let old = crate::terminal::TerminalId::alloc();
+        evidence.state().verdicts.insert(
+            old.clone(),
+            Verdict {
+                session_id: "s0".into(),
+                checked: Vec::new(),
+                dead: Vec::new(),
+                at: long_ago,
+            },
+        );
+        let terminal_id = crate::terminal::TerminalId::alloc();
+        let job = SubagentEvidenceJob {
+            terminal_id: terminal_id.clone(),
+            generation: evidence.generation(&terminal_id),
+            session_id: "s1".into(),
+            dirs: Vec::new(),
+            ids: vec!["a1".into()],
+        };
+        evidence.store(&job, Vec::new());
+        let state = evidence.state();
+        assert!(!state.verdicts.contains_key(&old));
+        assert!(state.verdicts.contains_key(&terminal_id));
     }
 }

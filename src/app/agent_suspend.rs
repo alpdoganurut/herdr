@@ -3313,6 +3313,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_subagent_start_after_the_check_keeps_it_counted() {
+        let mut app = test_app();
+        let (terminal_id, mut rx) = live_claude(&mut app, AgentState::Idle);
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .replace_subagents(["dead1"]);
+        let root = subagent_transcripts(&mut app, &[("dead1", SUBAGENT_API_ERROR_RECORD)]);
+        check_subagents(&mut app);
+        // The subagent is resumed (its SubagentStart) before the restart
+        // comes: the verdict no longer counts.
+        let pane_id = app
+            .public_pane_id(0, app.state.workspaces[0].tabs[0].root_pane)
+            .unwrap();
+        let reported = request(
+            &mut app,
+            Method::PaneReportSubagent(crate::api::schema::PaneReportSubagentParams {
+                pane_id,
+                agent: "claude".into(),
+                event: crate::api::schema::SubagentEvent::Start,
+                subagent_id: "dead1".into(),
+                subagent_ids: Vec::new(),
+                background_task_ids: None,
+                waiting_on: None,
+                description: None,
+                crons: None,
+                task_details: None,
+            }),
+        );
+        assert!(reported["error"].is_null(), "{reported}");
+        let response = restart(&mut app, "reviewer");
+        assert_eq!(
+            response["error"]["code"], "agent_subagents_running",
+            "{response}"
+        );
+        assert_eq!(app.state.terminals[&terminal_id].active_subagent_count(), 1);
+        no_input(&mut rx, "a refused restart wrote nothing").await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn suspend_and_restart_refuse_while_background_tasks_run_without_writing() {
         let mut app = test_app();
         host_live_agent(
