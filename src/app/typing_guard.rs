@@ -389,14 +389,20 @@ fn claude_box_body(lines: &[Vec<Cell>]) -> Option<Range<usize>> {
 }
 
 /// Codex: the last line starting with `›` and its continuation lines up to
-/// the first blank line.
+/// the first blank line, or (fork) the first horizontal rule: Codex 0.177.3
+/// draws its composer between two gray `─` rules instead of on a shaded
+/// background in some terminals (seen in a debug herdr under a detached
+/// tmux, 2026-12-18), with its footer right below the lower rule, and that
+/// rule and footer read as an unsent draft that held every message.
 fn codex_composer(lines: &[Vec<Cell>]) -> Option<Range<usize>> {
     let start = lines
         .iter()
         .rposition(|line| line.first().is_some_and(|cell| cell.ch == '›'))?;
     let end = lines[start + 1..]
         .iter()
-        .position(|line| line.iter().all(|cell| cell.ch.is_whitespace()))
+        .position(|line| {
+            line.iter().all(|cell| cell.ch.is_whitespace()) || is_horizontal_rule(&plain(line))
+        })
         .map_or(lines.len(), |relative| start + 1 + relative);
     Some(start..end)
 }
@@ -609,6 +615,28 @@ mod tests {
         let multi =
             "\r\n\x1b[0m\x1b[1m› \x1b[0m\r\n  second codex line\r\n".to_string() + CODEX_FOOTER;
         assert_eq!(unsent_draft(Agent::Codex, &multi), Some(true));
+    }
+
+    /// Fork: Codex's composer between two rules, its footer right below
+    /// the lower one (no blank line): the box ends at the rule.
+    #[test]
+    fn codex_composer_between_rules_ends_at_the_lower_rule() {
+        let rule = "\x1b[0m\x1b[38;2;128;128;128m────────────────────\x1b[0m";
+        let footer = "  \x1b[0m\x1b[38;2;246;226;183mGPT medium\x1b[0m · ~/herdr\r\n  \x1b[0m\x1b[1m← \x1b[0mfor agents";
+        let screen = |body: &str| {
+            format!("\r\n{rule}\r\n\x1b[0m\x1b[1m› \x1b[0m{body}\r\n{rule}\r\n{footer}")
+        };
+        assert_eq!(
+            unsent_draft(
+                Agent::Codex,
+                &screen("\x1b[2mAsk Codex to do anything\x1b[0m")
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            unsent_draft(Agent::Codex, &screen("a codex draft")),
+            Some(true)
+        );
     }
 
     #[test]

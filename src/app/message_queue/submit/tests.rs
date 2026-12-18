@@ -1075,3 +1075,144 @@ async fn a_claim_refuses_the_batch_in_flight_and_takes_a_quiet_message() {
     assert!(quiet.contains("\"claimed\":true"), "{quiet}");
     assert!(app.quiet.is_empty());
 }
+
+/// Codex's empty composer (marker, dim placeholder) with bracketed paste on.
+const CODEX_EMPTY: &str = "\x1b[?2004h\r\n\x1b[1m› \x1b[0m\x1b[2mAsk Codex to do anything\x1b[0m\r\n\r\n  GPT medium · ~/herdr\r\n  ? for shortcuts";
+
+/// `rev` as a Codex agent in `state`, its herdr_agents server reading
+/// messages by id, with a fresh runtime showing an empty composer.
+fn codex_rev(app: &mut App) -> tokio::sync::mpsc::Receiver<Bytes> {
+    let id = terminal_id(app);
+    let terminal = app.state.terminals.get_mut(&id).unwrap();
+    terminal.set_agent_name("rev".into());
+    terminal.set_detected_state(Some(Agent::Codex), AgentState::Idle);
+    let (runtime, rx) = crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+        40, 12, 0, b"", 16,
+    );
+    runtime.test_process_pty_bytes(CODEX_EMPTY.as_bytes());
+    let pane_id = pane(app);
+    app.state.insert_test_runtime(pane_id, runtime);
+    reader(app);
+    rx
+}
+
+/// Redraw the Codex composer with `text` in it (`None`: empty).
+fn draw_codex_box(app: &App, text: Option<&str>) {
+    let body = match text {
+        Some(text) => format!("\x1b[1m› \x1b[0m{text}"),
+        None => "\x1b[1m› \x1b[0m\x1b[2mAsk Codex to do anything\x1b[0m".to_string(),
+    };
+    let screen =
+        format!("\x1b[2J\x1b[H\r\n{body}\r\n\r\n  GPT medium · ~/herdr\r\n  ? for shortcuts");
+    runtime(app).test_process_pty_bytes(screen.as_bytes());
+}
+
+#[test]
+fn the_look_after_a_codex_enter_presses_again_only_for_herdrs_text_alone() {
+    let line = "herdr+ message ma1 from lead (w9:p1): read it with agents_messages id=ma1";
+    let draft = |typed: &str| PromptBox::Draft {
+        typed: typed.to_string(),
+        suggestion: None,
+    };
+    assert_eq!(
+        recheck_action(Some(&draft(line)), line, false, false),
+        RecheckAction::EnterAgain,
+        "the Enter became a newline: the text is still there alone"
+    );
+    assert_eq!(
+        recheck_action(Some(&draft(&format!("{line}\n"))), line, false, false),
+        RecheckAction::EnterAgain,
+        "the newline Codex put in does not matter"
+    );
+    assert_eq!(
+        recheck_action(Some(&draft(line)), line, false, true),
+        RecheckAction::Done,
+        "its user typed since herdr's Enter"
+    );
+    assert_eq!(
+        recheck_action(
+            Some(&draft(&format!("{line} and more"))),
+            line,
+            false,
+            false
+        ),
+        RecheckAction::Done,
+        "other text in the box is never sent"
+    );
+    assert_eq!(
+        recheck_action(Some(&PromptBox::Empty), line, false, false),
+        RecheckAction::Done
+    );
+    assert_eq!(
+        recheck_action(None, line, false, false),
+        RecheckAction::Done
+    );
+    assert!(rechecks_enter(Agent::Codex));
+    assert!(!rechecks_enter(Agent::Claude), "Claude keeps one Enter");
+}
+
+/// Codex 0.177.3 turns an Enter within 120 ms of typed characters into a
+/// newline. The pointer line goes in with a paste boundary key (Right)
+/// after it, and when the box still shows the line alone after the Enter,
+/// herdr presses Enter once more; nothing else is typed in meanwhile.
+#[tokio::test]
+async fn fork_smoke_a_codex_pointer_line_ends_with_a_paste_boundary_and_its_enter_is_rechecked() {
+    let mut app = app();
+    let mut rx = codex_rev(&mut app);
+    let reply = send(&mut app, "ma1", "hello");
+    assert_eq!(reply["result"]["reason"], SUBMITTING_REASON, "{reply}");
+    let written_text = written(&mut rx);
+    let line = written_text
+        .strip_suffix("\x1b[C")
+        .unwrap_or_else(|| panic!("the line ends with the paste boundary: {written_text:?}"));
+    assert!(line.starts_with("herdr+ message ma1"), "{line:?}");
+    assert!(!line.contains('\r'), "no Enter with the text: {line:?}");
+
+    draw_codex_box(&app, Some(line));
+    assert!(pass(&mut app, Duration::from_millis(300)));
+    assert_eq!(written(&mut rx), "\r", "the Enter alone");
+    assert_eq!(count(&app, "ma1", OUTCOME_DELIVERED), 1);
+    let terminal = terminal_id(&app).to_string();
+    assert!(app.message_queue.delivery.rechecking(&terminal));
+    assert!(
+        app.message_queue.delivery.submitting(&terminal),
+        "nothing else goes in before the look after the Enter"
+    );
+
+    // The Enter became a newline: the box still shows the line alone.
+    let enter_at = Duration::from_millis(300);
+    pass(&mut app, enter_at + Duration::from_millis(100));
+    assert_eq!(written(&mut rx), "", "not before the look");
+    assert!(pass(
+        &mut app,
+        enter_at + CODEX_ENTER_RECHECK + Duration::from_millis(50)
+    ));
+    assert_eq!(written(&mut rx), "\r", "Enter once more");
+    assert!(!app.message_queue.delivery.submitting(&terminal));
+    pass(&mut app, enter_at + CODEX_ENTER_RECHECK * 3);
+    assert_eq!(written(&mut rx), "", "only one more Enter");
+    assert_eq!(count(&app, "ma1", OUTCOME_DELIVERED), 1, "delivered once");
+}
+
+#[tokio::test]
+async fn a_codex_box_emptied_by_the_enter_gets_no_second_enter() {
+    let mut app = app();
+    let mut rx = codex_rev(&mut app);
+    send(&mut app, "ma1", "hello");
+    let written_text = written(&mut rx);
+    let line = written_text.strip_suffix("\x1b[C").unwrap();
+    draw_codex_box(&app, Some(line));
+    assert!(pass(&mut app, Duration::from_millis(300)));
+    assert_eq!(written(&mut rx), "\r");
+    // Codex took it: its composer is empty again.
+    draw_codex_box(&app, None);
+    assert!(pass(
+        &mut app,
+        Duration::from_millis(300) + CODEX_ENTER_RECHECK + Duration::from_millis(50)
+    ));
+    assert_eq!(written(&mut rx), "", "no second Enter");
+    assert!(!app
+        .message_queue
+        .delivery
+        .submitting(terminal_id(&app).to_string().as_str()));
+}

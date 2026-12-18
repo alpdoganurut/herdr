@@ -19,7 +19,18 @@ pub(in crate::app) const AGENT_PROMPT_SUBMIT_DELAY: Duration = Duration::from_mi
 // a timing guess that fails when ConPTY delivery lags it. Codex flushes a buffered burst
 // synchronously when it receives a non-character key, so appending one after the paste gives the
 // submission a deterministic paste boundary regardless of prompt size or delivery speed.
-#[cfg(windows)]
+//
+// Fork: the same holds on every platform for text that does not go in as a bracketed paste
+// (an agent message's pointer line, typed as keys; or a pane with bracketed paste off). Codex
+// 0.177.3 (codex-rs/tui/src/bottom_pane/paste_burst.rs) takes plain characters arriving less
+// than 8 ms apart as a paste burst and turns an Enter that comes within 120 ms
+// (PASTE_ENTER_SUPPRESS_WINDOW) of the burst's last character, as Codex timed its handling,
+// into a newline. herdr's Enter waited only until the pointer line showed in the box (first
+// look 150 ms after the write), so a Codex that read its input late kept the line unsent with
+// the cursor on a new empty line. Any non-character key (here Right, a no-op at the end of the
+// line) clears that window (clear_window_after_non_char); measured on Codex 0.177.3 under
+// tmux: typed line + Enter after 50, 100 or 130 ms inserted a newline, after 150 ms or more it
+// submitted; typed line + Right + Enter after 0, 20 or 50 ms submitted.
 fn append_codex_paste_boundary(runtime: &crate::terminal::TerminalRuntime, text: &mut Vec<u8>) {
     let keys = match crate::app::api_helpers::encode_api_keys(runtime, &["right".to_string()]) {
         Ok(keys) => keys,
@@ -31,6 +42,13 @@ fn append_codex_paste_boundary(runtime: &crate::terminal::TerminalRuntime, text:
     if let Some(key) = keys.into_iter().find(|bytes| !bytes.is_empty()) {
         text.extend_from_slice(&key);
     }
+}
+
+/// Fork: whether text written into Codex needs the paste boundary: always on Windows (no
+/// bracketed paste there); elsewhere when it goes in as plain keys (a typed pointer line, or
+/// bracketed paste off), which Codex's paste-burst detection would hold its Enter against.
+fn codex_needs_paste_boundary(typed: bool, bracketed_paste: bool) -> bool {
+    cfg!(windows) || typed || !bracketed_paste
 }
 
 fn millis(duration: Duration) -> u64 {
@@ -561,8 +579,9 @@ impl App {
         } else {
             text
         };
-        #[cfg(windows)]
-        let text = if expected_agent == crate::detect::Agent::Codex {
+        let text = if expected_agent == crate::detect::Agent::Codex
+            && codex_needs_paste_boundary(typed, runtime.bracketed_paste_enabled())
+        {
             let mut text = text;
             append_codex_paste_boundary(runtime, &mut text);
             text
@@ -950,6 +969,86 @@ mod tests {
         // The non-character key must precede Enter so Codex commits the paste burst first.
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"A != B\x1b[C"));
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
+    }
+
+    /// Fork: the paste boundary policy for Codex (see append_codex_paste_boundary).
+    #[test]
+    fn codex_gets_a_paste_boundary_after_text_that_is_not_a_bracketed_paste() {
+        assert!(
+            codex_needs_paste_boundary(true, true),
+            "a typed pointer line"
+        );
+        assert!(
+            codex_needs_paste_boundary(false, false),
+            "bracketed paste off"
+        );
+        assert_eq!(
+            codex_needs_paste_boundary(false, true),
+            cfg!(windows),
+            "a bracketed paste needs none outside Windows"
+        );
+    }
+
+    /// Fork: Codex 0.177.3 turns an Enter within 120 ms of a burst of typed
+    /// characters into a newline; a Right after the typed text ends that
+    /// window, and a bracketed paste (unix) goes in as before.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn codex_typed_text_ends_with_a_paste_boundary_and_a_paste_does_not() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Codex), AgentState::Idle);
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                80, 24, 0, b"", 4,
+            );
+        runtime.test_process_pty_bytes(b"\x1b[?2004h");
+        app.state.insert_test_runtime(pane_id, runtime);
+        let params = || AgentPromptParams {
+            target: "reviewer".into(),
+            text: "herdr+ message m1 from lead: read it with agents_messages id=m1".into(),
+            wait: None,
+            guard_user_typing: false,
+        };
+
+        let enter = app
+            .queue_agent_prompt_text(
+                "req-typed".into(),
+                params(),
+                crate::agents_model::InputSource::Programmatic(
+                    crate::agents_model::Programmatic::Api,
+                ),
+                true,
+            )
+            .unwrap();
+        assert_eq!(enter, b"\r");
+        let typed = rx.recv().await.unwrap();
+        assert_eq!(
+            typed,
+            Bytes::from_static(
+                b"herdr+ message m1 from lead: read it with agents_messages id=m1\x1b[C"
+            )
+        );
+
+        app.queue_agent_prompt_text(
+            "req-paste".into(),
+            params(),
+            crate::agents_model::InputSource::Programmatic(crate::agents_model::Programmatic::Api),
+            false,
+        )
+        .unwrap();
+        let pasted = rx.recv().await.unwrap();
+        assert_eq!(
+            pasted,
+            Bytes::from_static(
+                b"\x1b[200~herdr+ message m1 from lead: read it with agents_messages id=m1\x1b[201~"
+            )
+        );
     }
 
     #[tokio::test]

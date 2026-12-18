@@ -34,6 +34,17 @@
 //! the user) gets the Enter alone and is `delivered` after all. A message
 //! is never typed in twice for one delivery.
 //!
+//! Codex: a second look after the Enter. Codex (0.177.3) takes typed
+//! characters arriving less than 8 ms apart as a paste burst and turns an
+//! Enter within 120 ms of the burst into a newline, leaving the text unsent
+//! with the cursor on a new empty line. The text herdr types into Codex ends
+//! with a paste boundary key that closes that window
+//! (`append_codex_paste_boundary`, src/app/api/agents.rs); as a backstop the
+//! box is looked at once more [`CODEX_ENTER_RECHECK`] after the Enter, and
+//! when it still holds exactly herdr's text (nothing typed by its user, not
+//! blocked) the Enter is pressed once more. Until that look the target counts
+//! as `submitting`, so nothing else is typed in after it.
+//!
 //! Confirm after Enter (every agent). A delivered message is `confirmed`
 //! once its target reads it by id (a pointer line) within
 //! [`CONFIRM_READ_WITHIN`], or starts a turn (its hooks' turn start or a
@@ -81,6 +92,10 @@ pub(crate) const LATE_RENDER_POLL: Duration = Duration::from_secs(1);
 pub(crate) const CONFIRM_READ_WITHIN: Duration = Duration::from_secs(60);
 /// How long a paste's target has to start a turn.
 pub(crate) const CONFIRM_TURN_WITHIN: Duration = Duration::from_secs(30);
+/// When a Codex target's box is looked at again after herdr's Enter. Past
+/// Codex's 120 ms Enter-to-newline window, also when a swallowed Enter
+/// opened it again.
+pub(crate) const CODEX_ENTER_RECHECK: Duration = Duration::from_millis(600);
 /// The wait reason of a target whose first message was held after
 /// [`MAX_SUBMIT_ATTEMPTS`].
 pub(crate) const SUBMIT_HELD_REASON: &str =
@@ -109,6 +124,50 @@ pub(crate) struct PendingSubmit {
     from: Option<crate::terminal::TerminalId>,
     /// The coordinator's turn marker, cleared when no Enter goes in.
     marker: Option<crate::coordinator::turn::Turn>,
+}
+
+/// A Codex batch whose Enter went in, waiting for one more look at its box
+/// ([`CODEX_ENTER_RECHECK`]).
+#[derive(Debug, Clone)]
+struct EnterRecheck {
+    /// The batch as it was pressed; `written_at` is the Enter's time.
+    submit: PendingSubmit,
+    at: Instant,
+}
+
+/// Whether `agent`'s box is looked at again after herdr's Enter (Codex).
+pub(crate) fn rechecks_enter(agent: crate::detect::Agent) -> bool {
+    agent == crate::detect::Agent::Codex
+}
+
+/// What the look after a Codex Enter does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecheckAction {
+    /// The text went in (or anything else changed): nothing more.
+    Done,
+    /// The box still holds exactly herdr's text: press Enter once more.
+    EnterAgain,
+}
+
+/// The look after a Codex Enter: Enter once more only when the box holds
+/// exactly what herdr typed (whitespace ignored, so the newline Codex put
+/// in for the swallowed Enter does not matter) and its user typed nothing
+/// since herdr's Enter.
+pub(crate) fn recheck_action(
+    prompt: Option<&PromptBox>,
+    expected: &str,
+    paste: bool,
+    user_typed: bool,
+) -> RecheckAction {
+    if user_typed {
+        return RecheckAction::Done;
+    }
+    match prompt {
+        Some(PromptBox::Draft { typed, .. }) if typing_guard::draft_is(typed, expected, paste) => {
+            RecheckAction::EnterAgain
+        }
+        _ => RecheckAction::Done,
+    }
 }
 
 /// An unconfirmed batch whose text may still show up in its box.
@@ -168,6 +227,9 @@ pub(crate) struct DeliveryWatch {
     pending: HashMap<String, PendingSubmit>,
     /// Unconfirmed batches whose text may still render, by target terminal.
     late: HashMap<String, LateSubmit>,
+    /// Codex batches whose Enter went in, for one more look, by target
+    /// terminal.
+    recheck: HashMap<String, EnterRecheck>,
     confirm: Vec<ConfirmWatch>,
     /// Pointer messages marked unconfirmed (their log lines), newest last.
     unconfirmed: Vec<AgentMessage>,
@@ -188,18 +250,29 @@ impl DeliveryWatch {
             .late
             .values()
             .map(|late| late.next_poll.min(late.until));
+        let recheck = self.recheck.values().map(|recheck| recheck.at);
         let confirm = self.confirm.iter().map(|watch| watch.deadline);
-        pending.chain(late).chain(confirm).min()
+        pending.chain(late).chain(recheck).chain(confirm).min()
     }
 
     /// Whether anything waits for a look or a confirmation.
     pub(super) fn is_active(&self) -> bool {
-        !self.pending.is_empty() || !self.late.is_empty() || !self.confirm.is_empty()
+        !self.pending.is_empty()
+            || !self.late.is_empty()
+            || !self.recheck.is_empty()
+            || !self.confirm.is_empty()
     }
 
-    /// Whether a batch is in flight into `terminal_id`.
+    /// Whether a batch is in flight into `terminal_id` (also a Codex batch
+    /// waiting for its look after the Enter).
     pub(crate) fn submitting(&self, terminal_id: &str) -> bool {
-        self.pending.contains_key(terminal_id)
+        self.pending.contains_key(terminal_id) || self.recheck.contains_key(terminal_id)
+    }
+
+    /// Tests: whether `terminal_id` waits for its look after the Enter.
+    #[cfg(test)]
+    pub(crate) fn rechecking(&self, terminal_id: &str) -> bool {
+        self.recheck.contains_key(terminal_id)
     }
 
     /// Whether message `id` is in a batch in flight.
@@ -449,6 +522,16 @@ impl App {
         for terminal_id in late {
             changed |= self.poll_late_submit(&terminal_id, now, now_unix, next);
         }
+        let recheck: Vec<String> = self
+            .message_queue
+            .delivery
+            .recheck
+            .keys()
+            .cloned()
+            .collect();
+        for terminal_id in recheck {
+            changed |= self.poll_enter_recheck(&terminal_id, now, next);
+        }
         changed | self.expire_confirmations(now, now_unix, next)
     }
 
@@ -636,10 +719,76 @@ impl App {
             messages = submit.ids.len(),
             "message queue: the text showed in the input box; Enter pressed"
         );
+        if rechecks_enter(submit.agent) {
+            let at = now + CODEX_ENTER_RECHECK;
+            self.message_queue.delivery.recheck.insert(
+                terminal_id.to_string(),
+                EnterRecheck {
+                    submit: PendingSubmit {
+                        written_at: Instant::now(),
+                        marker: None,
+                        ..submit.clone()
+                    },
+                    at,
+                },
+            );
+        }
         self.watch_confirmation(terminal_id, entries, submit.paste, now);
         if self.message_queue.queued_for(terminal_id) {
             // The rest goes in once the target settled again.
             self.message_queue.due = true;
+        }
+        true
+    }
+
+    /// The look at a Codex box after herdr's Enter: its text still there
+    /// alone (the Enter became a newline) gets the Enter once more.
+    fn poll_enter_recheck(
+        &mut self,
+        terminal_id: &str,
+        now: Instant,
+        next: &mut Vec<Instant>,
+    ) -> bool {
+        let Some(recheck) = self
+            .message_queue
+            .delivery
+            .recheck
+            .get(terminal_id)
+            .cloned()
+        else {
+            return false;
+        };
+        if now < recheck.at {
+            next.push(recheck.at);
+            return false;
+        }
+        self.message_queue.delivery.recheck.remove(terminal_id);
+        if self.message_queue.queued_for(terminal_id) {
+            self.message_queue.due = true;
+        }
+        let submit = recheck.submit;
+        let Some(look) = self.look_at_box(terminal_id, &submit) else {
+            return true;
+        };
+        let action = recheck_action(
+            look.prompt.as_ref(),
+            &submit.expected,
+            submit.paste,
+            look.user_typed,
+        );
+        if action == RecheckAction::EnterAgain {
+            match self.write_submit_enter(terminal_id, &submit) {
+                Ok(()) => tracing::info!(
+                    target = %terminal_id,
+                    messages = submit.ids.len(),
+                    "message queue: the text still showed in the input box after the Enter; Enter pressed again"
+                ),
+                Err(refused) => tracing::info!(
+                    target = %terminal_id,
+                    ?refused,
+                    "message queue: the text still showed in the input box after the Enter; no second Enter"
+                ),
+            }
         }
         true
     }
