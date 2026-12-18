@@ -389,22 +389,64 @@ fn claude_box_body(lines: &[Vec<Cell>]) -> Option<Range<usize>> {
 }
 
 /// Codex: the last line starting with `›` and its continuation lines up to
-/// the first blank line, or (fork) the first horizontal rule: Codex 0.177.3
-/// draws its composer between two gray `─` rules instead of on a shaded
-/// background in some terminals (seen in a debug herdr under a detached
-/// tmux, 2026-12-18), with its footer right below the lower rule, and that
-/// rule and footer read as an unsent draft that held every message.
+/// the first blank line, or (fork) the lower border of a framed box: Codex
+/// 0.177.3 draws its composer between two gray `─` rules instead of on a
+/// shaded background in some terminals (seen in a debug herdr under a
+/// detached tmux, 2026-12-18), with its footer right below the lower rule,
+/// and that rule and footer read as an unsent draft that held every
+/// message. Only that layout ends the box ([`codex_box_border`] right above
+/// the `›` line and again below it, followed by the footer or the end of
+/// the screen); a rule-like line in a draft (`─── notes`) stays draft text.
 fn codex_composer(lines: &[Vec<Cell>]) -> Option<Range<usize>> {
     let start = lines
         .iter()
         .rposition(|line| line.first().is_some_and(|cell| cell.ch == '›'))?;
+    let width = lines
+        .iter()
+        .map(|line| visible_width(line))
+        .max()
+        .unwrap_or(0);
+    let framed = start
+        .checked_sub(1)
+        .is_some_and(|above| codex_box_border(&lines[above], width));
     let end = lines[start + 1..]
         .iter()
-        .position(|line| {
-            line.iter().all(|cell| cell.ch.is_whitespace()) || is_horizontal_rule(&plain(line))
+        .enumerate()
+        .position(|(relative, line)| {
+            if line.iter().all(|cell| cell.ch.is_whitespace()) {
+                return true;
+            }
+            framed
+                && codex_box_border(line, width)
+                && lines
+                    .get(start + 2 + relative)
+                    .is_none_or(|below| codex_footer_line(below))
         })
         .map_or(lines.len(), |relative| start + 1 + relative);
     Some(start..end)
+}
+
+/// The width a line's visible text spans (trailing blanks not counted).
+fn visible_width(line: &[Cell]) -> usize {
+    line.iter()
+        .rposition(|cell| !cell.ch.is_whitespace())
+        .map_or(0, |last| last + 1)
+}
+
+/// Fork: a Codex box border: from the left edge, nothing but `─`, across
+/// most of the screen's width (`width`, the widest line).
+fn codex_box_border(line: &[Cell], width: usize) -> bool {
+    let span = visible_width(line);
+    line.first().is_some_and(|cell| cell.ch == '─')
+        && line[..span].iter().all(|cell| cell.ch == '─')
+        && span >= 20
+        && span * 10 >= width * 8
+}
+
+/// Fork: a line of Codex's footer below its box: blank or indented.
+fn codex_footer_line(line: &[Cell]) -> bool {
+    line.iter().all(|cell| cell.ch.is_whitespace())
+        || line.iter().take(2).all(|cell| cell.ch == ' ')
 }
 
 /// A draft is any visible, non-faint character other than the leading
@@ -621,7 +663,7 @@ mod tests {
     /// the lower one (no blank line): the box ends at the rule.
     #[test]
     fn codex_composer_between_rules_ends_at_the_lower_rule() {
-        let rule = "\x1b[0m\x1b[38;2;128;128;128m────────────────────\x1b[0m";
+        let rule = "\x1b[0m\x1b[38;2;128;128;128m────────────────────────────────────────\x1b[0m";
         let footer = "  \x1b[0m\x1b[38;2;246;226;183mGPT medium\x1b[0m · ~/herdr\r\n  \x1b[0m\x1b[1m← \x1b[0mfor agents";
         let screen = |body: &str| {
             format!("\r\n{rule}\r\n\x1b[0m\x1b[1m› \x1b[0m{body}\r\n{rule}\r\n{footer}")
@@ -637,6 +679,35 @@ mod tests {
             unsent_draft(Agent::Codex, &screen("a codex draft")),
             Some(true)
         );
+    }
+
+    /// Fork: rule-like text in a draft is the user's text, framed box or
+    /// not: a short rule, a rule followed by words, an indented rule.
+    #[test]
+    fn codex_rule_like_draft_lines_stay_a_draft() {
+        let rule = "\x1b[0m\x1b[38;2;128;128;128m────────────────────────────────────────\x1b[0m";
+        let footer = "  \x1b[0m\x1b[38;2;246;226;183mGPT medium\x1b[0m · ~/herdr";
+        let unframed = format!(
+            "\r\n\x1b[0m\x1b[1m› \x1b[0m\r\n  ─── notes\r\n  unfinished text\r\n{CODEX_FOOTER}"
+        );
+        assert_eq!(unsent_draft(Agent::Codex, &unframed), Some(true));
+        let unframed_rule =
+            format!("\r\n\x1b[0m\x1b[1m› \x1b[0m\r\n{rule}\r\n  unfinished text\r\n{CODEX_FOOTER}");
+        assert_eq!(
+            unsent_draft(Agent::Codex, &unframed_rule),
+            Some(true),
+            "no upper border: a full-width rule is draft text"
+        );
+        for body in [
+            "\r\n─── notes\r\nunfinished text",
+            "\r\n─\r\nunfinished text",
+            "\r\n  ────────────────────────────────────────\r\nunfinished text",
+            "\r\n────────────────────────────────────────\r\nunfinished text",
+        ] {
+            let framed =
+                format!("\r\n{rule}\r\n\x1b[0m\x1b[1m› \x1b[0m{body}\r\n{rule}\r\n{footer}");
+            assert_eq!(unsent_draft(Agent::Codex, &framed), Some(true), "{body:?}");
+        }
     }
 
     #[test]
