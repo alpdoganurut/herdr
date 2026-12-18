@@ -86,6 +86,7 @@ pub mod agent_times;
 mod agents_show;
 /// Fork: the autosuspend scan's shown panes.
 mod autosuspend;
+// Fork (dead subagents): suspends and restarts wait for a subagent transcript check.
 mod bootstrap;
 /// Fork (companion launcher): attached clients' browser placements.
 mod browser_placement;
@@ -106,6 +107,7 @@ pub mod quiet;
 mod relaunch_notify;
 mod render;
 mod retained_surface;
+mod subagent_checks;
 mod surface_interest;
 /// Fork: the `endpoint.tab-mutes.v1` push.
 pub mod tab_mutes;
@@ -288,6 +290,11 @@ pub struct HeadlessServer {
     pending_alt_screen_reads: Vec<crate::server::alt_screen_read::PendingAltScreenRead>,
     /// Reads waiting for an alternate-screen traversal of the same terminal to finish.
     deferred_alt_screen_reads: Vec<api::ApiRequestMessage>,
+    /// Fork (dead subagents): suspends and restarts waiting for their
+    /// target's subagent transcript check (src/server/headless/subagent_checks.rs).
+    deferred_subagent_checks: Vec<subagent_checks::DeferredSubagentCheck>,
+    /// Fork (dead subagents): a parked request is being dispatched again.
+    redispatching_subagent_check: bool,
     /// Monotonic activity counter used to pick the most recently active client.
     next_activity_stamp: u64,
     /// Configured virtual terminal size used when no clients are connected.
@@ -438,6 +445,8 @@ impl HeadlessServer {
             terminal_attach_owners: HashMap::new(),
             pending_alt_screen_reads: Vec::new(),
             deferred_alt_screen_reads: Vec::new(),
+            deferred_subagent_checks: Vec::new(),
+            redispatching_subagent_check: false,
             next_activity_stamp: 1,
             headless_size,
             effective_size: headless_size,
@@ -593,6 +602,13 @@ impl HeadlessServer {
                 needs_full_render = true;
                 needs_graphics_render = false;
             }
+            // Fork (dead subagents): suspends and restarts whose subagent
+            // transcript check is done.
+            if self.process_deferred_subagent_checks(now) {
+                needs_render = true;
+                needs_full_render = true;
+                needs_graphics_render = false;
+            }
 
             crate::perf::server::step(crate::perf::step::Step::DefaultWorkspace); // fork (stall attribution)
             if latest_shell_client(&self.clients).is_some() && self.app.ensure_default_workspace() {
@@ -717,6 +733,12 @@ impl HeadlessServer {
                 .map(|pending| pending.next_deadline())
                 .fold(next_deadline, |deadline, pending| {
                     Some(deadline.map_or(pending, |current| current.min(pending)))
+                });
+            // Fork (dead subagents): look at a parked suspend's check often.
+            let next_deadline = self
+                .subagent_check_poll_deadline(now)
+                .map_or(next_deadline, |poll| {
+                    Some(next_deadline.map_or(poll, |current| current.min(poll)))
                 });
             crate::perf::server::LOOP.end(); // fork (perf watch)
             let event = {
@@ -3109,6 +3131,14 @@ impl HeadlessServer {
             Self::reject_api_request_for_shutdown(msg);
             return false;
         }
+
+        // Fork (dead subagents): a plain suspend or restart of an agent with
+        // running subagents waits for a worker to read their transcripts.
+        let Some(msg) =
+            self.park_for_subagent_check(msg, skip_default_workspace_for_request, client_local)
+        else {
+            return false;
+        };
 
         let frozen_alt_screen_read = match self.alt_screen_read_conflict(&msg.request) {
             AltScreenReadConflict::None => None,

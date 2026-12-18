@@ -656,6 +656,11 @@ impl TurnState {
         self.prov.last_client_input
     }
 
+    /// Fork (dead subagents): the last client submit (the user's Enter).
+    pub fn last_client_submit(&self) -> Option<Instant> {
+        self.prov.last_client_submit
+    }
+
     /// Fork (suspended release): the last programmatic write.
     pub fn last_programmatic(&self) -> Option<Instant> {
         self.prov.last_programmatic

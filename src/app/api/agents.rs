@@ -146,7 +146,7 @@ impl App {
         id: String,
         params: AgentSuspendParams,
     ) -> String {
-        if let Some(body) = self.force_user_only_refusal("suspend") {
+        if let Some(body) = self.force_user_only_refusal("suspend", &params.target) {
             return encode_error_body(id, body);
         }
         let pane_id = match self.force_suspend_agent(&params.target) {
@@ -163,7 +163,7 @@ impl App {
         id: String,
         params: AgentRestartParams,
     ) -> String {
-        if let Some(body) = self.force_user_only_refusal("restart") {
+        if let Some(body) = self.force_user_only_refusal("restart", &params.target) {
             return encode_error_body(id, body);
         }
         let pane_id = match self.force_restart_agent(&params.target) {

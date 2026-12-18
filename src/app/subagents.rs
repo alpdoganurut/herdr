@@ -19,6 +19,8 @@
 //! agent `working`: an agent whose own turn ended is idle while its
 //! background subagents run.
 
+use std::time::Instant;
+
 use crate::api::schema::{PaneReportSubagentParams, ResponseResult, SubagentEvent};
 use crate::terminal::state::SubagentReport;
 
@@ -144,18 +146,17 @@ impl App {
     }
 
     /// Fork (dead subagents): drop the running subagents of the pane's
-    /// agent whose own transcript ends on Claude's API-error record. Claude
-    /// Code (2.1.352) sends no SubagentStop for a subagent it ends early on
-    /// an API error (a usage limit, for one), so the set would keep it
-    /// forever and every suspend and restart would refuse. Read lazily, a
-    /// bounded tail per subagent, only before a suspend or restart (never on
-    /// a render, list or report path). Waiting subagents stay: Claude marks
-    /// them ended while their own shells run. Returns the ids dropped.
-    pub(super) fn reap_dead_subagents(
-        &mut self,
-        ws_idx: usize,
-        pane_id: crate::layout::PaneId,
-    ) -> Vec<String> {
+    /// agent that a fresh worker verdict ([`SubagentEvidence`]) found ended
+    /// on an API error. Claude Code (2.1.352) sends no SubagentStop for a
+    /// subagent it ends early on an API error (a usage limit, for one), so
+    /// the set would keep it forever and every suspend and restart would
+    /// refuse. No file I/O here: the server reads the transcripts on a
+    /// worker before it runs the suspend or restart
+    /// ([`App::pending_subagent_check`]); the verdict is used only while its
+    /// session and subagent ids still match. Waiting subagents stay: Claude
+    /// marks them ended while their own shells run. A resumed subagent
+    /// counts again with its next SubagentStart.
+    pub(super) fn reap_dead_subagents(&mut self, ws_idx: usize, pane_id: crate::layout::PaneId) {
         let Some(terminal) = self
             .state
             .workspaces
@@ -163,19 +164,24 @@ impl App {
             .and_then(|ws| ws.pane_state(pane_id))
             .and_then(|pane| self.state.terminals.get(&pane.attached_terminal_id))
         else {
-            return Vec::new();
+            return;
         };
         let ids = terminal.running_subagent_ids();
         if ids.is_empty() {
-            return ids;
+            return;
         }
-        let dirs = subagent_transcript_dirs(terminal);
-        let dead: Vec<String> = ids
-            .into_iter()
-            .filter(|id| subagent_ended_in(&dirs, id))
-            .collect();
+        let Some(session_id) = reported_transcript(terminal).map(|(session_id, _)| session_id)
+        else {
+            return;
+        };
+        let Some(dead) =
+            self.subagent_evidence
+                .dead_for(&terminal.id, &session_id, &ids, Instant::now())
+        else {
+            return;
+        };
         if dead.is_empty() {
-            return dead;
+            return;
         }
         tracing::info!(
             pane = ?self.public_pane_id(ws_idx, pane_id),
@@ -196,68 +202,270 @@ impl App {
         }
         self.sync_toast_deadline(previous_toast);
         self.sync_agent_timers();
-        dead
+    }
+
+    /// Fork (dead subagents): whether a plain suspend or restart `method`
+    /// must wait for the transcripts of its target's running subagents to
+    /// be read first: `Some((terminal, job))` with the job to start (`None`
+    /// while one already runs for that terminal). `None` when there is
+    /// nothing to check: a forced request, no running subagents, no reported
+    /// transcript path (never a project scan) or a fresh verdict. Resolves
+    /// the target and builds paths only; no file I/O.
+    pub(crate) fn pending_subagent_check(
+        &self,
+        method: &crate::api::schema::Method,
+    ) -> Option<(crate::terminal::TerminalId, Option<SubagentEvidenceJob>)> {
+        use crate::api::schema::Method;
+        let (ws_idx, pane_id) = match method {
+            Method::AgentSuspend(params) => self
+                .resolve_agent_target(&params.target)
+                .ok()
+                .map(|resolved| (resolved.ws_idx, resolved.pane_id))?,
+            Method::AgentRestart(params) => self
+                .resolve_agent_target(&params.target)
+                .ok()
+                .map(|resolved| (resolved.ws_idx, resolved.pane_id))?,
+            Method::AgentsSuspend(params) | Method::AgentsRestart(params) if !params.force => {
+                let tab = self.resolve_model_tab(&params.target).ok()?;
+                (tab.ws_idx, self.target_pane(tab)?)
+            }
+            _ => return None,
+        };
+        let terminal = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|ws| ws.pane_state(pane_id))
+            .and_then(|pane| self.state.terminals.get(&pane.attached_terminal_id))?;
+        let ids = terminal.running_subagent_ids();
+        if ids.is_empty() {
+            return None;
+        }
+        let (session_id, project) = reported_transcript(terminal)?;
+        if self
+            .subagent_evidence
+            .dead_for(&terminal.id, &session_id, &ids, Instant::now())
+            .is_some()
+        {
+            return None;
+        }
+        if self.subagent_evidence.in_flight(&terminal.id) {
+            return Some((terminal.id.clone(), None));
+        }
+        let mut sessions: Vec<&str> = terminal.subagent_session_id().into_iter().collect();
+        if !sessions.contains(&session_id.as_str()) {
+            sessions.push(&session_id);
+        }
+        let dirs = sessions
+            .into_iter()
+            .filter(|id| crate::agent_resume::is_safe_path_component(id))
+            .map(|id| project.join(id).join("subagents"))
+            .collect();
+        Some((
+            terminal.id.clone(),
+            Some(SubagentEvidenceJob {
+                terminal_id: terminal.id.clone(),
+                session_id,
+                dirs,
+                ids,
+            }),
+        ))
     }
 }
 
 /// Fork (dead subagents): how much of a subagent transcript's end is read.
 const SUBAGENT_TAIL_BYTES: u64 = 64 * 1024;
 
+/// Fork (dead subagents): a subagent whose transcript changed within this
+/// long is never taken as dead: Claude may still be retrying after an
+/// error record, or about to append the next step.
+pub(crate) const DEAD_SUBAGENT_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Fork (dead subagents): how long a worker's verdict stays usable.
+const SUBAGENT_VERDICT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Fork (dead subagents): how long a suspend or restart waits for the
+/// transcript check before it runs without it.
+pub(crate) const SUBAGENT_CHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Fork (dead subagents): record types Claude Code writes as bookkeeping
 /// after a run's last step; any other record is a step of the run.
 const BOOKKEEPING_RECORDS: [&str; 2] = ["data-flow-records", "file-history-snapshot"];
 
-/// Fork (dead subagents): the `subagents` directories of the sessions the
-/// agent's subagents may belong to: the session the set was taken in, then
-/// the agent's current one, next to the current transcript.
-fn subagent_transcript_dirs(terminal: &crate::terminal::TerminalState) -> Vec<std::path::PathBuf> {
-    let Some(session) = terminal.persistable_agent_session() else {
-        return Vec::new();
-    };
-    let Some(project) = crate::agent_resume::native_transcript_locations(&session)
-        .and_then(|native| native.file.parent().map(std::path::Path::to_path_buf))
-    else {
-        return Vec::new();
-    };
-    let mut ids: Vec<&str> = terminal.subagent_session_id().into_iter().collect();
-    if !ids.contains(&session.session_ref.value.as_str()) {
-        ids.push(&session.session_ref.value);
+/// Fork (dead subagents): the agent's session id and Claude project
+/// directory, from the transcript path its hook reported (no lookup when
+/// none was: a full project scan has no place on the server loop).
+fn reported_transcript(
+    terminal: &crate::terminal::TerminalState,
+) -> Option<(String, std::path::PathBuf)> {
+    let session = terminal.persistable_agent_session()?;
+    let path = session.transcript_path.as_deref()?;
+    if !crate::agent_resume::is_native_transcript_path(path, &session.session_ref.value) {
+        return None;
     }
-    ids.into_iter()
-        .filter(|id| crate::agent_resume::is_safe_path_component(id))
-        .map(|id| project.join(id).join("subagents"))
-        .collect()
+    Some((
+        session.session_ref.value.clone(),
+        path.parent()?.to_path_buf(),
+    ))
+}
+
+/// Fork (dead subagents): one terminal's transcript check, for a worker.
+#[derive(Debug, Clone)]
+pub(crate) struct SubagentEvidenceJob {
+    terminal_id: crate::terminal::TerminalId,
+    session_id: String,
+    /// The `subagents` directories to look in, oldest session first.
+    dirs: Vec<std::path::PathBuf>,
+    ids: Vec<String>,
+}
+
+impl SubagentEvidenceJob {
+    /// The ids whose transcripts show they ended (file I/O: a worker's).
+    fn dead_ids(&self, now: std::time::SystemTime) -> Vec<String> {
+        self.ids
+            .iter()
+            .filter(|id| subagent_ended_on_api_error(&self.dirs, id, now))
+            .cloned()
+            .collect()
+    }
+}
+
+/// Fork (dead subagents): the transcript checks' verdicts and the workers
+/// in flight, shared with the workers. Runtime only.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SubagentEvidence(std::sync::Arc<std::sync::Mutex<EvidenceState>>);
+
+#[derive(Debug, Default)]
+struct EvidenceState {
+    verdicts: std::collections::HashMap<crate::terminal::TerminalId, Verdict>,
+    in_flight: std::collections::HashSet<crate::terminal::TerminalId>,
+}
+
+#[derive(Debug)]
+struct Verdict {
+    session_id: String,
+    checked: Vec<String>,
+    dead: Vec<String>,
+    at: Instant,
+}
+
+impl SubagentEvidence {
+    fn state(&self) -> std::sync::MutexGuard<'_, EvidenceState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether a worker checks `terminal_id`'s subagents now.
+    pub(crate) fn in_flight(&self, terminal_id: &crate::terminal::TerminalId) -> bool {
+        self.state().in_flight.contains(terminal_id)
+    }
+
+    /// The dead ones among `ids`, when a verdict younger than the TTL for
+    /// this session checked every one of them.
+    fn dead_for(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+        session_id: &str,
+        ids: &[String],
+        now: Instant,
+    ) -> Option<Vec<String>> {
+        let state = self.state();
+        let verdict = state.verdicts.get(terminal_id)?;
+        let fresh = now.saturating_duration_since(verdict.at) < SUBAGENT_VERDICT_TTL;
+        (fresh
+            && verdict.session_id == session_id
+            && ids.iter().all(|id| verdict.checked.contains(id)))
+        .then(|| {
+            ids.iter()
+                .filter(|id| verdict.dead.contains(id))
+                .cloned()
+                .collect()
+        })
+    }
+
+    fn store(&self, job: &SubagentEvidenceJob, dead: Vec<String>) {
+        let mut state = self.state();
+        state.in_flight.remove(&job.terminal_id);
+        state.verdicts.insert(
+            job.terminal_id.clone(),
+            Verdict {
+                session_id: job.session_id.clone(),
+                checked: job.ids.clone(),
+                dead,
+                at: Instant::now(),
+            },
+        );
+    }
+
+    /// Start `job` on a worker thread. `false` when it could not start
+    /// (the request then runs without it).
+    pub(crate) fn spawn(&self, job: SubagentEvidenceJob) -> bool {
+        if !self.state().in_flight.insert(job.terminal_id.clone()) {
+            return true;
+        }
+        let shared = self.clone();
+        let terminal_id = job.terminal_id.clone();
+        let spawned = crate::thread_spawn::spawn_named("herdr-subagent-evidence", move || {
+            let dead = job.dead_ids(std::time::SystemTime::now());
+            shared.store(&job, dead);
+        });
+        if let Err(err) = spawned {
+            tracing::warn!(err = %err, "failed to spawn the subagent transcript check");
+            self.state().in_flight.remove(&terminal_id);
+            return false;
+        }
+        true
+    }
+
+    /// Run `job` on this thread as of `now` (tests).
+    #[cfg(test)]
+    pub(crate) fn run_now(&self, job: SubagentEvidenceJob, now: std::time::SystemTime) {
+        let dead = job.dead_ids(now);
+        self.store(&job, dead);
+    }
 }
 
 /// Fork (dead subagents): whether subagent `id`'s transcript in one of
-/// `dirs` ends on an API error.
-fn subagent_ended_in(dirs: &[std::path::PathBuf], id: &str) -> bool {
+/// `dirs` ends on a terminal API error and has been still for
+/// [`DEAD_SUBAGENT_GRACE`] as of `now`.
+fn subagent_ended_on_api_error(
+    dirs: &[std::path::PathBuf],
+    id: &str,
+    now: std::time::SystemTime,
+) -> bool {
     crate::agent_resume::is_safe_path_component(id)
         && dirs
             .iter()
-            .any(|dir| transcript_ends_on_api_error(&dir.join(format!("agent-{id}.jsonl"))))
+            .any(|dir| transcript_ends_on_api_error(&dir.join(format!("agent-{id}.jsonl")), now))
 }
 
 /// Fork (dead subagents): whether a Claude subagent transcript's last step
 /// is the synthetic assistant record Claude writes when an API error ends
 /// the run (`"isApiErrorMessage": true`, e.g. `"apiError":
 /// "usage_limit_reached"`; the parent then gets a `failed` task
-/// notification, "Agent terminated early due to an API error"). Anything
-/// else is a live subagent: a missing or unreadable file, a record still
-/// being written, a request or a resumed run after the error.
-pub(crate) fn transcript_ends_on_api_error(path: &std::path::Path) -> bool {
+/// notification, "Agent terminated early due to an API error"), and the
+/// file has not changed for [`DEAD_SUBAGENT_GRACE`]. Anything else is a
+/// live subagent: a missing or unreadable file, a record still being
+/// written, a request or a resumed run after the error, a cut stream
+/// Claude recovers from.
+fn transcript_ends_on_api_error(path: &std::path::Path, now: std::time::SystemTime) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
-    let Some(len) = file
-        .metadata()
-        .ok()
-        .filter(std::fs::Metadata::is_file)
-        .map(|meta| meta.len())
-    else {
+    let Some(meta) = file.metadata().ok().filter(std::fs::Metadata::is_file) else {
         return false;
     };
+    let still = meta
+        .modified()
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|age| age >= DEAD_SUBAGENT_GRACE);
+    if !still {
+        return false;
+    }
+    let len = meta.len();
     let start = len.saturating_sub(SUBAGENT_TAIL_BYTES);
     if file.seek(SeekFrom::Start(start)).is_err() {
         return false;
@@ -291,16 +499,40 @@ fn tail_ends_on_api_error(tail: &[u8], partial: bool) -> bool {
         };
         match record.get("type").and_then(serde_json::Value::as_str) {
             Some(kind) if BOOKKEEPING_RECORDS.contains(&kind) => continue,
-            Some("assistant") => {
-                return record
-                    .get("isApiErrorMessage")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-            }
+            Some("assistant") => return is_terminal_api_error(&record),
             _ => return false,
         }
     }
     false
+}
+
+/// Fork (dead subagents): an assistant record for an API error that ends
+/// the run. A cut stream (`streamCutCause`: `watchdog` for a
+/// `stream_idle_timeout`, `stale_connection`) or a response cut in a tool
+/// call (`stop_reason` `tool_use`, a `tool_use` block) is one Claude goes
+/// on from.
+fn is_terminal_api_error(record: &serde_json::Value) -> bool {
+    if record
+        .get("isApiErrorMessage")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+        || record.get("streamCutCause").is_some()
+    {
+        return false;
+    }
+    let message = record.get("message");
+    let stop_reason = message
+        .and_then(|message| message.get("stop_reason"))
+        .and_then(serde_json::Value::as_str);
+    let tool_use = message
+        .and_then(|message| message.get("content"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|blocks| {
+            blocks.iter().any(|block| {
+                block.get("type").and_then(serde_json::Value::as_str) == Some("tool_use")
+            })
+        });
+    stop_reason != Some("tool_use") && !tool_use
 }
 
 #[cfg(test)]
@@ -1199,15 +1431,99 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(!transcript_ends_on_api_error(&dir.join("agent-a1.jsonl")));
+        let later = std::time::SystemTime::now() + DEAD_SUBAGENT_GRACE * 2;
+        assert!(!transcript_ends_on_api_error(
+            &dir.join("agent-a1.jsonl"),
+            later
+        ));
         std::fs::write(dir.join("agent-a1.jsonl"), tail(&[API_ERROR_RECORD])).unwrap();
         let dirs = vec![dir.clone()];
-        assert!(subagent_ended_in(&dirs, "a1"));
-        assert!(!subagent_ended_in(&dirs, "a2"));
-        assert!(!subagent_ended_in(&dirs, "../a1"));
+        assert!(subagent_ended_on_api_error(&dirs, "a1", later));
+        assert!(!subagent_ended_on_api_error(&dirs, "a2", later));
+        assert!(!subagent_ended_on_api_error(&dirs, "../a1", later));
         // A directory where the file should be.
         std::fs::create_dir_all(dir.join("agent-a3.jsonl")).unwrap();
-        assert!(!subagent_ended_in(&dirs, "a3"));
+        assert!(!subagent_ended_on_api_error(&dirs, "a3", later));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_transcript_written_within_the_grace_is_a_live_subagent() {
+        let dir =
+            std::env::temp_dir().join(format!("herdr-dead-subagents-{}-grace", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent-a1.jsonl");
+        std::fs::write(&path, tail(&[API_ERROR_RECORD])).unwrap();
+        let now = std::time::SystemTime::now();
+        assert!(!transcript_ends_on_api_error(&path, now), "just written");
+        assert!(!transcript_ends_on_api_error(
+            &path,
+            now + DEAD_SUBAGENT_GRACE / 2
+        ));
+        assert!(transcript_ends_on_api_error(
+            &path,
+            now + DEAD_SUBAGENT_GRACE * 2
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cut streams Claude goes on from (real shapes, trimmed): a
+    /// `stream_idle_timeout` the watchdog cut in a tool call, and a lost
+    /// connection.
+    const WATCHDOG_RECORD: &str = r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","stop_reason":"tool_use","content":[{"type":"text","text":"API Error: The response stopped arriving. The response above may be incomplete."}]},"apiError":"stream_idle_timeout","error":"server_error","isApiErrorMessage":true,"streamCutCause":"watchdog"}"#;
+    const STALE_CONNECTION_RECORD: &str = r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","stop_reason":"stop_sequence","content":[{"type":"text","text":"API Error: Connection lost mid-response. The response above may be incomplete."}]},"apiError":"connection_failed","error":"server_error","isApiErrorMessage":true,"streamCutCause":"stale_connection"}"#;
+    const ERROR_IN_TOOL_CALL_RECORD: &str = r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","stop_reason":"stop_sequence","content":[{"type":"tool_use","id":"toolu_2","name":"Bash","input":{}}]},"apiError":"overloaded","error":"server_error","isApiErrorMessage":true}"#;
+
+    #[test]
+    fn an_api_error_claude_goes_on_from_is_a_live_subagent() {
+        for (what, record) in [
+            ("the watchdog cut a tool call", WATCHDOG_RECORD),
+            ("a stale connection", STALE_CONNECTION_RECORD),
+            ("an error inside a tool call", ERROR_IN_TOOL_CALL_RECORD),
+        ] {
+            assert!(!tail_ends_on_api_error(&tail(&[record]), false), "{what}");
+        }
+        // The usage limit ends the run.
+        assert!(tail_ends_on_api_error(&tail(&[API_ERROR_RECORD]), false));
+    }
+
+    #[test]
+    fn a_verdict_counts_only_for_its_session_its_ids_and_while_fresh() {
+        let evidence = SubagentEvidence::default();
+        let terminal_id = crate::terminal::TerminalId::alloc();
+        let job = SubagentEvidenceJob {
+            terminal_id: terminal_id.clone(),
+            session_id: "s1".into(),
+            dirs: Vec::new(),
+            ids: vec!["a1".into(), "a2".into()],
+        };
+        evidence.store(&job, vec!["a1".into()]);
+        let now = Instant::now();
+        let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            evidence.dead_for(&terminal_id, "s1", &ids(&["a1", "a2"]), now),
+            Some(ids(&["a1"]))
+        );
+        assert_eq!(
+            evidence.dead_for(&terminal_id, "s2", &ids(&["a1"]), now),
+            None
+        );
+        assert_eq!(
+            evidence.dead_for(&terminal_id, "s1", &ids(&["a1", "a3"]), now),
+            None,
+            "an id it never checked"
+        );
+        assert_eq!(
+            evidence.dead_for(
+                &terminal_id,
+                "s1",
+                &ids(&["a1"]),
+                now + SUBAGENT_VERDICT_TTL
+            ),
+            None,
+            "stale"
+        );
+        assert!(!evidence.in_flight(&terminal_id));
     }
 }

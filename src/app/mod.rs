@@ -78,6 +78,9 @@ mod session;
 pub(crate) mod session_binding;
 pub mod state;
 mod subagents;
+/// Fork (dead subagents): how long a suspend or restart waits for its
+/// subagent transcript check (the server parks it meanwhile).
+pub(crate) use subagents::SUBAGENT_CHECK_WAIT;
 mod tab_bar_status;
 mod tab_color;
 /// Fork: `tab.set_dnd` (a tab's do-not-disturb).
@@ -238,6 +241,9 @@ pub struct App {
     /// client shell lane (the user at herdr's interface); set by the server
     /// only while it runs.
     pub(crate) request_from_client_shell: bool,
+    /// Fork (dead subagents): the subagent transcript checks a suspend or
+    /// restart waits for (verdicts and workers in flight; runtime only).
+    pub(crate) subagent_evidence: subagents::SubagentEvidence,
     /// Fork (restart screen): toasts for relaunches that never started,
     /// queued by the scheduler for the server to send (runtime only).
     pub(crate) relaunch_failure_notices: Vec<RelaunchFailureNotice>,
@@ -892,6 +898,7 @@ impl App {
             agent_handoff: agent_handoff::AgentHandoffRuntime::default(),
             agent_autosuspend: agent_autosuspend::AutosuspendState::default(),
             request_from_client_shell: false,
+            subagent_evidence: subagents::SubagentEvidence::default(),
             relaunch_failure_notices: Vec::new(),
             agent_dir_changes: agent_change_dir::AgentDirChanges::default(),
             #[cfg(not(test))]

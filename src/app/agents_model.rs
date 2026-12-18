@@ -515,26 +515,83 @@ impl App {
         self.caller_pane_by_ancestry(caller, parsed, &placement.chain)
     }
 
-    /// Fork (dead subagents): whether the process that sent the current
-    /// request is a plain user shell: its process chain is whole, never
-    /// enters Claude's background host, and passes exactly one pane, which
-    /// hosts no live agent (a shell pane, or a suspended agent's, where its
-    /// user types). No socket peer (in-process or delegated calls), a broken
-    /// chain, a process outside every pane (an orphan an agent left behind
-    /// reparents there) or one inside an agent's pane is not. Read only to
+    /// Fork (dead subagents): the pane of the plain user shell that sent the
+    /// current request, or why the peer is not one. The process chain must
+    /// be whole, never enter Claude's background host, and pass exactly one
+    /// pane, which hosts no live agent (no agent detected, no agent in its
+    /// foreground job, no suspended agent still exiting) and was not opened
+    /// by an agent; and the last thing typed into that pane must be the
+    /// user's own submit (a client Enter) with no scripted write since (an
+    /// agent's `pane send-*`, a message): a shell an agent split off or
+    /// typed into is not the user's. No socket peer (in-process or delegated
+    /// calls), a broken chain or a process outside every pane (an orphan an
+    /// agent left behind reparents there) is not one either. Read only to
     /// admit a forced suspend or restart.
-    pub(crate) fn peer_is_user_shell(&self) -> bool {
+    pub(crate) fn user_shell_peer(&self) -> Result<(usize, PaneId), &'static str> {
         if self.agents_model.caller_process.is_none() {
-            return false;
+            return Err("no socket peer");
         }
-        let Some(placement) = self.peer_placement_any() else {
-            return false;
+        let placement = self
+            .peer_placement_any()
+            .ok_or("the peer cannot be placed")?;
+        if !placement.rooted {
+            return Err("the peer's process chain is broken");
+        }
+        if placement.background {
+            return Err("the peer runs in Claude's background host");
+        }
+        let (ws_idx, pane_id) = self
+            .caller_pane_by_ancestry("", None, &placement.chain)
+            .ok_or("the peer runs in no single pane")?;
+        if self.pane_hosts_live_agent(ws_idx, pane_id) {
+            return Err("the peer's pane hosts an agent");
+        }
+        let terminal = self
+            .model_terminal(ws_idx, pane_id)
+            .ok_or("the peer's pane has no terminal")?;
+        if terminal.suspended_agent_exit_deadline().is_some() {
+            return Err("the peer's pane has an agent still exiting");
+        }
+        if terminal
+            .agent_meta()
+            .opened_by
+            .as_ref()
+            .is_some_and(AgentsWho::is_agent)
+        {
+            return Err("the peer's pane was opened by an agent");
+        }
+        let turn = terminal.turn();
+        let Some(submit) = turn.last_client_submit() else {
+            return Err("the peer's pane was never typed in by its user");
         };
-        if !placement.rooted || placement.background {
-            return false;
+        if turn.last_programmatic().is_some_and(|at| at >= submit) {
+            return Err("the peer's pane got a scripted write after its user's last Enter");
         }
-        self.caller_pane_by_ancestry("", None, &placement.chain)
-            .is_some_and(|(ws_idx, pane_id)| !self.pane_hosts_live_agent(ws_idx, pane_id))
+        if self
+            .terminal_runtimes
+            .get(&terminal.id)
+            .and_then(super::agents::live_runtime_agent_job)
+            .is_some_and(|(_, agent)| agent.is_some())
+        {
+            return Err("the peer's pane runs an agent in its foreground");
+        }
+        Ok((ws_idx, pane_id))
+    }
+
+    /// Fork (dead subagents): [`Self::user_shell_peer`] as a yes/no, the
+    /// reason for a no logged at debug.
+    pub(crate) fn peer_is_user_shell(&self) -> bool {
+        match self.user_shell_peer() {
+            Ok(_) => true,
+            Err(reason) => {
+                tracing::debug!(
+                    peer = ?self.agents_model.caller_process,
+                    reason,
+                    "force refused: the request is not from a plain user shell"
+                );
+                false
+            }
+        }
     }
 
     /// [`Self::resolve_caller_pane`] for a known process chain.
@@ -2565,17 +2622,29 @@ impl App {
                 )),
                 AgentLifecycle::Suspend | AgentLifecycle::Restart => {
                     let allowed = match caller.actor {
+                        // In its user's turn, and provably sent from its
+                        // own pane (no socket peer, or a process outside it
+                        // claiming its pane id, is not).
                         Actor::Coordinator => {
                             self.coordinator_user_turn(caller.ws_idx, caller.pane_id)
+                                && self.reporter_in_pane(caller.ws_idx, caller.pane_id)
+                                    == Some(true)
                         }
                         Actor::User => self.peer_is_user_shell(),
                         Actor::Agent { .. } => false,
                     };
-                    (!allowed).then(|| {
+                    if !allowed {
                         let body =
                             crate::app::agent_suspend::force_user_only_body(op.action_name());
-                        ModelError::new(&body.code, body.message)
-                    })
+                        Some(ModelError::new(&body.code, body.message))
+                    } else if self.is_coordinator_pane(target.ws_idx, pane) {
+                        Some(ModelError::new(
+                            error_code::PROTECTED_TAB,
+                            "the coordinator is forced only from herdr's interface",
+                        ))
+                    } else {
+                        None
+                    }
                 }
             };
             if let Some(err) = refusal {
@@ -2617,6 +2686,7 @@ impl App {
         if params.force {
             tracing::info!(
                 caller = %caller.public,
+                peer = ?self.agents_model.caller_process,
                 target = %public,
                 action = op.action_name(),
                 "forced agent lifecycle for the user"
@@ -4766,9 +4836,21 @@ pub(crate) mod tests {
             "a refused force wrote nothing"
         );
 
-        // The coordinator in its user's turn: allowed (an idle agent gets
-        // its plain exit input; the subagent ends with it).
+        // The coordinator in its user's turn, but no proof the request came
+        // from its pane (no socket peer): refused.
         user_turn(&mut app, coordinator_pane);
+        let result = lifecycle_forced(&mut app, AgentLifecycle::Restart, &coordinator, &fixer_tab);
+        assert_eq!(code(&result), "force_user_only", "{result}");
+        // Sent by a process under the coordinator's pane (this test's own,
+        // standing in for its Claude): allowed (an idle agent gets its plain
+        // exit input; the subagent ends with it).
+        let coordinator_runtime =
+            crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b"");
+        coordinator_runtime.test_set_child_pid(std::process::id());
+        let coordinator_terminal = terminal_mut(&mut app, coordinator_pane).id.clone();
+        app.terminal_runtimes
+            .insert(coordinator_terminal, coordinator_runtime);
+        app.agents_model.caller_process = Some(std::process::id());
         let result = lifecycle_forced(&mut app, AgentLifecycle::Activate, &coordinator, &fixer_tab);
         assert_eq!(code(&result), "invalid_params", "{result}");
         let result = lifecycle(&mut app, AgentLifecycle::Restart, &coordinator, &fixer_tab);
@@ -4777,6 +4859,7 @@ pub(crate) mod tests {
         assert_eq!(result["result"]["type"], "agent_restarted", "{result}");
         let exit = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
         assert!(matches!(exit, Ok(Some(_))), "the exit input was sent");
+        app.agents_model.caller_process = None;
         let _ = std::fs::remove_dir_all(&app.coordinator.dir);
     }
 

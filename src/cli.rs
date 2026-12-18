@@ -81,7 +81,13 @@ pub(super) mod agent_route {
 
     /// Print a refusal of this route (stderr) and give the exit code 1.
     pub(in crate::cli) fn refuse(code: &str, message: &str) -> i32 {
-        eprintln!("herdr: {code}: {message} ({USER_HINT})");
+        // Fork (dead subagents): force is the user's from herdr's interface;
+        // no hint points an agent at a way around it.
+        if code == "force_user_only" {
+            eprintln!("herdr: {code}: {message}");
+        } else {
+            eprintln!("herdr: {code}: {message} ({USER_HINT})");
+        }
         1
     }
 

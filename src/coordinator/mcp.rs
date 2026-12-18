@@ -2578,11 +2578,23 @@ impl<A: Api> Session<A> {
             target: pane.clone(),
             force,
         };
-        let result = self.api.call(match op {
-            Lifecycle::Suspend => Method::AgentsSuspend(params),
-            Lifecycle::Activate => Method::AgentsActivate(params),
-            Lifecycle::Restart => Method::AgentsRestart(params),
-        })?;
+        let result = self
+            .api
+            .call(match op {
+                Lifecycle::Suspend => Method::AgentsSuspend(params),
+                Lifecycle::Activate => Method::AgentsActivate(params),
+                Lifecycle::Restart => Method::AgentsRestart(params),
+            })
+            .map_err(|mut error| {
+                // An older server ignores `force` and answers the refusals
+                // force overrides.
+                if force && FORCE_OVERRIDES.contains(&error.code.as_str()) {
+                    error.message.push_str(
+                        " (this herdr server predates `force` and ignored it; it needs a restart to accept it)",
+                    );
+                }
+                error
+            })?;
         let pane_id = result["pane_id"].as_str().unwrap_or(&pane).to_string();
         let text = match op {
             Lifecycle::Suspend if force => format!(
@@ -2999,6 +3011,15 @@ fn targets_arg(args: &Value) -> Result<Vec<String>, ApiError> {
     }
     Ok(targets)
 }
+
+/// Fork (dead subagents): the refusals a forced suspend or restart
+/// overrides; one answered to `force` means the server ignored it.
+const FORCE_OVERRIDES: [&str; 4] = [
+    "agent_subagents_running",
+    "background_tasks_running",
+    "agent_working",
+    "agent_blocked",
+];
 
 /// What `agents_suspend`, `agents_activate` and `agents_restart` do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

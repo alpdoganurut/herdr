@@ -66,7 +66,7 @@ pub(crate) fn force_user_only_body(action: &str) -> crate::api::schema::ErrorBod
     crate::api::schema::ErrorBody {
         code: "force_user_only".into(),
         message: format!(
-            "only the user can force a {action}: from herdr's interface, from a shell pane (`herdr agent {action} --force`), or through the coordinator in a turn the user started; use agent.{action}"
+            "only the user can force a {action}, from herdr's interface; use agent.{action}"
         ),
     }
 }
@@ -1835,17 +1835,54 @@ impl App {
         }
     }
 
-    /// Fork (force suspend): the refusal of a forced `action` (`agent.*_force`)
-    /// that came neither from the client shell lane nor (fork, dead
-    /// subagents) from a plain user shell ([`Self::peer_is_user_shell`]):
-    /// agents (their MCP tools, the CLI in their pane) keep today's
-    /// refusals.
+    /// Fork (force suspend): the refusal of a forced `action`
+    /// (`agent.*_force`) on `target` that came neither from the client shell
+    /// lane nor (fork, dead subagents) from a plain user shell
+    /// ([`Self::user_shell_peer`]): agents (their MCP tools, the CLI in
+    /// their pane, a shell they split off or typed into) keep today's
+    /// refusals. A plain user shell never forces the coordinator
+    /// (`protected_tab`; herdr's interface does). An admitted shell force is
+    /// logged at info, a refused peer at debug.
     pub(super) fn force_user_only_refusal(
         &self,
         action: &str,
+        target: &str,
     ) -> Option<crate::api::schema::ErrorBody> {
-        (!self.request_from_client_shell && !self.peer_is_user_shell())
-            .then(|| force_user_only_body(action))
+        if self.request_from_client_shell {
+            return None;
+        }
+        let shell = match self.user_shell_peer() {
+            Ok(shell) => shell,
+            Err(reason) => {
+                tracing::debug!(
+                    peer = ?self.agents_model.caller_process,
+                    action,
+                    target,
+                    reason,
+                    "force refused: the request is not from a plain user shell"
+                );
+                return Some(force_user_only_body(action));
+            }
+        };
+        if self
+            .resolve_agent_target(target)
+            .is_ok_and(|resolved| self.is_coordinator_pane(resolved.ws_idx, resolved.pane_id))
+        {
+            return Some(crate::api::schema::ErrorBody {
+                code: "protected_tab".into(),
+                message: format!(
+                    "the coordinator is forced only from herdr's interface; use agent.{action}"
+                ),
+            });
+        }
+        tracing::info!(
+            peer = ?self.agents_model.caller_process,
+            shell = ?self.public_pane_id(shell.0, shell.1),
+            action,
+            target,
+            "forced from a plain user shell"
+        );
+        None
     }
 
     pub(super) fn agent_restart_error_body(
@@ -3096,6 +3133,24 @@ mod tests {
         root
     }
 
+    /// Run the reviewer's subagent transcript check now, on this thread,
+    /// as of a time past the grace (what the server's worker does before a
+    /// suspend or restart); a fresh check replaces the last verdict.
+    fn check_subagents(app: &mut App) {
+        app.subagent_evidence = crate::app::subagents::SubagentEvidence::default();
+        let Some((_, Some(job))) =
+            app.pending_subagent_check(&Method::AgentRestart(AgentRestartParams {
+                target: "reviewer".into(),
+            }))
+        else {
+            return;
+        };
+        app.subagent_evidence.run_now(
+            job,
+            std::time::SystemTime::now() + crate::app::subagents::DEAD_SUBAGENT_GRACE * 2,
+        );
+    }
+
     #[tokio::test]
     async fn a_subagent_an_api_error_ended_no_longer_blocks_suspend_or_restart() {
         let mut app = test_app();
@@ -3113,7 +3168,17 @@ mod tests {
             ],
         );
 
+        // Without the check (no worker ran), nothing changes.
+        let response = restart(&mut app, "reviewer");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("has 2 subagents running"),
+            "{response}"
+        );
         // A live subagent still blocks; the dead one stops counting.
+        check_subagents(&mut app);
         let response = restart(&mut app, "reviewer");
         assert_eq!(
             response["error"]["code"], "agent_subagents_running",
@@ -3141,6 +3206,7 @@ mod tests {
             format!("{SUBAGENT_TOOL_USE_RECORD}\n{SUBAGENT_API_ERROR_RECORD}\n"),
         )
         .unwrap();
+        check_subagents(&mut app);
         let response = restart(&mut app, "reviewer");
         assert_eq!(response["result"]["type"], "agent_restarted", "{response}");
         assert_eq!(
@@ -3167,6 +3233,7 @@ mod tests {
             .get_mut(&terminal_id)
             .unwrap()
             .replace_background_tasks(["shell-1", "shell-2"]);
+        check_subagents(&mut app);
         let response = suspend(&mut app, "reviewer");
         assert_eq!(
             response["error"]["code"], "background_tasks_running",
@@ -3195,6 +3262,7 @@ mod tests {
             .unwrap()
             .replace_subagents(["live1", "nofile"]);
         let root = subagent_transcripts(&mut app, &[("live1", SUBAGENT_TOOL_USE_RECORD)]);
+        check_subagents(&mut app);
         let response = suspend(&mut app, "reviewer");
         assert_eq!(
             response["error"]["code"], "agent_subagents_running",
@@ -3202,6 +3270,45 @@ mod tests {
         );
         assert_eq!(app.state.terminals[&terminal_id].active_subagent_count(), 2);
         no_input(&mut rx, "a refused suspend wrote nothing").await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_reaped_subagent_counts_again_when_it_resumes_and_none_is_checked_without_a_path() {
+        let mut app = test_app();
+        let (terminal_id, _rx) = live_claude(&mut app, AgentState::Idle);
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .replace_subagents(["dead1"]);
+        // No transcript path reported: no check at all (no project scan).
+        assert!(app
+            .pending_subagent_check(&Method::AgentSuspend(AgentSuspendParams {
+                target: "reviewer".into(),
+            }))
+            .is_none());
+        let root = subagent_transcripts(&mut app, &[("dead1", SUBAGENT_API_ERROR_RECORD)]);
+        // Blocked for another reason: the reap stands, and the subagent
+        // counts again with its next SubagentStart (a resumed run).
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .replace_background_tasks(["shell-1"]);
+        check_subagents(&mut app);
+        let response = suspend(&mut app, "reviewer");
+        assert_eq!(
+            response["error"]["code"], "background_tasks_running",
+            "{response}"
+        );
+        assert_eq!(app.state.terminals[&terminal_id].active_subagent_count(), 0);
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .record_subagent(true, "dead1");
+        assert_eq!(app.state.terminals[&terminal_id].active_subagent_count(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

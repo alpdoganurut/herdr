@@ -858,32 +858,42 @@ async fn fork_smoke_agents_stale_caller_pane_is_found_by_its_process() {
     assert_eq!(resolved["result"]["actor"]["shell_pid"], me, "{resolved}");
 }
 
+/// Fork (dead subagents): the fixer as a restartable Claude with a running
+/// subagent and a runtime that records its input.
+fn restartable_fixer(
+    server: &mut HeadlessServer,
+    pane: crate::layout::PaneId,
+) -> tokio::sync::mpsc::Receiver<Bytes> {
+    let (runtime, input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+    runtime.test_process_pty_bytes(crate::app::typing_guard::TEST_FREE_INPUT_BOX);
+    let id = terminal(server, pane).id.clone();
+    server.app.terminal_runtimes.insert(id, runtime);
+    let fixer = terminal(server, pane);
+    fixer
+        .set_agent_session_ref(
+            "herdr:claude".into(),
+            "claude".into(),
+            crate::agent_resume::AgentSessionRef::id("s-fixer"),
+            Some(1),
+        )
+        .expect("session ref accepted");
+    fixer.set_agent_name("fixer".into());
+    fixer.replace_subagents(["bg-1"]);
+    input
+}
+
 /// Fork (dead subagents): `agent.suspend_force` / `agent.restart_force`
 /// from the public socket are admitted only from a plain user shell: a
-/// process whose whole chain passes one pane with no live agent.
+/// process whose whole chain passes one pane with no live agent, whose
+/// last input was its user's own Enter. A shell an agent split off (no one
+/// typed in it) or typed the command into (`pane.send_input`) is not.
 #[tokio::test]
 async fn fork_smoke_force_from_the_socket_is_a_plain_user_shells_only() {
     let (mut server, _crew_input, panes) = crew_server();
     let me = std::process::id();
-    // The fixer's runtime where a suspend types its exit input.
-    let (runtime, mut input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
-    runtime.test_process_pty_bytes(crate::app::typing_guard::TEST_FREE_INPUT_BOX);
-    let fixer_terminal = terminal(&mut server, panes[1]).id.clone();
-    server.app.terminal_runtimes.insert(fixer_terminal, runtime);
-    {
-        let fixer = terminal(&mut server, panes[1]);
-        fixer
-            .set_agent_session_ref(
-                "herdr:claude".into(),
-                "claude".into(),
-                crate::agent_resume::AgentSessionRef::id("s-fixer"),
-                Some(1),
-            )
-            .expect("session ref accepted");
-        fixer.set_agent_name("fixer".into());
-        fixer.replace_subagents(["bg-1"]);
-    }
+    let mut input = restartable_fixer(&mut server, panes[1]);
     let fixer = public(&server, panes[1]);
+    let shell = public(&server, panes[2]);
     let suspend = |server: &mut HeadlessServer, peer: Option<u32>, force: bool| {
         let params = crate::api::schema::AgentSuspendParams {
             target: fixer.clone(),
@@ -898,28 +908,68 @@ async fn fork_smoke_force_from_the_socket_is_a_plain_user_shells_only() {
             },
         )
     };
+    let refused = |server: &mut HeadlessServer, what: &str| {
+        let refused = suspend(server, Some(me), true);
+        assert_eq!(
+            refused["error"]["code"], "force_user_only",
+            "{what}: {refused}"
+        );
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(!message.contains("--force"), "no way around it: {message}");
+    };
     // No socket peer (in-process).
-    let refused = suspend(&mut server, None, true);
-    assert_eq!(refused["error"]["code"], "force_user_only", "{refused}");
+    let none = suspend(&mut server, None, true);
+    assert_eq!(none["error"]["code"], "force_user_only", "{none}");
     // A process inside an agent's pane (the lead's).
     set_pane_pid(&mut server, panes[0], me);
-    let refused = suspend(&mut server, Some(me), true);
-    assert_eq!(refused["error"]["code"], "force_user_only", "{refused}");
+    refused(&mut server, "inside an agent's pane");
     // A process outside every pane (an orphan an agent left behind).
     set_pane_pid(&mut server, panes[0], UNRELATED_PID);
-    let refused = suspend(&mut server, Some(me), true);
-    assert_eq!(refused["error"]["code"], "force_user_only", "{refused}");
+    refused(&mut server, "outside every pane");
+
+    // The shell pane's process: a shell no one typed in (what an agent's
+    // `herdr pane split` gives it).
+    let (runtime, _shell_input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+    runtime.test_set_child_pid(me);
+    let shell_terminal = terminal(&mut server, panes[2]).id.clone();
+    server.app.terminal_runtimes.insert(shell_terminal, runtime);
+    refused(&mut server, "a shell no one typed in");
+    // The command typed in by an agent (`pane.send_input`).
+    let send = |server: &mut HeadlessServer| {
+        let sent = public_api(
+            server,
+            Method::PaneSendInput(crate::api::schema::PaneSendInputParams {
+                pane_id: shell.clone(),
+                text: format!("herdr agent suspend {fixer} --force"),
+                keys: vec!["Enter".into()],
+            }),
+        );
+        assert_eq!(sent["error"], serde_json::Value::Null, "{sent}");
+    };
+    send(&mut server);
+    refused(&mut server, "typed in by an agent");
+    let user_enter = |server: &mut HeadlessServer| {
+        server.app.note_pane_input(
+            1,
+            panes[2],
+            InputSource::Client {
+                submit: true,
+                attach: false,
+            },
+        );
+    };
+    // The user's Enter, then an agent's write after it.
+    user_enter(&mut server);
+    send(&mut server);
+    refused(&mut server, "an agent's write after the user's Enter");
     assert!(terminal(&mut server, panes[1]).suspended_agent.is_none());
     assert!(input.try_recv().is_err(), "a refused force wrote nothing");
 
-    // The shell pane's process: a plain suspend still waits for the
+    // The user's own Enter last: a plain suspend still waits for the
     // subagent, a forced one goes through.
-    set_pane_pid(&mut server, panes[2], me);
-    let refused = suspend(&mut server, Some(me), false);
-    assert_eq!(
-        refused["error"]["code"], "agent_subagents_running",
-        "{refused}"
-    );
+    user_enter(&mut server);
+    let plain = suspend(&mut server, Some(me), false);
+    assert_eq!(plain["error"]["code"], "agent_subagents_running", "{plain}");
     let forced = suspend(&mut server, Some(me), true);
     assert_eq!(forced["result"]["type"], "agent_suspended", "{forced}");
     assert!(terminal(&mut server, panes[1]).suspended_agent.is_some());
@@ -928,6 +978,152 @@ async fn fork_smoke_force_from_the_socket_is_a_plain_user_shells_only() {
     // Never leave this test process as a pane's process: shutting the
     // runtimes down would hang it up.
     set_pane_pid(&mut server, panes[2], UNRELATED_PID);
+}
+
+/// Fork (dead subagents): the coordinator's `force` needs its user's turn
+/// and proof the request came from its own pane's processes.
+#[tokio::test]
+async fn fork_smoke_coordinator_force_needs_its_users_turn_and_its_own_pane() {
+    let (mut server, _crew_input, panes) = crew_server();
+    let me = std::process::id();
+    server.app.coordinator.dir = temp_dir("force-coordinator");
+    let coordinator_pane = server.app.state.workspaces[0].tabs[0].root_pane;
+    let coordinator_terminal = server.app.state.workspaces[0]
+        .pane_state(coordinator_pane)
+        .unwrap()
+        .attached_terminal_id
+        .clone();
+    server.app.state.coordinator_terminal_id = Some(coordinator_terminal.clone());
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&coordinator_terminal)
+        .unwrap()
+        .set_detected_state(Some(Agent::Claude), AgentState::Idle);
+    user_turn_on(&mut server, 0, coordinator_pane);
+    let coordinator = server.app.public_pane_id(0, coordinator_pane).unwrap();
+    let mut input = restartable_fixer(&mut server, panes[1]);
+    let fixer_tab = server.app.public_tab_id(1, 1).unwrap();
+    let restart = |server: &mut HeadlessServer, peer: Option<u32>| {
+        api_from(
+            server,
+            peer,
+            Method::AgentsRestart(crate::api::schema::agents_model::AgentsLifecycleParams {
+                caller_pane: coordinator.clone(),
+                target: fixer_tab.clone(),
+                force: true,
+            }),
+        )
+    };
+    // A process outside the coordinator's pane naming it (an orphan, or
+    // any process with its pane id).
+    let coordinator_runtime = crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b"");
+    coordinator_runtime.test_set_child_pid(UNRELATED_PID);
+    server
+        .app
+        .terminal_runtimes
+        .insert(coordinator_terminal.clone(), coordinator_runtime);
+    let refused = restart(&mut server, Some(me));
+    assert_eq!(refused["error"]["code"], "force_user_only", "{refused}");
+    let refused = restart(&mut server, None);
+    assert_eq!(refused["error"]["code"], "force_user_only", "{refused}");
+    assert!(input.try_recv().is_err(), "a refused force wrote nothing");
+
+    // Its own pane's process, in its user's turn: allowed.
+    set_pane_pid_in(&mut server, 0, coordinator_pane, me);
+    let forced = restart(&mut server, Some(me));
+    assert_eq!(forced["result"]["type"], "agent_restarted", "{forced}");
+    let exit = tokio::time::timeout(std::time::Duration::from_secs(2), input.recv()).await;
+    assert!(matches!(exit, Ok(Some(_))), "the exit input was sent");
+    set_pane_pid_in(&mut server, 0, coordinator_pane, UNRELATED_PID);
+    let _ = std::fs::remove_dir_all(&server.app.coordinator.dir);
+}
+
+/// Fork (dead subagents): a plain restart of an agent whose subagent Claude
+/// ended on an API error waits while a worker reads the transcript, then
+/// goes through; no transcript I/O on the server loop.
+#[tokio::test]
+async fn fork_smoke_a_restart_waits_for_its_subagent_transcript_check() {
+    let (mut server, _crew_input, panes) = crew_server();
+    let mut input = restartable_fixer(&mut server, panes[1]);
+    terminal(&mut server, panes[1]).replace_subagents(["dead1"]);
+    let root = temp_dir("dead-subagent-check");
+    let project = root.join("projects").join("-tmp-project");
+    let side = project.join("s-fixer").join("subagents");
+    std::fs::create_dir_all(&side).unwrap();
+    let transcript = project.join("s-fixer.jsonl");
+    std::fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
+    let dead = side.join("agent-dead1.jsonl");
+    std::fs::write(
+        &dead,
+        "{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"apiError\":\"usage_limit_reached\",\"error\":\"rate_limit\",\"message\":{\"role\":\"assistant\",\"stop_reason\":\"stop_sequence\",\"content\":[{\"type\":\"text\",\"text\":\"You've hit your weekly limit\"}]}}\n",
+    )
+    .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&dead)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(600))
+        .unwrap();
+    terminal(&mut server, panes[1]).remember_agent_transcript_path(
+        "herdr:claude",
+        "claude",
+        &crate::agent_resume::AgentSessionRef::id("s-fixer").unwrap(),
+        transcript,
+    );
+
+    let (respond_to, response_rx) = std::sync::mpsc::channel();
+    server.handle_api_request_with_shutdown_check(crate::api::ApiRequestMessage {
+        request: Request {
+            id: "dead-subagent-restart".into(),
+            method: Method::AgentRestart(crate::api::schema::AgentRestartParams {
+                target: public(&server, panes[1]),
+            }),
+        },
+        respond_to,
+        response_write_complete: None,
+        peer_pid: None,
+    });
+    assert!(response_rx.try_recv().is_err(), "parked for the check");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let response = loop {
+        server.process_deferred_subagent_checks(std::time::Instant::now());
+        if let Ok(response) = response_rx.try_recv() {
+            break response;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the check never ended"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(response["result"]["type"], "agent_restarted", "{response}");
+    assert!(
+        input.try_recv().is_ok() || {
+            let exit = tokio::time::timeout(std::time::Duration::from_secs(2), input.recv()).await;
+            matches!(exit, Ok(Some(_)))
+        }
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// [`set_pane_pid`] for a pane of any space.
+fn set_pane_pid_in(
+    server: &mut HeadlessServer,
+    ws_idx: usize,
+    pane: crate::layout::PaneId,
+    pid: u32,
+) {
+    let id = server.app.state.workspaces[ws_idx]
+        .pane_state(pane)
+        .unwrap()
+        .attached_terminal_id
+        .clone();
+    let runtime = crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b"");
+    runtime.test_set_child_pid(pid);
+    server.app.terminal_runtimes.insert(id, runtime);
 }
 
 #[tokio::test]

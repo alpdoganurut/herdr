@@ -716,7 +716,7 @@ fn agent_focus(params: AgentTarget) -> std::io::Result<i32> {
 }
 
 /// Fork (dead subagents): `<target> [--force]` (the flag on either side).
-fn target_and_force(args: &[String]) -> Option<(&String, bool)> {
+fn parse_target_and_force(args: &[String]) -> Option<(&String, bool)> {
     let force = args.iter().any(|arg| arg == "--force");
     match args
         .iter()
@@ -730,7 +730,7 @@ fn target_and_force(args: &[String]) -> Option<(&String, bool)> {
 }
 
 fn agent_suspend(args: &[String]) -> std::io::Result<i32> {
-    let Some((target, force)) = target_and_force(args) else {
+    let Some((target, force)) = parse_target_and_force(args) else {
         eprintln!("usage: herdr agent suspend <target> [--force]");
         return Ok(2);
     };
@@ -795,7 +795,7 @@ fn agent_activate(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn agent_restart(args: &[String]) -> std::io::Result<i32> {
-    let Some((target, force)) = target_and_force(args) else {
+    let Some((target, force)) = parse_target_and_force(args) else {
         eprintln!("usage: herdr agent restart <target> [--force]");
         return Ok(2);
     };
