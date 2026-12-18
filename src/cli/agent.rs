@@ -715,14 +715,30 @@ fn agent_focus(params: AgentTarget) -> std::io::Result<i32> {
     })?)
 }
 
+/// Fork (dead subagents): `<target> [--force]` (the flag on either side).
+fn target_and_force(args: &[String]) -> Option<(&String, bool)> {
+    let force = args.iter().any(|arg| arg == "--force");
+    match args
+        .iter()
+        .filter(|arg| *arg != "--force")
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [target] if !target.starts_with('-') => Some((target, force)),
+        _ => None,
+    }
+}
+
 fn agent_suspend(args: &[String]) -> std::io::Result<i32> {
-    let (Some(target), 1) = (args.first(), args.len()) else {
-        eprintln!("usage: herdr agent suspend <target>");
+    let Some((target, force)) = target_and_force(args) else {
+        eprintln!("usage: herdr agent suspend <target> [--force]");
         return Ok(2);
     };
 
     // Fork (agents v2): an agent goes through agents.suspend (checked and
-    // recorded as that agent).
+    // recorded as that agent). Fork (dead subagents): `--force` is
+    // agents.suspend's `force` there (the coordinator in its user's turn),
+    // else agent.suspend_force (the server admits a plain user shell).
     match super::agent_route::route()? {
         Err(code) => Ok(code),
         Ok(super::agent_route::Route::Agent(pane)) => super::agent_route::call(
@@ -730,14 +746,20 @@ fn agent_suspend(args: &[String]) -> std::io::Result<i32> {
             Method::AgentsSuspend(crate::api::schema::agents_model::AgentsLifecycleParams {
                 caller_pane: pane,
                 target: target.clone(),
+                force,
             }),
         ),
         Ok(super::agent_route::Route::User | super::agent_route::Route::OldServer) => {
+            let params = AgentSuspendParams {
+                target: target.clone(),
+            };
             super::print_response(&super::send_request(&Request {
                 id: "cli:agent:suspend".into(),
-                method: Method::AgentSuspend(AgentSuspendParams {
-                    target: target.clone(),
-                }),
+                method: if force {
+                    Method::AgentSuspendForce(params)
+                } else {
+                    Method::AgentSuspend(params)
+                },
             })?)
         }
     }
@@ -758,6 +780,7 @@ fn agent_activate(args: &[String]) -> std::io::Result<i32> {
             Method::AgentsActivate(crate::api::schema::agents_model::AgentsLifecycleParams {
                 caller_pane: pane,
                 target: target.clone(),
+                force: false,
             }),
         ),
         Ok(super::agent_route::Route::User | super::agent_route::Route::OldServer) => {
@@ -772,13 +795,14 @@ fn agent_activate(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn agent_restart(args: &[String]) -> std::io::Result<i32> {
-    let (Some(target), 1) = (args.first(), args.len()) else {
-        eprintln!("usage: herdr agent restart <target>");
+    let Some((target, force)) = target_and_force(args) else {
+        eprintln!("usage: herdr agent restart <target> [--force]");
         return Ok(2);
     };
 
     // Fork (agents v2): an agent goes through agents.restart (checked and
-    // recorded as that agent).
+    // recorded as that agent). Fork (dead subagents): `--force` as for
+    // `agent suspend`.
     match super::agent_route::route()? {
         Err(code) => Ok(code),
         Ok(super::agent_route::Route::Agent(pane)) => super::agent_route::call(
@@ -786,14 +810,20 @@ fn agent_restart(args: &[String]) -> std::io::Result<i32> {
             Method::AgentsRestart(crate::api::schema::agents_model::AgentsLifecycleParams {
                 caller_pane: pane,
                 target: target.clone(),
+                force,
             }),
         ),
         Ok(super::agent_route::Route::User | super::agent_route::Route::OldServer) => {
+            let params = AgentRestartParams {
+                target: target.clone(),
+            };
             super::print_response(&super::send_request(&Request {
                 id: "cli:agent:restart".into(),
-                method: Method::AgentRestart(AgentRestartParams {
-                    target: target.clone(),
-                }),
+                method: if force {
+                    Method::AgentRestartForce(params)
+                } else {
+                    Method::AgentRestart(params)
+                },
             })?)
         }
     }

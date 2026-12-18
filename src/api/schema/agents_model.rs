@@ -668,6 +668,14 @@ pub struct AgentsLifecycleParams {
     pub caller_pane: String,
     /// A tab id, a pane id or an agent name (its tab's agent).
     pub target: String,
+    /// Fork (dead subagents): suspend or restart past the refusals a forced
+    /// exit overrides (blocked, working, subagents or background tasks
+    /// running), as `agent.suspend_force` / `agent.restart_force`. Only for
+    /// the user: the coordinator in a turn its user started, or a plain user
+    /// shell; anyone else gets `force_user_only`. An older server ignores it
+    /// and answers as a plain suspend or restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
 }
 
 // ----- results --------------------------------------------------------------

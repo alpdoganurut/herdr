@@ -335,10 +335,11 @@ pub(super) fn agent_command() -> Command {
         .subcommand(
             Command::new("suspend")
                 .about("Ask a running agent to exit while its pane keeps the native session")
-                .override_usage("herdr agent suspend <TARGET>")
+                .override_usage("herdr agent suspend <TARGET> [--force]")
                 .arg(required("target", "TARGET"))
+                .arg(flag("force"))
                 .after_help(
-                    "The agent must be running with a known native session reference and a resume plan (currently Claude Code). Herdr submits the agent's exit command, then terminates and finally kills the foreground job if it does not exit. The pane reports `suspended`, keeps its name, and survives server restarts without being relaunched.\n\nnext: herdr agent activate <TARGET>",
+                    "The agent must be running with a known native session reference and a resume plan (currently Claude Code). Herdr submits the agent's exit command, then terminates and finally kills the foreground job if it does not exit. The pane reports `suspended`, keeps its name, and survives server restarts without being relaunched. Subagents Claude ended on an API error (a usage limit) report no stop; herdr reads their transcripts at a suspend and stops counting them.\n\n--force exits it anyway when it works, waits on a dialog (Esc first) or has subagents or background tasks running (they end with it). It is the user's only: from a shell pane, or by the coordinator in a turn the user started; any other agent gets `force_user_only`.\n\nnext: herdr agent activate <TARGET>",
                 ),
         )
         .subcommand(
@@ -353,10 +354,11 @@ pub(super) fn agent_command() -> Command {
         .subcommand(
             Command::new("restart")
                 .about("Exit an idle agent and relaunch it in place with its native resume command")
-                .override_usage("herdr agent restart <TARGET>")
+                .override_usage("herdr agent restart <TARGET> [--force]")
                 .arg(required("target", "TARGET"))
+                .arg(flag("force"))
                 .after_help(
-                    "Suspends the agent like `agent suspend`, then relaunches it in the same pane with its native resume command as soon as its exit is observed and the shell prompt is back; no `agent activate` is needed. A working agent is refused (`agent_working`), as are blocked (`agent_blocked`) and suspended (`agent_suspended`) ones. If the relaunch cannot happen (the agent had to be killed, or the shell never returns) the pane stays suspended.\n\nnext: herdr agent wait <TARGET>",
+                    "Suspends the agent like `agent suspend`, then relaunches it in the same pane with its native resume command as soon as its exit is observed and the shell prompt is back; no `agent activate` is needed. A working agent is refused (`agent_working`), as are blocked (`agent_blocked`) and suspended (`agent_suspended`) ones, and ones with subagents (`agent_subagents_running`) or background tasks (`background_tasks_running`) running; subagents Claude ended on an API error no longer count. If the relaunch cannot happen (the agent had to be killed, or the shell never returns) the pane stays suspended.\n\n--force restarts it anyway, as `agent suspend --force` (the user's only: from a shell pane, or by the coordinator in a turn the user started), and relaunches it even when the exit needed a kill.\n\nnext: herdr agent wait <TARGET>",
                 ),
         )
         .subcommand(

@@ -2390,6 +2390,10 @@
             "caller_pane": {
               "type": "string"
             },
+            "force": {
+              "description": "Fork (dead subagents): suspend or restart past the refusals a forced\nexit overrides (blocked, working, subagents or background tasks\nrunning), as `agent.suspend_force` / `agent.restart_force`. Only for\nthe user: the coordinator in a turn its user started, or a plain user\nshell; anyone else gets `force_user_only`. An older server ignores it\nand answers as a plain suspend or restart.",
+              "type": "boolean"
+            },
             "target": {
               "description": "A tab id, a pane id or an agent name (its tab's agent).",
               "type": "string"

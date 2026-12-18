@@ -515,6 +515,28 @@ impl App {
         self.caller_pane_by_ancestry(caller, parsed, &placement.chain)
     }
 
+    /// Fork (dead subagents): whether the process that sent the current
+    /// request is a plain user shell: its process chain is whole, never
+    /// enters Claude's background host, and passes exactly one pane, which
+    /// hosts no live agent (a shell pane, or a suspended agent's, where its
+    /// user types). No socket peer (in-process or delegated calls), a broken
+    /// chain, a process outside every pane (an orphan an agent left behind
+    /// reparents there) or one inside an agent's pane is not. Read only to
+    /// admit a forced suspend or restart.
+    pub(crate) fn peer_is_user_shell(&self) -> bool {
+        if self.agents_model.caller_process.is_none() {
+            return false;
+        }
+        let Some(placement) = self.peer_placement_any() else {
+            return false;
+        };
+        if !placement.rooted || placement.background {
+            return false;
+        }
+        self.caller_pane_by_ancestry("", None, &placement.chain)
+            .is_some_and(|(ws_idx, pane_id)| !self.pane_hosts_live_agent(ws_idx, pane_id))
+    }
+
     /// [`Self::resolve_caller_pane`] for a known process chain.
     pub(crate) fn caller_pane_by_ancestry(
         &self,
@@ -2532,6 +2554,37 @@ impl App {
             }),
         };
         self.authorize_on_tab(&caller, target, action, &line)?;
+        // Fork (dead subagents): `force` is the user's: the coordinator in a
+        // turn its user started (acting for them), or a plain user shell;
+        // never another agent, not even in its user's turn.
+        if params.force {
+            let refusal = match op {
+                AgentLifecycle::Activate => Some(ModelError::new(
+                    error_code::INVALID_PARAMS,
+                    "force applies to suspend and restart only",
+                )),
+                AgentLifecycle::Suspend | AgentLifecycle::Restart => {
+                    let allowed = match caller.actor {
+                        Actor::Coordinator => {
+                            self.coordinator_user_turn(caller.ws_idx, caller.pane_id)
+                        }
+                        Actor::User => self.peer_is_user_shell(),
+                        Actor::Agent { .. } => false,
+                    };
+                    (!allowed).then(|| {
+                        let body =
+                            crate::app::agent_suspend::force_user_only_body(op.action_name());
+                        ModelError::new(&body.code, body.message)
+                    })
+                }
+            };
+            if let Some(err) = refusal {
+                line.code = Some(err.code.clone());
+                line.detail = Some(err.message.clone());
+                self.log_model_action(Some(&caller), AgentsActionOutcome::Denied, line);
+                return Err(err);
+            }
+        }
         // The typing guard: suspend and restart type the exit command into
         // the agent's input box, activate types the resume command into the
         // pane's shell; neither lands while its user types there or holds a
@@ -2546,8 +2599,10 @@ impl App {
         }
         // Suspend and restart type the exit command into the agent: never
         // into a dialog or a menu that covers its input box (activate types
-        // into the pane's shell, where no agent runs).
+        // into the pane's shell, where no agent runs). Fork (dead
+        // subagents): a forced one dismisses it with Esc first, as the TUI's.
         if matches!(op, AgentLifecycle::Suspend | AgentLifecycle::Restart)
+            && !params.force
             && self.pane_waits_on_user(target.ws_idx, pane)
         {
             line.code = Some(error_code::AGENT_BLOCKED.into());
@@ -2559,9 +2614,17 @@ impl App {
         }
         self.take_soft_edit(&caller, &line)?;
         let by = Some(caller.who());
+        if params.force {
+            tracing::info!(
+                caller = %caller.public,
+                target = %public,
+                action = op.action_name(),
+                "forced agent lifecycle for the user"
+            );
+        }
         let result = match op {
             AgentLifecycle::Suspend => self
-                .suspend_agent_by(&public, by)
+                .suspend_agent_with(&public, by, params.force)
                 .map(|pane_id| ResponseResult::AgentSuspended { pane_id })
                 .map_err(|err| self.agent_suspend_error_body(err)),
             AgentLifecycle::Activate => self
@@ -2569,7 +2632,7 @@ impl App {
                 .map(|pane_id| ResponseResult::AgentActivated { pane_id })
                 .map_err(|err| self.agent_activate_error_body(err)),
             AgentLifecycle::Restart => self
-                .restart_agent_by(&public, by)
+                .restart_agent_with(&public, by, params.force)
                 .map(|pane_id| ResponseResult::AgentRestarted { pane_id })
                 .map_err(|err| self.agent_restart_error_body(err)),
         };
@@ -4426,6 +4489,29 @@ pub(crate) mod tests {
         let params = AgentsLifecycleParams {
             caller_pane: caller.to_string(),
             target: target.to_string(),
+            force: false,
+        };
+        call(
+            app,
+            match op {
+                AgentLifecycle::Suspend => Method::AgentsSuspend(params),
+                AgentLifecycle::Activate => Method::AgentsActivate(params),
+                AgentLifecycle::Restart => Method::AgentsRestart(params),
+            },
+        )
+    }
+
+    /// Fork (dead subagents): [`lifecycle`] with `force`.
+    fn lifecycle_forced(
+        app: &mut App,
+        op: AgentLifecycle,
+        caller: &str,
+        target: &str,
+    ) -> serde_json::Value {
+        let params = AgentsLifecycleParams {
+            caller_pane: caller.to_string(),
+            target: target.to_string(),
+            force: true,
         };
         call(
             app,
@@ -4625,6 +4711,73 @@ pub(crate) mod tests {
         user_turn(&mut app, lead_pane);
         let result = lifecycle(&mut app, AgentLifecycle::Activate, &lead, &fixer_public);
         assert_eq!(result["result"]["type"], "agent_activated", "{result}");
+    }
+
+    // Fork (dead subagents): `force` on agents.suspend / agents.restart is
+    // the user's: the coordinator in a turn its user started; never another
+    // agent, not even in its own user's turn.
+    #[tokio::test]
+    async fn force_is_the_coordinators_in_its_users_turn_only() {
+        let mut app = model_app();
+        app.coordinator.dir = std::env::temp_dir().join(format!(
+            "herdr-agents-model-force-{}-{}",
+            std::process::id(),
+            crate::coordinator::launch::new_uuid()
+        ));
+        std::fs::create_dir_all(&app.coordinator.dir).expect("the coordinator dir");
+        let coordinator_pane = pane(&app, 0, 0);
+        terminal_mut(&mut app, coordinator_pane)
+            .set_detected_state(Some(Agent::Claude), AgentState::Idle);
+        app.state.coordinator_terminal_id = Some(
+            app.state.workspaces[0]
+                .pane_state(coordinator_pane)
+                .unwrap()
+                .attached_terminal_id
+                .clone(),
+        );
+        let coordinator = public(&app, 0, 0);
+        let lead_pane = pane(&app, 1, 0);
+        let lead = public(&app, 1, 0);
+        let fixer = pane(&app, 1, 1);
+        let fixer_tab = app.public_tab_id(1, 1).unwrap();
+        let mut rx = host_suspendable(&mut app, fixer, "fixer");
+        terminal_mut(&mut app, fixer).replace_subagents(["bg-1"]);
+
+        // The coordinator outside its user's turn (it started the turn
+        // itself, or a wake-up or a message did): refused.
+        for op in [AgentLifecycle::Suspend, AgentLifecycle::Restart] {
+            let result = lifecycle_forced(&mut app, op, &coordinator, &fixer_tab);
+            assert_eq!(code(&result), "non_user_turn", "{op:?} {result}");
+        }
+        // A teammate, even in its user's turn: plain is refused for the
+        // subagent, force is the user's only.
+        user_turn(&mut app, lead_pane);
+        let result = lifecycle(&mut app, AgentLifecycle::Restart, &lead, &fixer_tab);
+        assert_eq!(code(&result), "agent_subagents_running", "{result}");
+        for op in [AgentLifecycle::Suspend, AgentLifecycle::Restart] {
+            let result = lifecycle_forced(&mut app, op, &lead, &fixer_tab);
+            assert_eq!(code(&result), "force_user_only", "{op:?} {result}");
+        }
+        assert!(terminal_mut(&mut app, fixer).suspended_agent.is_none());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv())
+                .await
+                .is_err(),
+            "a refused force wrote nothing"
+        );
+
+        // The coordinator in its user's turn: allowed (an idle agent gets
+        // its plain exit input; the subagent ends with it).
+        user_turn(&mut app, coordinator_pane);
+        let result = lifecycle_forced(&mut app, AgentLifecycle::Activate, &coordinator, &fixer_tab);
+        assert_eq!(code(&result), "invalid_params", "{result}");
+        let result = lifecycle(&mut app, AgentLifecycle::Restart, &coordinator, &fixer_tab);
+        assert_eq!(code(&result), "agent_subagents_running", "{result}");
+        let result = lifecycle_forced(&mut app, AgentLifecycle::Restart, &coordinator, &fixer_tab);
+        assert_eq!(result["result"]["type"], "agent_restarted", "{result}");
+        let exit = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        assert!(matches!(exit, Ok(Some(_))), "the exit input was sent");
+        let _ = std::fs::remove_dir_all(&app.coordinator.dir);
     }
 
     #[tokio::test]

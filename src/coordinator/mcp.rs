@@ -2563,10 +2563,20 @@ impl<A: Api> Session<A> {
     /// suspended needs their request), acts and logs.
     fn lifecycle(&self, caller: &Caller, args: &Value, op: Lifecycle) -> ToolResult {
         let target = req_str(args, "target")?;
+        // Fork (dead subagents): the server admits `force` only for the
+        // coordinator in a turn its user started.
+        let force = bool_arg(args, "force")?;
+        if force && op == Lifecycle::Activate {
+            return Err(err(
+                "invalid_request",
+                "force applies to suspend and restart only",
+            ));
+        }
         let pane = self.pane_of(caller, &target)?;
         let params = AgentsLifecycleParams {
             caller_pane: caller.pane_id.clone(),
             target: pane.clone(),
+            force,
         };
         let result = self.api.call(match op {
             Lifecycle::Suspend => Method::AgentsSuspend(params),
@@ -2575,12 +2585,18 @@ impl<A: Api> Session<A> {
         })?;
         let pane_id = result["pane_id"].as_str().unwrap_or(&pane).to_string();
         let text = match op {
+            Lifecycle::Suspend if force => format!(
+                "force-suspending {target} ({pane_id}) for your user: Esc first if it was busy, then it exits (its subagents and background tasks end with it); its session is kept; agents_activate resumes it"
+            ),
             Lifecycle::Suspend => format!(
                 "suspended {target} ({pane_id}): it exits, its session is kept; agents_activate resumes it"
             ),
             Lifecycle::Activate => {
                 format!("activating {target} ({pane_id}): it resumes its session")
             }
+            Lifecycle::Restart if force => format!(
+                "force-restarting {target} ({pane_id}) for your user: Esc first if it was busy, then it exits (its subagents and background tasks end with it) and resumes its session once the pane is ready"
+            ),
             Lifecycle::Restart => format!(
                 "restarting {target} ({pane_id}): it exits and resumes its session once the pane is ready"
             ),
@@ -3775,6 +3791,12 @@ fn string(description: &str) -> Value {
     json!({ "type": "string", "description": description })
 }
 
+/// Fork (dead subagents): the `force` argument of agents_suspend and
+/// agents_restart.
+fn force_arg(action: &str) -> Value {
+    json!({ "type": "boolean", "description": format!("Only on your user's explicit request: {action} even while it works, waits on a dialog (Esc first) or has subagents or background tasks running (they end with it). Allowed only for the coordinator in a turn your user started; anyone else is refused (force_user_only)") })
+}
+
 fn wait_seconds(description: &str) -> Value {
     json!({ "type": "integer", "minimum": 0, "maximum": api::MAX_WAIT_S, "description": description })
 }
@@ -3915,11 +3937,11 @@ pub fn tools() -> Vec<Value> {
         json!({ "name": "agents_reopen_tab", "description": "Reopen a closed tab by its closed_id (agents_list's recently closed, or agents_actions): its agents resume their sessions. Free for a tab an agent closed in your team; one your user closed needs their request. Outside a turn your user started it counts as an open against the same caps as agents_open_tab (agents_whoami shows them); in a turn your user started it is not capped.",
             "inputSchema": schema(json!({ "closed_id": string("The id agents_close_tab, agents_list or agents_actions named") }), &["closed_id"]) }),
         json!({ "name": "agents_suspend", "description": "Suspend an agent: herdr asks it to exit and keeps its session (the tab stays, marked suspended; agents_activate resumes it). Only an idle agent: a working or blocked one is refused (so not yourself, mid-turn). Free in your team; outside it needs its team, your user or the coordinator. Never the coordinator.",
-            "inputSchema": schema(json!({ "target": target }), &["target"]) }),
+            "inputSchema": schema(json!({ "target": target, "force": force_arg("suspend") }), &["target"]) }),
         json!({ "name": "agents_activate", "description": "Resume a suspended agent's session in its tab. Free in your team for an agent an agent suspended; one your user suspended needs their request in this turn. Outside your team: refused.",
             "inputSchema": schema(json!({ "target": target }), &["target"]) }),
         json!({ "name": "agents_restart", "description": "Restart an idle agent: it exits and resumes the same session once its pane is ready (fresh process, same conversation). Only an idle agent (so not yourself, mid-turn). Free in your team; outside it refused; never the coordinator.",
-            "inputSchema": schema(json!({ "target": target }), &["target"]) }),
+            "inputSchema": schema(json!({ "target": target, "force": force_arg("restart") }), &["target"]) }),
         json!({ "name": "agents_change_dir", "description": "Move an idle Claude Code agent's session to another directory of this machine with Claude's own /cd: same process and conversation, the new directory from now on (suspend, restart and restore resume it there). The directory must exist. Only a local, idle Claude agent (so not yourself, mid-turn); a suspended one must be activated first. herdr changes no Claude configuration: local MCP servers and untracked project files stay behind (see the plus:cd skill). Free in your team; outside it refused; never the coordinator.",
             "inputSchema": schema(json!({ "target": target, "cwd": string("Absolute path of an existing directory") }), &["target", "cwd"]) }),
         json!({ "name": "agents_reorder_tab", "description": "Move a tab to another place among its group's tabs (1 = first). Free in your team (your own tab too); outside it refused; never the coordinator's tab. The coordinator: in your user's turn.",

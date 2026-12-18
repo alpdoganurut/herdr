@@ -142,6 +142,165 @@ impl App {
         self.sync_agent_timers();
         encode_success(id, ResponseResult::Ok {})
     }
+
+    /// Fork (dead subagents): drop the running subagents of the pane's
+    /// agent whose own transcript ends on Claude's API-error record. Claude
+    /// Code (2.1.352) sends no SubagentStop for a subagent it ends early on
+    /// an API error (a usage limit, for one), so the set would keep it
+    /// forever and every suspend and restart would refuse. Read lazily, a
+    /// bounded tail per subagent, only before a suspend or restart (never on
+    /// a render, list or report path). Waiting subagents stay: Claude marks
+    /// them ended while their own shells run. Returns the ids dropped.
+    pub(super) fn reap_dead_subagents(
+        &mut self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) -> Vec<String> {
+        let Some(terminal) = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|ws| ws.pane_state(pane_id))
+            .and_then(|pane| self.state.terminals.get(&pane.attached_terminal_id))
+        else {
+            return Vec::new();
+        };
+        let ids = terminal.running_subagent_ids();
+        if ids.is_empty() {
+            return ids;
+        }
+        let dirs = subagent_transcript_dirs(terminal);
+        let dead: Vec<String> = ids
+            .into_iter()
+            .filter(|id| subagent_ended_in(&dirs, id))
+            .collect();
+        if dead.is_empty() {
+            return dead;
+        }
+        tracing::info!(
+            pane = ?self.public_pane_id(ws_idx, pane_id),
+            subagents = ?dead,
+            "subagents ended on an API error without a SubagentStop; no longer counted"
+        );
+        let previous_toast = self.state.toast.clone();
+        let update = self.state.update_terminal_state(pane_id, |terminal| {
+            let (last, rest) = dead.split_last()?;
+            for id in rest {
+                terminal.record_subagent(false, id);
+            }
+            terminal.report_subagents_with_mutation(SubagentReport::Record(false, last))
+        });
+        if let Some(update) = update {
+            self.refresh_new_herdr_toast_context_for_update(&update, &previous_toast);
+            self.emit_pane_state_update(&update);
+        }
+        self.sync_toast_deadline(previous_toast);
+        self.sync_agent_timers();
+        dead
+    }
+}
+
+/// Fork (dead subagents): how much of a subagent transcript's end is read.
+const SUBAGENT_TAIL_BYTES: u64 = 64 * 1024;
+
+/// Fork (dead subagents): record types Claude Code writes as bookkeeping
+/// after a run's last step; any other record is a step of the run.
+const BOOKKEEPING_RECORDS: [&str; 2] = ["data-flow-records", "file-history-snapshot"];
+
+/// Fork (dead subagents): the `subagents` directories of the sessions the
+/// agent's subagents may belong to: the session the set was taken in, then
+/// the agent's current one, next to the current transcript.
+fn subagent_transcript_dirs(terminal: &crate::terminal::TerminalState) -> Vec<std::path::PathBuf> {
+    let Some(session) = terminal.persistable_agent_session() else {
+        return Vec::new();
+    };
+    let Some(project) = crate::agent_resume::native_transcript_locations(&session)
+        .and_then(|native| native.file.parent().map(std::path::Path::to_path_buf))
+    else {
+        return Vec::new();
+    };
+    let mut ids: Vec<&str> = terminal.subagent_session_id().into_iter().collect();
+    if !ids.contains(&session.session_ref.value.as_str()) {
+        ids.push(&session.session_ref.value);
+    }
+    ids.into_iter()
+        .filter(|id| crate::agent_resume::is_safe_path_component(id))
+        .map(|id| project.join(id).join("subagents"))
+        .collect()
+}
+
+/// Fork (dead subagents): whether subagent `id`'s transcript in one of
+/// `dirs` ends on an API error.
+fn subagent_ended_in(dirs: &[std::path::PathBuf], id: &str) -> bool {
+    crate::agent_resume::is_safe_path_component(id)
+        && dirs
+            .iter()
+            .any(|dir| transcript_ends_on_api_error(&dir.join(format!("agent-{id}.jsonl"))))
+}
+
+/// Fork (dead subagents): whether a Claude subagent transcript's last step
+/// is the synthetic assistant record Claude writes when an API error ends
+/// the run (`"isApiErrorMessage": true`, e.g. `"apiError":
+/// "usage_limit_reached"`; the parent then gets a `failed` task
+/// notification, "Agent terminated early due to an API error"). Anything
+/// else is a live subagent: a missing or unreadable file, a record still
+/// being written, a request or a resumed run after the error.
+pub(crate) fn transcript_ends_on_api_error(path: &std::path::Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Some(len) = file
+        .metadata()
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|meta| meta.len())
+    else {
+        return false;
+    };
+    let start = len.saturating_sub(SUBAGENT_TAIL_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut tail = Vec::new();
+    if file
+        .take(SUBAGENT_TAIL_BYTES)
+        .read_to_end(&mut tail)
+        .is_err()
+    {
+        return false;
+    }
+    tail_ends_on_api_error(&tail, start > 0)
+}
+
+/// [`transcript_ends_on_api_error`] over a tail; `partial` when it starts
+/// mid-file (its first line is cut).
+fn tail_ends_on_api_error(tail: &[u8], partial: bool) -> bool {
+    // A record still being written: the run goes on.
+    if !tail.ends_with(b"\n") {
+        return false;
+    }
+    let lines: Vec<&[u8]> = tail
+        .split(|byte| *byte == b'\n')
+        .skip(usize::from(partial))
+        .filter(|line| !line.trim_ascii().is_empty())
+        .collect();
+    for line in lines.iter().rev() {
+        let Ok(record) = serde_json::from_slice::<serde_json::Value>(line) else {
+            return false;
+        };
+        match record.get("type").and_then(serde_json::Value::as_str) {
+            Some(kind) if BOOKKEEPING_RECORDS.contains(&kind) => continue,
+            Some("assistant") => {
+                return record
+                    .get("isApiErrorMessage")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -953,5 +1112,102 @@ mod tests {
         let response = report(&mut app, SubagentEvent::Start, &"x".repeat(200));
         assert!(response.contains("invalid_subagent_id"), "{response}");
         assert_eq!(agent_subagents(&app), 0);
+    }
+
+    // ----- fork (dead subagents) ---------------------------------------------
+
+    /// Claude Code 2.1.352's record for a subagent a usage limit ended (the
+    /// real shape, trimmed): no SubagentStop follows it.
+    const API_ERROR_RECORD: &str = r#"{"parentUuid":"cef2ca10","isSidechain":true,"agentId":"a5a8f22e1d777fdc8","type":"assistant","uuid":"9f09f1e3","timestamp":"2026-12-18T05:09:05.898Z","message":{"id":"74faabad","model":"<synthetic>","role":"assistant","stop_reason":"stop_sequence","stop_sequence":"","type":"message","content":[{"type":"text","text":"You've hit your weekly limit · resets Dec 24 at 4am (Europe/Istanbul)"}]},"apiError":"usage_limit_reached","error":"rate_limit","isApiErrorMessage":true,"apiErrorStatus":429,"apiErrorType":"rate_limit_error","sessionId":"6d5484ea","version":"2.1.352"}"#;
+    const TOOL_USE_RECORD: &str = r#"{"type":"assistant","agentId":"a5a8f22e1d777fdc8","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]}}"#;
+    const TOOL_RESULT_RECORD: &str = r#"{"type":"user","agentId":"a5a8f22e1d777fdc8","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}}"#;
+    const API_REQUEST_RECORD: &str = r#"{"type":"api-request","agentId":"a5a8f22e1d777fdc8","timestamp":"2026-12-18T05:09:06.590Z"}"#;
+    const FINAL_ANSWER_RECORD: &str = r#"{"type":"assistant","agentId":"a5a8f22e1d777fdc8","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}}"#;
+    const RESUME_RECORD: &str = r#"{"type":"user","agentId":"a5a8f22e1d777fdc8","message":{"role":"user","content":"go on"}}"#;
+    const BOOKKEEPING_RECORD: &str =
+        r#"{"type":"file-history-snapshot","messageId":"m1","snapshot":{}}"#;
+
+    fn tail(records: &[&str]) -> Vec<u8> {
+        let mut text = records.join("\n");
+        text.push('\n');
+        text.into_bytes()
+    }
+
+    #[test]
+    fn a_transcript_ending_on_the_api_error_record_is_a_dead_subagent() {
+        assert!(tail_ends_on_api_error(
+            &tail(&[
+                TOOL_USE_RECORD,
+                TOOL_RESULT_RECORD,
+                API_REQUEST_RECORD,
+                API_ERROR_RECORD
+            ]),
+            false
+        ));
+        // Bookkeeping after it changes nothing.
+        assert!(tail_ends_on_api_error(
+            &tail(&[API_ERROR_RECORD, BOOKKEEPING_RECORD]),
+            false
+        ));
+        // A tail that starts mid-record drops the cut line.
+        let mut cut = b"ord\":\"x\"}\n".to_vec();
+        cut.extend(tail(&[API_ERROR_RECORD]));
+        assert!(tail_ends_on_api_error(&cut, true));
+    }
+
+    #[test]
+    fn any_other_ending_is_a_live_subagent() {
+        for (what, records) in [
+            ("waiting on its tool", vec![TOOL_USE_RECORD]),
+            (
+                "waiting on the API",
+                vec![TOOL_USE_RECORD, TOOL_RESULT_RECORD],
+            ),
+            (
+                "a request in flight",
+                vec![TOOL_RESULT_RECORD, API_REQUEST_RECORD],
+            ),
+            (
+                "a request after the error",
+                vec![API_ERROR_RECORD, API_REQUEST_RECORD],
+            ),
+            (
+                "resumed after the error",
+                vec![API_ERROR_RECORD, RESUME_RECORD],
+            ),
+            // A normal final answer may be a subagent waiting on its own
+            // shell: only the error record counts.
+            ("a final answer", vec![FINAL_ANSWER_RECORD]),
+        ] {
+            assert!(!tail_ends_on_api_error(&tail(&records), false), "{what}");
+        }
+        // A record still being written, an empty or garbled tail, a cut
+        // tail with nothing whole in it.
+        let mut writing = tail(&[TOOL_RESULT_RECORD]);
+        writing.extend_from_slice(API_ERROR_RECORD.as_bytes());
+        assert!(!tail_ends_on_api_error(&writing, false));
+        assert!(!tail_ends_on_api_error(b"", false));
+        assert!(!tail_ends_on_api_error(b"{not json\n", false));
+        assert!(!tail_ends_on_api_error(&tail(&[API_ERROR_RECORD]), true));
+    }
+
+    #[test]
+    fn a_missing_transcript_or_an_unsafe_id_is_a_live_subagent() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-dead-subagents-{}-missing",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!transcript_ends_on_api_error(&dir.join("agent-a1.jsonl")));
+        std::fs::write(dir.join("agent-a1.jsonl"), tail(&[API_ERROR_RECORD])).unwrap();
+        let dirs = vec![dir.clone()];
+        assert!(subagent_ended_in(&dirs, "a1"));
+        assert!(!subagent_ended_in(&dirs, "a2"));
+        assert!(!subagent_ended_in(&dirs, "../a1"));
+        // A directory where the file should be.
+        std::fs::create_dir_all(dir.join("agent-a3.jsonl")).unwrap();
+        assert!(!subagent_ended_in(&dirs, "a3"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

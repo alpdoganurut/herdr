@@ -60,6 +60,17 @@ pub(crate) struct RelaunchFailureNotice {
     pub pane_id: Option<String>,
 }
 
+/// Fork (force suspend): the `force_user_only` refusal of a forced
+/// `action` (`suspend` or `restart`).
+pub(crate) fn force_user_only_body(action: &str) -> crate::api::schema::ErrorBody {
+    crate::api::schema::ErrorBody {
+        code: "force_user_only".into(),
+        message: format!(
+            "only the user can force a {action}: from herdr's interface, from a shell pane (`herdr agent {action} --force`), or through the coordinator in a turn the user started; use agent.{action}"
+        ),
+    }
+}
+
 pub(super) enum AgentSuspendError {
     Target(TerminalTargetError),
     NotRunning(String),
@@ -384,11 +395,23 @@ impl App {
         target: &str,
         by: Option<crate::api::schema::agents_model::AgentsWho>,
     ) -> Result<String, AgentSuspendError> {
+        self.suspend_agent_with(target, by, false)
+    }
+
+    /// Fork (dead subagents): [`Self::suspend_agent_by`], forced when
+    /// `force` (as [`Self::force_suspend_agent`]; `agents.suspend` with
+    /// `force`, the coordinator in its user's turn).
+    pub(super) fn suspend_agent_with(
+        &mut self,
+        target: &str,
+        by: Option<crate::api::schema::agents_model::AgentsWho>,
+        force: bool,
+    ) -> Result<String, AgentSuspendError> {
         let resolved = self
             .resolve_agent_target(target)
             .map_err(AgentSuspendError::Target)?;
         self.fill_resolved_process_agent_session(&resolved);
-        let suspended = self.suspend_resolved_agent(target, &resolved, false)?;
+        let suspended = self.suspend_resolved_agent(target, &resolved, force)?;
         if let Some(by) = by {
             if let Some(record) = self
                 .state
@@ -483,6 +506,12 @@ impl App {
         resolved: &TerminalTarget,
         force: bool,
     ) -> Result<String, AgentSuspendError> {
+        // Fork (dead subagents): subagents Claude ended on an API error never
+        // report a stop; they stop counting here (a forced exit ignores the
+        // count anyway).
+        if !force {
+            self.reap_dead_subagents(resolved.ws_idx, resolved.pane_id);
+        }
         let SuspendReady {
             terminal_id,
             session,
@@ -783,7 +812,8 @@ impl App {
         self.restart_agent_with(target, None, true)
     }
 
-    fn restart_agent_with(
+    /// Fork (dead subagents): also `agents.restart` with `force`.
+    pub(super) fn restart_agent_with(
         &mut self,
         target: &str,
         by: Option<crate::api::schema::agents_model::AgentsWho>,
@@ -1805,19 +1835,17 @@ impl App {
         }
     }
 
-    /// Fork (force suspend): the refusal of a forced `action` that did not
-    /// come from the client shell lane: agents (their MCP tools, the CLI)
-    /// keep today's refusals.
+    /// Fork (force suspend): the refusal of a forced `action` (`agent.*_force`)
+    /// that came neither from the client shell lane nor (fork, dead
+    /// subagents) from a plain user shell ([`Self::peer_is_user_shell`]):
+    /// agents (their MCP tools, the CLI in their pane) keep today's
+    /// refusals.
     pub(super) fn force_user_only_refusal(
         &self,
         action: &str,
     ) -> Option<crate::api::schema::ErrorBody> {
-        (!self.request_from_client_shell).then(|| crate::api::schema::ErrorBody {
-            code: "force_user_only".into(),
-            message: format!(
-                "only the user can force a {action}, from herdr's interface; use agent.{action}"
-            ),
-        })
+        (!self.request_from_client_shell && !self.peer_is_user_shell())
+            .then(|| force_user_only_body(action))
     }
 
     pub(super) fn agent_restart_error_body(
@@ -3019,6 +3047,162 @@ mod tests {
             response["error"]["code"], "agent_subagents_running",
             "{response}"
         );
+    }
+
+    // ----- fork (dead subagents) ---------------------------------------------
+
+    /// Claude Code's record for a subagent an API error ended (the real
+    /// shape, trimmed; the parent's task notification says "Agent
+    /// terminated early due to an API error").
+    const SUBAGENT_API_ERROR_RECORD: &str = r#"{"isSidechain":true,"agentId":"dead1","type":"assistant","message":{"model":"<synthetic>","role":"assistant","stop_reason":"stop_sequence","content":[{"type":"text","text":"You've hit your weekly limit"}]},"apiError":"usage_limit_reached","error":"rate_limit","isApiErrorMessage":true,"apiErrorStatus":429}"#;
+    const SUBAGENT_TOOL_USE_RECORD: &str = r#"{"type":"assistant","agentId":"live1","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"sleep 600"}}]}}"#;
+
+    /// A Claude project directory under a temp `projects/`, with the
+    /// reviewer's transcript (`claude-session`) reported to its pane and
+    /// one subagent transcript per `(id, last record)`. Returns the temp
+    /// root (remove it when done).
+    fn subagent_transcripts(app: &mut App, subagents: &[(&str, &str)]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "herdr-dead-subagents-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let project = root.join("projects").join("-tmp-project");
+        let side = project.join("claude-session").join("subagents");
+        std::fs::create_dir_all(&side).unwrap();
+        let transcript = project.join("claude-session.jsonl");
+        std::fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
+        for (id, last) in subagents {
+            std::fs::write(
+                side.join(format!("agent-{id}.jsonl")),
+                format!("{SUBAGENT_TOOL_USE_RECORD}\n{last}\n"),
+            )
+            .unwrap();
+        }
+        let terminal_id = root_terminal_id(app);
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .remember_agent_transcript_path(
+                "herdr:claude",
+                "claude",
+                &crate::agent_resume::AgentSessionRef::id("claude-session").unwrap(),
+                transcript,
+            );
+        root
+    }
+
+    #[tokio::test]
+    async fn a_subagent_an_api_error_ended_no_longer_blocks_suspend_or_restart() {
+        let mut app = test_app();
+        let (terminal_id, mut rx) = live_claude(&mut app, AgentState::Idle);
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .replace_subagents(["dead1", "live1"]);
+        let root = subagent_transcripts(
+            &mut app,
+            &[
+                ("dead1", SUBAGENT_API_ERROR_RECORD),
+                ("live1", SUBAGENT_TOOL_USE_RECORD),
+            ],
+        );
+
+        // A live subagent still blocks; the dead one stops counting.
+        let response = restart(&mut app, "reviewer");
+        assert_eq!(
+            response["error"]["code"], "agent_subagents_running",
+            "{response}"
+        );
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("has 1 subagent running"),
+            "{response}"
+        );
+        assert_eq!(
+            app.state.terminals[&terminal_id].running_subagent_ids(),
+            vec!["live1".to_string()]
+        );
+        no_input(&mut rx, "a refused restart wrote nothing").await;
+
+        // Once the other one is dead too, the restart goes through.
+        let side = root
+            .join("projects/-tmp-project/claude-session/subagents")
+            .join("agent-live1.jsonl");
+        std::fs::write(
+            &side,
+            format!("{SUBAGENT_TOOL_USE_RECORD}\n{SUBAGENT_API_ERROR_RECORD}\n"),
+        )
+        .unwrap();
+        let response = restart(&mut app, "reviewer");
+        assert_eq!(response["result"]["type"], "agent_restarted", "{response}");
+        assert_eq!(
+            next_input(&mut rx).await,
+            bytes::Bytes::from_static(b"/exit")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_dead_subagent_unblocks_a_plain_suspend_but_not_running_background_tasks() {
+        let mut app = test_app();
+        let (terminal_id, mut rx) = live_claude(&mut app, AgentState::Idle);
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .replace_subagents(["dead1"]);
+        let root = subagent_transcripts(&mut app, &[("dead1", SUBAGENT_API_ERROR_RECORD)]);
+        // Its shells still run (the incident's tests-drills lane): the
+        // refusal moves on to them; only force gets past it.
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .replace_background_tasks(["shell-1", "shell-2"]);
+        let response = suspend(&mut app, "reviewer");
+        assert_eq!(
+            response["error"]["code"], "background_tasks_running",
+            "{response}"
+        );
+        assert_eq!(app.state.terminals[&terminal_id].active_subagent_count(), 0);
+        no_input(&mut rx, "a refused suspend wrote nothing").await;
+
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .replace_background_tasks(Vec::<&str>::new());
+        let response = suspend(&mut app, "reviewer");
+        assert_eq!(response["result"]["type"], "agent_suspended", "{response}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_subagent_with_no_transcript_or_a_live_one_still_blocks() {
+        let mut app = test_app();
+        let (terminal_id, mut rx) = live_claude(&mut app, AgentState::Idle);
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .replace_subagents(["live1", "nofile"]);
+        let root = subagent_transcripts(&mut app, &[("live1", SUBAGENT_TOOL_USE_RECORD)]);
+        let response = suspend(&mut app, "reviewer");
+        assert_eq!(
+            response["error"]["code"], "agent_subagents_running",
+            "{response}"
+        );
+        assert_eq!(app.state.terminals[&terminal_id].active_subagent_count(), 2);
+        no_input(&mut rx, "a refused suspend wrote nothing").await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

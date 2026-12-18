@@ -858,6 +858,78 @@ async fn fork_smoke_agents_stale_caller_pane_is_found_by_its_process() {
     assert_eq!(resolved["result"]["actor"]["shell_pid"], me, "{resolved}");
 }
 
+/// Fork (dead subagents): `agent.suspend_force` / `agent.restart_force`
+/// from the public socket are admitted only from a plain user shell: a
+/// process whose whole chain passes one pane with no live agent.
+#[tokio::test]
+async fn fork_smoke_force_from_the_socket_is_a_plain_user_shells_only() {
+    let (mut server, _crew_input, panes) = crew_server();
+    let me = std::process::id();
+    // The fixer's runtime where a suspend types its exit input.
+    let (runtime, mut input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+    runtime.test_process_pty_bytes(crate::app::typing_guard::TEST_FREE_INPUT_BOX);
+    let fixer_terminal = terminal(&mut server, panes[1]).id.clone();
+    server.app.terminal_runtimes.insert(fixer_terminal, runtime);
+    {
+        let fixer = terminal(&mut server, panes[1]);
+        fixer
+            .set_agent_session_ref(
+                "herdr:claude".into(),
+                "claude".into(),
+                crate::agent_resume::AgentSessionRef::id("s-fixer"),
+                Some(1),
+            )
+            .expect("session ref accepted");
+        fixer.set_agent_name("fixer".into());
+        fixer.replace_subagents(["bg-1"]);
+    }
+    let fixer = public(&server, panes[1]);
+    let suspend = |server: &mut HeadlessServer, peer: Option<u32>, force: bool| {
+        let params = crate::api::schema::AgentSuspendParams {
+            target: fixer.clone(),
+        };
+        api_from(
+            server,
+            peer,
+            if force {
+                Method::AgentSuspendForce(params)
+            } else {
+                Method::AgentSuspend(params)
+            },
+        )
+    };
+    // No socket peer (in-process).
+    let refused = suspend(&mut server, None, true);
+    assert_eq!(refused["error"]["code"], "force_user_only", "{refused}");
+    // A process inside an agent's pane (the lead's).
+    set_pane_pid(&mut server, panes[0], me);
+    let refused = suspend(&mut server, Some(me), true);
+    assert_eq!(refused["error"]["code"], "force_user_only", "{refused}");
+    // A process outside every pane (an orphan an agent left behind).
+    set_pane_pid(&mut server, panes[0], UNRELATED_PID);
+    let refused = suspend(&mut server, Some(me), true);
+    assert_eq!(refused["error"]["code"], "force_user_only", "{refused}");
+    assert!(terminal(&mut server, panes[1]).suspended_agent.is_none());
+    assert!(input.try_recv().is_err(), "a refused force wrote nothing");
+
+    // The shell pane's process: a plain suspend still waits for the
+    // subagent, a forced one goes through.
+    set_pane_pid(&mut server, panes[2], me);
+    let refused = suspend(&mut server, Some(me), false);
+    assert_eq!(
+        refused["error"]["code"], "agent_subagents_running",
+        "{refused}"
+    );
+    let forced = suspend(&mut server, Some(me), true);
+    assert_eq!(forced["result"]["type"], "agent_suspended", "{forced}");
+    assert!(terminal(&mut server, panes[1]).suspended_agent.is_some());
+    let exit = tokio::time::timeout(std::time::Duration::from_secs(2), input.recv()).await;
+    assert!(matches!(exit, Ok(Some(_))), "the exit input was sent");
+    // Never leave this test process as a pane's process: shutting the
+    // runtimes down would hang it up.
+    set_pane_pid(&mut server, panes[2], UNRELATED_PID);
+}
+
 #[tokio::test]
 async fn fork_smoke_agents_backgrounded_claude_session_is_found_by_its_session_id() {
     const OLD: &str = "62766cda-e2c3-4fc3-bb20-0a9094158ef2";

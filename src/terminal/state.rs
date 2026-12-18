@@ -4030,6 +4030,25 @@ impl TerminalState {
         labels
     }
 
+    /// Fork (dead subagents): the ids of the subagents counted as running
+    /// (not the waiting ones), sorted; empty while suspended.
+    pub fn running_subagent_ids(&self) -> Vec<String> {
+        if self.suspended_agent.is_some() {
+            return Vec::new();
+        }
+        let mut ids: Vec<String> = self.active_subagents.iter().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Fork (dead subagents): the id of the session the subagent set was
+    /// taken in (their transcripts live in its side directory).
+    pub fn subagent_session_id(&self) -> Option<&str> {
+        self.subagent_session
+            .as_ref()
+            .map(|(_, _, _, value)| value.as_str())
+    }
+
     /// Fork (autosuspend): replace the background task set with a snapshot
     /// (ids beyond `SUBAGENT_LIMIT` are dropped). Returns whether it changed.
     pub fn replace_background_tasks<'a>(
