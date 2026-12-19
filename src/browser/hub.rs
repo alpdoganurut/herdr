@@ -213,6 +213,13 @@ struct Inner {
     /// Fork (browser stall signals): the last sidecar restart, by hand or the
     /// watchdog's (a hand restart this recent is skipped; the hint says so).
     pub(super) last_sidecar_restart: Mutex<Option<Instant>>,
+    /// Fork (browser stall signals): one hand restart at a time, from its debounce check
+    /// through the new sidecar's `hello` (concurrent requests never restart a fresh one).
+    pub(super) manual_restart: Mutex<()>,
+    /// Tests: what a hand restart does instead of spawning a sidecar (installs a fake one).
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)] // a test hook: one boxed callback
+    pub(super) respawn_for_test: Mutex<Option<Arc<dyn Fn(&BrowserHub) + Send + Sync>>>,
     /// Tests: what a browser's `/json/version` answers (`None`: the real probe).
     #[cfg(test)]
     devtools_probe_for_test: Mutex<Option<bool>>,
@@ -423,6 +430,9 @@ impl BrowserHub {
                 server_build: super::stall_signals::ServerBuild::capture(),
                 sidecar_spawn: Mutex::new(None),
                 last_sidecar_restart: Mutex::new(None),
+                manual_restart: Mutex::new(()),
+                #[cfg(test)]
+                respawn_for_test: Mutex::new(None),
                 #[cfg(test)]
                 devtools_probe_for_test: Mutex::new(None),
             }),

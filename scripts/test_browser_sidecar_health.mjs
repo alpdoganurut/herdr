@@ -112,6 +112,7 @@ class Page extends EventEmitter {
   async title() { if (this.dead) return never(); return 'title of ' + this.target; }
   async evaluate(fn, arg) {
     if (typeof fn === 'string' && fn.startsWith('fake:')) return (0, eval)('(fake) => (' + fn.slice(5) + ')')(fake);
+    if (JSON.stringify([String(fn), arg === undefined ? null : arg]).includes('SIDE_EFFECT')) (fake.sideEffects = fake.sideEffects || []).push(this.target);
     if (this.at.startsWith('herdr-companion://control/')) { globalThis.__herdrCompanion = api; return fn(arg); }
     if (this.dead || (fake.evalHangs && this.target !== 'T-ctl')) return never();
     if (fake.big && typeof fn === 'string') return 'x'.repeat(fake.big);
@@ -409,8 +410,16 @@ if (wsBundle) {
   const host = startHost();
   check((await host.attach()).ok, 'attaches');
   await host.fake('(fake.frameTreeHangs = true)');
-  const frozen = await host.call('eval', { target: 'T-web', args: { expr: 'x' }, deadline_ms: 1500, activity: { frame: true, color: '#aa6eff', linger_ms: 0 } });
+  const frozen = await host.call('eval', { target: 'T-web', args: { expr: 'SIDE_EFFECT' }, deadline_ms: 1500, activity: { frame: true, color: '#aa6eff', linger_ms: 0 } });
   check(frozen.ms < 3000, `an op whose overlay hangs is answered by its deadline (${JSON.stringify(frozen)})`);
+  check(frozen.error && frozen.error.code === 'browser_timeout' && /nothing was done/.test(frozen.error.message), `with a timeout that says nothing was done (${JSON.stringify(frozen)})`);
+  await sleep(300);
+  const effects = await host.fake('(fake.sideEffects || []).length');
+  check(effects === 0, `the op never ran after its timeout answer (${effects} side effects)`);
+  // with budget left after the capped overlay, the op still runs
+  const late = await host.call('eval', { target: 'T-web', args: { expr: 'SIDE_EFFECT' }, deadline_ms: 5000, activity: { frame: true, color: '#aa6eff', linger_ms: 0 } });
+  check(late.ok && late.ms >= 2900, `an op with budget left after the overlay's 3 s runs (${JSON.stringify(late)})`);
+  check(await host.fake('(fake.sideEffects || []).length') === 1, 'and its side effect happens once');
   await host.fake('(fake.frameTreeHangs = false)');
   await host.stop();
 }

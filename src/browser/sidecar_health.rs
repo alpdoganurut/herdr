@@ -232,6 +232,18 @@ impl BrowserHub {
 
     /// Outside the cooldown of a restart of this kind.
     fn may_restart(&self, why: SidecarRestart) -> bool {
+        // Fork (browser stall signals): the watchdog never restarts a sidecar another restart
+        // (a hand one) started within its cooldown
+        if matches!(why, SidecarRestart::MissedPings | SidecarRestart::CdpPings)
+            && self
+                .inner
+                .last_sidecar_restart
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some_and(|at| at.elapsed() < WATCHDOG_COOLDOWN)
+        {
+            return false;
+        }
         why.stamp(self).is_none_or(|stamp| {
             stamp
                 .lock()
@@ -329,21 +341,32 @@ impl BrowserHub {
     /// (by hand or the watchdog's) a running sidecar is left alone: every agent the stall hint
     /// reaches may ask at once. `Some(seconds since that restart)` then.
     pub fn sidecar_restart_now(&self) -> Result<Option<u64>, BrowserError> {
-        let since = self
+        // the check, the mark and the restart through the new one's hello are one critical
+        // section: a second request waits and then finds the fresh sidecar
+        let _one_at_a_time = self
             .inner
-            .last_sidecar_restart
+            .manual_restart
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .map(|at| at.elapsed());
-        if let Some(since) = since.filter(|since| *since < MANUAL_RESTART_DEBOUNCE) {
-            if self.inner.host.lock().unwrap().is_some() {
-                tracing::info!(
-                    event = "browser.host.restart",
-                    secs_ago = since.as_secs(),
-                    "a hand restart right after another restart was skipped"
-                );
-                return Ok(Some(since.as_secs()));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
+            let mut last = self
+                .inner
+                .last_sidecar_restart
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let since = last.map(|at| at.elapsed());
+            if let Some(since) = since.filter(|since| *since < MANUAL_RESTART_DEBOUNCE) {
+                if self.inner.host.lock().unwrap().is_some() {
+                    tracing::info!(
+                        event = "browser.host.restart",
+                        secs_ago = since.as_secs(),
+                        "a hand restart right after another restart was skipped"
+                    );
+                    return Ok(Some(since.as_secs()));
+                }
             }
+            // marked before the restart: the watchdog leaves the fresh one alone too
+            *last = Some(Instant::now());
         }
         self.restart_sidecar(SidecarRestart::Manual);
         self.inner.respawns.lock().unwrap().clear();
@@ -358,6 +381,18 @@ impl BrowserHub {
             .test_mode
             .load(std::sync::atomic::Ordering::Relaxed)
         {
+            #[cfg(test)]
+            {
+                let respawn = self
+                    .inner
+                    .respawn_for_test
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(respawn) = respawn {
+                    respawn(self);
+                }
+            }
             return Ok(None);
         }
         self.ensure_host()?;
@@ -496,6 +531,17 @@ impl BrowserHub {
     #[cfg(test)]
     pub fn set_devtools_probe_for_test(&self, answer: Option<bool>) {
         *self.inner.devtools_probe_for_test.lock().unwrap() = answer;
+    }
+
+    /// Tests: what a hand restart does instead of spawning a sidecar.
+    #[cfg(test)]
+    pub fn set_respawn_for_test(&self, respawn: impl Fn(&BrowserHub) + Send + Sync + 'static) {
+        *self
+            .inner
+            .respawn_for_test
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(std::sync::Arc::new(respawn));
     }
 
     /// Tests: whether a tab is marked crashed.

@@ -1810,6 +1810,8 @@ function activityPage(name, target) {
 }
 // Fork (browser stall signals): how long an op waits for its page's overlay before it runs anyway.
 const OVERLAY_BEGIN_MS = 3000;
+// Less budget than this left after the overlay: the op is not dispatched.
+const MIN_OP_BUDGET_MS = 50;
 async function activityBegin(state, activity) {
   // the pane this page belongs to, for `release` (independent of the companion's groups)
   if (activity.group && activity.group.key) state.paneKey = String(activity.group.key);
@@ -1858,10 +1860,13 @@ async function handle(req) {
     await withTimeout(activityBegin(state, activity), Math.min(OVERLAY_BEGIN_MS, deadline), 'browser_timeout', 'the overlay did not go up')
       .catch((err) => log('debug', `overlay: ${err.message}`));
   }
-  const left = Math.max(1, deadline - (Date.now() - startedAt));
+  const left = deadline - (Date.now() - startedAt);
   begun();
   try {
     if (refused) throw refused;
+    // the overlay took the whole budget: the op never starts (a late side effect after the
+    // timeout answer would surprise the caller); the finally still ends the activity
+    if (!queued && left < MIN_OP_BUDGET_MS) throw new OpError('browser_timeout', `${req.op} exceeded ${deadline} ms (its page did not answer; nothing was done)`);
     const run = () => (waiter ? waiter.race(call(left)) : call(left));
     const out = await (queued || withTimeout(run(), left, 'browser_timeout', `${req.op} exceeded ${deadline} ms`));
     if (activity && req.op === 'open' && out && out.result && out.result.target) {

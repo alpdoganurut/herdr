@@ -4515,3 +4515,42 @@ fn fork_smoke_a_silent_browser_driver_tells_the_agent_how_to_restart_it() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Fork (browser stall signals): hand restarts that arrive together (every agent the stall
+/// hint reached) restart the sidecar once; the others find the fresh one and leave it.
+#[test]
+fn concurrent_hand_restarts_restart_the_sidecar_once() {
+    let (hub, _shared, _stream, home) = hub("restart-race");
+    let spawned: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let kept = spawned.clone();
+    hub.set_respawn_for_test(move |hub| {
+        let (_shared, stream) = fake_host(hub);
+        kept.lock().unwrap().push(stream);
+        // a real restart blocks for the new sidecar's hello: a window for a racing request
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    });
+    let barrier = Arc::new(std::sync::Barrier::new(6));
+    let requests: Vec<_> = (0..6)
+        .map(|_| {
+            let hub = hub.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                hub.sidecar_restart_now().expect("restart")
+            })
+        })
+        .collect();
+    let answers: Vec<Option<u64>> = requests.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(
+        answers.iter().filter(|answer| answer.is_none()).count(),
+        1,
+        "{answers:?}"
+    );
+    assert_eq!(
+        spawned.lock().unwrap().len(),
+        1,
+        "one fresh sidecar, never killed"
+    );
+    assert!(hub.has_host());
+    let _ = std::fs::remove_dir_all(&home);
+}
