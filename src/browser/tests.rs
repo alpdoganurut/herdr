@@ -4554,3 +4554,24 @@ fn concurrent_hand_restarts_restart_the_sidecar_once() {
     assert!(hub.has_host());
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Fork (browser stall signals): a sidecar restarted by hand moments ago is not restarted
+/// again for missed stdio pings inside the watchdog's cooldown.
+#[test]
+fn missed_pings_right_after_a_hand_restart_wait_out_the_cooldown() {
+    let (hub, _shared, _stream, home) = hub("restart-then-missed-pings");
+    let fresh: Arc<Mutex<Vec<(Shared, UnixStream)>>> = Arc::new(Mutex::new(Vec::new()));
+    let kept = fresh.clone();
+    hub.set_respawn_for_test(move |hub| kept.lock().unwrap().push(fake_host(hub)));
+    assert_eq!(hub.sidecar_restart_now().expect("restart"), None);
+    let shared = fresh.lock().unwrap()[0].0.clone();
+    shared.lock().unwrap().silent.push("ping".into());
+    hub.check_sidecar_health();
+    hub.check_sidecar_health();
+    assert!(
+        hub.has_host(),
+        "two missed pings inside the cooldown leave the fresh sidecar running"
+    );
+    assert_eq!(fresh.lock().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&home);
+}

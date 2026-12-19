@@ -136,14 +136,19 @@ impl BrowserHub {
                 let wedged = {
                     let mut host = self.inner.host.lock().unwrap();
                     match host.as_mut() {
-                        Some(link) => {
+                        // Fork (browser stall signals): counted from the sidecar's hello on
+                        // (its playwright version is known then): a sidecar still starting
+                        // is not penalised for the restart gap
+                        Some(link) if !link.playwright.is_empty() => {
                             link.missed_pings += 1;
                             link.missed_pings >= PING_MISSES
                         }
-                        None => false,
+                        _ => false,
                     }
                 };
-                if wedged {
+                // within the watchdog's cooldown of any restart (a hand one too) it waits; a
+                // sidecar still missing pings after it is restarted on the next pass
+                if wedged && self.may_restart(SidecarRestart::MissedPings) {
                     self.restart_sidecar(SidecarRestart::MissedPings);
                 }
                 return;
