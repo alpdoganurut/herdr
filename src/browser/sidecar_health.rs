@@ -36,6 +36,9 @@ pub const WATCHDOG_COOLDOWN: Duration = Duration::from_secs(30);
 /// A blocked companion attach restarts the sidecar at most this often (a frozen page can
 /// block an attach with the companion answering too; a restart does not help that one).
 pub const ATTACH_RESTART_COOLDOWN: Duration = Duration::from_secs(300);
+/// Fork (browser stall signals): a hand restart this soon after the last restart (by hand or
+/// the watchdog's) leaves the running sidecar alone.
+pub const MANUAL_RESTART_DEBOUNCE: Duration = Duration::from_secs(45);
 /// A companion crash report this soon after the tab was revived is the revived crash's own
 /// (its reports come in batches, after the sidecar saw the crash): it marks nothing.
 const STALE_REPORT: Duration = Duration::from_secs(10);
@@ -279,6 +282,12 @@ impl BrowserHub {
         if let Some(stamp) = why.stamp(self) {
             *stamp.lock().unwrap() = Some(Instant::now());
         }
+        // Fork (browser stall signals): any restart, for the hand-restart debounce and the hint
+        *self
+            .inner
+            .last_sidecar_restart
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
         let reason = why.reason();
         let Some(unlinked) = self.unlink_host(generation, Some(format!("{reason}; restarting")))
         else {
@@ -316,7 +325,26 @@ impl BrowserHub {
 
     /// `browser.sidecar_restart` (`herdr browser sidecar restart`): the sidecar starts afresh
     /// now; a give-up after too many restarts is cleared. Blocks for the new one's `hello`.
-    pub fn sidecar_restart_now(&self) -> Result<(), BrowserError> {
+    /// Fork (browser stall signals): within [`MANUAL_RESTART_DEBOUNCE`] of the last restart
+    /// (by hand or the watchdog's) a running sidecar is left alone: every agent the stall hint
+    /// reaches may ask at once. `Some(seconds since that restart)` then.
+    pub fn sidecar_restart_now(&self) -> Result<Option<u64>, BrowserError> {
+        let since = self
+            .inner
+            .last_sidecar_restart
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map(|at| at.elapsed());
+        if let Some(since) = since.filter(|since| *since < MANUAL_RESTART_DEBOUNCE) {
+            if self.inner.host.lock().unwrap().is_some() {
+                tracing::info!(
+                    event = "browser.host.restart",
+                    secs_ago = since.as_secs(),
+                    "a hand restart right after another restart was skipped"
+                );
+                return Ok(Some(since.as_secs()));
+            }
+        }
         self.restart_sidecar(SidecarRestart::Manual);
         self.inner.respawns.lock().unwrap().clear();
         {
@@ -330,14 +358,14 @@ impl BrowserHub {
             .test_mode
             .load(std::sync::atomic::Ordering::Relaxed)
         {
-            return Ok(());
+            return Ok(None);
         }
         self.ensure_host()?;
         tracing::info!(
             event = "browser.host.restart",
             "browser sidecar restarted by hand"
         );
-        Ok(())
+        Ok(None)
     }
 
     /// The companion's attach timed out twice: when its DevTools still answers, the sidecar

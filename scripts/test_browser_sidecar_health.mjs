@@ -165,6 +165,7 @@ export const chromium = { async connectOverCDP(url) {
     async send(method) {
       fake.sessionSends.push(method + ' ' + page.target);
       if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: page.target } };
+      if (method === 'Page.getFrameTree' && fake.frameTreeHangs) return never();
       return {};
     },
   });
@@ -400,6 +401,20 @@ if (wsBundle) {
   server.close();
   console.log('ok: crashed views are revived before a re-attach');
 } else console.log('skip: no playwright-core for the crashed-views sweep');
+
+// Fork (browser stall signals): a page whose overlay never goes up (a frozen renderer) still
+// gets the sidecar's own answer by the op's deadline, not none at all (which herdr reads as
+// a stuck driver)
+{
+  const host = startHost();
+  check((await host.attach()).ok, 'attaches');
+  await host.fake('(fake.frameTreeHangs = true)');
+  const frozen = await host.call('eval', { target: 'T-web', args: { expr: 'x' }, deadline_ms: 1500, activity: { frame: true, color: '#aa6eff', linger_ms: 0 } });
+  check(frozen.ms < 3000, `an op whose overlay hangs is answered by its deadline (${JSON.stringify(frozen)})`);
+  await host.fake('(fake.frameTreeHangs = false)');
+  await host.stop();
+}
+console.log('ok: a hung overlay does not keep the sidecar from answering its deadline');
 
 // a serial step that never ends no longer holds the next (open through the control page)
 {

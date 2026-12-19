@@ -484,6 +484,11 @@ pub struct BrowserHostInfo {
     pub node: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Fork (browser stall signals): in a `browser.sidecar_restart` answer
+    /// only, the sidecar was restarted this many seconds ago, so this
+    /// request left it running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_skipped_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]

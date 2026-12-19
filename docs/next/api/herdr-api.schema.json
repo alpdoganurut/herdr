@@ -17360,6 +17360,15 @@
                 "null"
               ]
             },
+            "restart_skipped_secs": {
+              "description": "Fork (browser stall signals): in a `browser.sidecar_restart` answer\nonly, the sidecar was restarted this many seconds ago, so this\nrequest left it running.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "state": {
               "description": "`absent`, `starting`, `running` or `failed`.",
               "type": "string"

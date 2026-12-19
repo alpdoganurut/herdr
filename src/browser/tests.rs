@@ -4457,14 +4457,61 @@ fn fork_smoke_a_silent_browser_driver_tells_the_agent_how_to_restart_it() {
         err.message
     );
     assert_eq!(err.message.matches("all browser calls share it").count(), 1);
+    assert!(
+        err.message
+            .starts_with("scroll got no answer from herdr's browser driver in "),
+        "no page wording when the driver sent nothing: {}",
+        err.message
+    );
+    // a wait that runs out is its page's condition, even in a streak
+    {
+        let mut state = shared.lock().unwrap();
+        state.silent.clear();
+        state.errors.push((
+            "wait".into(),
+            "browser_timeout".into(),
+            "condition not met within 1000 ms".into(),
+        ));
+    }
+    let err = hub
+        .run(
+            &actor,
+            params(BrowserOp::Wait {
+                text: Some("never".into()),
+                gone: None,
+                selector: None,
+                url: None,
+                load: None,
+                timeout_s: Some(1),
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.message, "condition not met within 1000 ms");
     let health = hub
         .status()
         .health
         .expect("a current server reports health");
-    assert_eq!(health.calls.timeouts_15m, 3);
+    assert_eq!(health.calls.timeouts_15m, 3, "a wait is not counted");
     assert_eq!(health.calls.samples, 4);
     assert!(health.calls.last_timeout.unwrap().starts_with("scroll: "));
     assert!(!health.server.version.is_empty());
     assert!(!health.server.exe_replaced);
+    // every agent that reads the hint may ask: a second restart right after one is skipped
+    assert_eq!(hub.sidecar_restart_now().expect("restart"), None);
+    let (shared, _stream2) = fake_host(&hub);
+    let skipped = hub.sidecar_restart_now().expect("restart");
+    assert!(skipped.is_some_and(|secs| secs < 45), "{skipped:?}");
+    assert!(hub.has_host(), "the fresh sidecar keeps running");
+    // and the hint no longer suggests one
+    shared.lock().unwrap().silent.push("open".into());
+    let mut p = params(open_op("https://c.test/"));
+    p.timeout_ms = Some(1);
+    let err = hub.run(&actor, p).unwrap_err();
+    assert!(
+        err.message
+            .contains("so do not restart it again: retry once, then ask the user."),
+        "{}",
+        err.message
+    );
     let _ = std::fs::remove_dir_all(&home);
 }

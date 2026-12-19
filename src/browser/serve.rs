@@ -93,12 +93,12 @@ pub fn host_lease(request_id: String, method: Method) -> String {
 pub fn sidecar_restart(request_id: String) -> String {
     let hub = super::hub();
     match hub.sidecar_restart_now() {
-        Ok(()) => encode_success(
-            request_id,
-            ResponseResult::BrowserGet {
-                browser: hub.get(None),
-            },
-        ),
+        Ok(skipped) => {
+            let mut browser = hub.get(None);
+            // Fork (browser stall signals): a restart this recent was left alone
+            browser.host.restart_skipped_secs = skipped;
+            encode_success(request_id, ResponseResult::BrowserGet { browser })
+        }
         Err(err) => encode_error(request_id, err.code(), err.message()),
     }
 }

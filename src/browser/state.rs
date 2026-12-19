@@ -126,6 +126,7 @@ impl HostStatus {
                 playwright: Some(playwright.clone()),
                 node: Some(node.clone()),
                 error: None,
+                restart_skipped_secs: None,
             },
             HostStatus::Failed { error, log_tail } => BrowserHostInfo {
                 state: "failed".into(),

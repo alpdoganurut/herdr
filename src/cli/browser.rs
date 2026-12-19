@@ -746,7 +746,7 @@ pub(crate) fn format_status(status: &BrowserStatusInfo, now: u64) -> String {
         &crate::build_info::version(),
         now,
     ) {
-        out.push_str(&format!("WARNING {warning}\n"));
+        out.push_str(&format!("WARNING {}\n", warning.text));
     }
     // Fork (companion launcher): the companion app, then the window (off by default).
     // Fork (remote browser): a Mac's browser instead, while it serves this one.
@@ -1043,6 +1043,11 @@ fn sidecar(args: &[String]) -> std::io::Result<i32> {
         return super::print_response(&response);
     }
     let host = &response["result"]["browser"]["host"];
+    // Fork (browser stall signals): restarted moments ago; left running
+    if let Some(secs) = host["restart_skipped_secs"].as_u64() {
+        println!("browser sidecar was restarted {secs} s ago; left running (retry your browser call; if it still times out, ask the user)");
+        return Ok(0);
+    }
     match host["pid"].as_u64() {
         Some(pid) => {
             println!("browser sidecar restarted (pid {pid}); the next browser call attaches again")
@@ -1537,25 +1542,30 @@ fn doctor(args: &[String]) -> std::io::Result<i32> {
     let problems = checks.iter().filter(|c| !c.ok).count()
         + usize::from(!config.enabled)
         + usize::from(hook_problem)
-        + stale.len();
+        + stale.iter().filter(|warning| warning.restart).count();
     if json {
         // Fork (browser stall signals): a stale server or sidecar is a failing check too
-        let mut checks = checks.clone();
-        checks.extend(stale.iter().map(|warning| {
-            let (what, detail) = warning.split_once(": ").unwrap_or(("server", warning));
-            crate::api::schema::BrowserCheckInfo {
-                id: format!("stale_{what}"),
-                ok: false,
-                detail: detail.to_string(),
-                ..Default::default()
-            }
-        }));
+        let mut checks = checks;
+        checks.extend(
+            stale
+                .iter()
+                .map(|warning| crate::api::schema::BrowserCheckInfo {
+                    id: warning.kind.to_string(),
+                    ok: !warning.restart,
+                    detail: warning.text.clone(),
+                    ..Default::default()
+                }),
+        );
         println!("{}", serde_json::to_string_pretty(&checks)?);
         return Ok(if problems == 0 { 0 } else { 1 });
     }
     // Fork (browser stall signals): first, where it cannot be missed
     for warning in &stale {
-        println!("FAIL {warning}");
+        println!(
+            "{} {}",
+            if warning.restart { "FAIL" } else { "info" },
+            warning.text
+        );
     }
     println!(
         "{} [browser] enabled = {}",
@@ -1630,10 +1640,13 @@ fn doctor(args: &[String]) -> std::io::Result<i32> {
                 }
             }
         }
-        (Ok(response), None) => println!(
-            "info server: {}",
-            response["error"]["message"].as_str().unwrap_or("error")
-        ),
+        // Fork (browser stall signals): say so when the status could not be read
+        (Ok(response), None) => match response["error"]["message"].as_str() {
+            Some(message) => println!("info server: its browser status failed ({message})"),
+            None => println!(
+                "info server: reachable, but its browser status could not be read (a server of another herdr version?)"
+            ),
+        },
         (Err(err), None) => println!("info server: not reachable ({err}); start herdr first"),
     }
     if codex_daemon_running() {
@@ -2006,7 +2019,7 @@ mod tests {
             });
         status.health = Some(BrowserHealthInfo {
             server: BrowserServerBuildInfo {
-                version: "0.9.5".into(),
+                version: crate::build_info::version(),
                 started_unix: now - 6 * 86_400,
                 exe: Some("/Users/u/.local/bin/herdr".into()),
                 exe_mtime_unix: Some(now - 7 * 86_400),

@@ -1808,6 +1808,8 @@ function activityPage(name, target) {
   const state = profile && target ? profile.pages.get(target) : null;
   return state && !state.closed && !state.dialog ? state : null;
 }
+// Fork (browser stall signals): how long an op waits for its page's overlay before it runs anyway.
+const OVERLAY_BEGIN_MS = 3000;
 async function activityBegin(state, activity) {
   // the pane this page belongs to, for `release` (independent of the companion's groups)
   if (activity.group && activity.group.key) state.paneKey = String(activity.group.key);
@@ -1848,12 +1850,20 @@ async function handle(req) {
       if (queued) queued.catch(() => {});
     } catch (err) { refused = err; state = null; }
   }
-  if (state) await activityBegin(state, activity);
+  // Fork (browser stall signals): the deadline runs from here, and the overlay (DevTools calls
+  // into the page) is bounded by it, so a frozen page still gets the sidecar's own answer by
+  // the deadline instead of none at all (which herdr reads as a stuck driver)
+  const startedAt = Date.now();
+  if (state) {
+    await withTimeout(activityBegin(state, activity), Math.min(OVERLAY_BEGIN_MS, deadline), 'browser_timeout', 'the overlay did not go up')
+      .catch((err) => log('debug', `overlay: ${err.message}`));
+  }
+  const left = Math.max(1, deadline - (Date.now() - startedAt));
   begun();
   try {
     if (refused) throw refused;
-    const run = () => (waiter ? waiter.race(call(deadline)) : call(deadline));
-    const out = await (queued || withTimeout(run(), deadline, 'browser_timeout', `${req.op} exceeded ${deadline} ms`));
+    const run = () => (waiter ? waiter.race(call(left)) : call(left));
+    const out = await (queued || withTimeout(run(), left, 'browser_timeout', `${req.op} exceeded ${deadline} ms`));
     if (activity && req.op === 'open' && out && out.result && out.result.target) {
       // The tab an agent just opened: frame up, grouped.
       state = activityPage(req.profile, out.result.target);
