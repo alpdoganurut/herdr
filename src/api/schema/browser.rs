@@ -750,6 +750,72 @@ pub struct BrowserStatusInfo {
     pub autostart: bool,
     #[serde(default)]
     pub log: Vec<BrowserActivity>,
+    /// Fork (browser stall signals): the server's build, its sidecar and
+    /// its recent browser call latency. Absent from an older server (a
+    /// client reads that as a server older than itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<BrowserHealthInfo>,
+}
+
+/// Fork (browser stall signals): `browser.status`'s health facts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
+pub struct BrowserHealthInfo {
+    pub server: BrowserServerBuildInfo,
+    /// The sha256 of the sidecar files the running sidecar started with;
+    /// absent while none runs on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_assets_sha256: Option<String>,
+    /// When the running sidecar started (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_started_unix: Option<u64>,
+    #[serde(default)]
+    pub calls: BrowserCallStatsInfo,
+}
+
+/// Fork (browser stall signals): the binary the running server started
+/// from, and whether the file at its path changed since.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
+pub struct BrowserServerBuildInfo {
+    pub version: String,
+    /// When the server process started (Unix seconds).
+    #[serde(default)]
+    pub started_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
+    /// The modification time of the binary when the server started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_mtime_unix: Option<u64>,
+    /// The file at `exe` is not the one the server started from (a herdr
+    /// install replaced it): a herdr restart runs the new one.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub exe_replaced: bool,
+    /// While `exe_replaced`: the modification time of the file there now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_replaced_mtime_unix: Option<u64>,
+}
+
+/// Fork (browser stall signals): the latency of the server's recent
+/// browser operations (`wait` and whole batches left out; a batch counts
+/// its steps).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
+pub struct BrowserCallStatsInfo {
+    /// How many recent operations the figures cover (at most 200).
+    #[serde(default)]
+    pub samples: u32,
+    #[serde(default)]
+    pub p50_ms: u64,
+    #[serde(default)]
+    pub p95_ms: u64,
+    #[serde(default)]
+    pub max_ms: u64,
+    /// Operations that answered `browser_timeout` in the last 15 minutes.
+    #[serde(default)]
+    pub timeouts_15m: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_timeout_unix: Option<u64>,
+    /// The last timeout's operation and error message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_timeout: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

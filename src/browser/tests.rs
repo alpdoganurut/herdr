@@ -4373,3 +4373,98 @@ fn a_restarted_sidecar_keeps_its_stdin_open_through_the_capture() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Fork (browser stall signals): one slow page is just a timeout; a companion
+/// that did not answer, or a sidecar that sent no answer at all, tells the
+/// agent the shared driver may be stuck and how to restart it, and status
+/// counts the timeouts.
+#[test]
+fn fork_smoke_a_silent_browser_driver_tells_the_agent_how_to_restart_it() {
+    let (hub, shared, _stream, home) = hub("stall-hint");
+    let actor = pane("w2:pS");
+    hub.run(
+        &actor,
+        params(BrowserOp::Open {
+            url: "https://a.test/".into(),
+            focus: false,
+            wait: None,
+        }),
+    )
+    .unwrap();
+    let scroll = || {
+        params(BrowserOp::Scroll {
+            to: Some("top".into()),
+            by: None,
+        })
+    };
+    // one slow page: the error stays as it was
+    shared.lock().unwrap().errors.push((
+        "scroll".into(),
+        "browser_timeout".into(),
+        "page.mouse.wheel: Timeout 30000ms exceeded".into(),
+    ));
+    let err = hub.run(&actor, scroll()).unwrap_err();
+    assert_eq!(err.code, "browser_timeout");
+    assert_eq!(err.message, "page.mouse.wheel: Timeout 30000ms exceeded");
+    // the companion's control page did not answer (the 5 s path)
+    {
+        let mut state = shared.lock().unwrap();
+        state.errors.clear();
+        state.errors.push((
+            "open".into(),
+            "browser_timeout".into(),
+            "companion open did not answer in 5000 ms".into(),
+        ));
+    }
+    let err = hub
+        .run(
+            &actor,
+            params(BrowserOp::Open {
+                url: "https://b.test/".into(),
+                focus: false,
+                wait: None,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.code, "browser_timeout",
+        "the code clients match on stays"
+    );
+    assert!(
+        err.message.starts_with("companion open did not answer in 5000 ms — 2 browser calls timed out in the last 15 min; the browser did not answer herdr's browser driver"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.contains("`herdr browser sidecar restart`"),
+        "{}",
+        err.message
+    );
+    // the sidecar sends nothing by the deadline (the request deadline path)
+    {
+        let mut state = shared.lock().unwrap();
+        state.errors.clear();
+        state.silent.push("scroll".into());
+    }
+    let mut p = scroll();
+    p.timeout_ms = Some(1);
+    let err = hub.run(&actor, p).unwrap_err();
+    assert_eq!(err.code, "browser_timeout");
+    assert!(err.message.contains("3 browser calls timed out in the last 15 min; herdr's browser driver did not answer at all"), "{}", err.message);
+    assert!(
+        err.message.contains("all browser calls share it"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.message.matches("all browser calls share it").count(), 1);
+    let health = hub
+        .status()
+        .health
+        .expect("a current server reports health");
+    assert_eq!(health.calls.timeouts_15m, 3);
+    assert_eq!(health.calls.samples, 4);
+    assert!(health.calls.last_timeout.unwrap().starts_with("scroll: "));
+    assert!(!health.server.version.is_empty());
+    assert!(!health.server.exe_replaced);
+    let _ = std::fs::remove_dir_all(&home);
+}

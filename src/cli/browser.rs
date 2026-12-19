@@ -739,6 +739,15 @@ pub(crate) fn format_status(status: &BrowserStatusInfo, now: u64) -> String {
         status.default_profile,
         if status.autostart { "on" } else { "off" }
     ));
+    // Fork (browser stall signals): a server or sidecar older than this herdr, first
+    for warning in crate::browser::stall_signals::stale_warnings(
+        status,
+        &crate::integration::browser_assets::assets_sha256(),
+        &crate::build_info::version(),
+        now,
+    ) {
+        out.push_str(&format!("WARNING {warning}\n"));
+    }
     // Fork (companion launcher): the companion app, then the window (off by default).
     // Fork (remote browser): a Mac's browser instead, while it serves this one.
     match get.link.as_ref() {
@@ -783,6 +792,13 @@ pub(crate) fn format_status(status: &BrowserStatusInfo, now: u64) -> String {
     ));
     if let Some(error) = &get.host.error {
         out.push_str(&format!("  {error}\n"));
+    }
+    if let Some(line) = status
+        .health
+        .as_ref()
+        .and_then(|health| crate::browser::stall_signals::calls_line(&health.calls, now))
+    {
+        out.push_str(&format!("{line}\n"));
     }
     match &status.runtime {
         Some(runtime) => out.push_str(&format!(
@@ -1490,26 +1506,56 @@ fn doctor(args: &[String]) -> std::io::Result<i32> {
     let config = full.browser;
     let env = SetupEnv::from_process();
     // The server's picture (a running profile's companion version); the CLI
-    // can only ask over the socket.
+    // can only ask over the socket. Fork (browser stall signals): the full
+    // status, for its build and call health.
     let server = super::send_request_unchecked(&Request {
         id: "cli:browser:doctor".into(),
-        method: Method::BrowserGet(BrowserGetParams::default()),
+        method: Method::BrowserStatus(EmptyParams::default()),
     });
-    let live: Option<crate::api::schema::BrowserGetInfo> = match &server {
+    let live_status: Option<BrowserStatusInfo> = match &server {
         Ok(response) if response.get("error").is_none() => {
-            serde_json::from_value(response["result"]["browser"].clone()).ok()
+            serde_json::from_value(response["result"]["status"].clone()).ok()
         }
         _ => None,
     };
-    let checks = setup::checks(&config, &env, live.as_ref());
+    let live = live_status.as_ref().map(|status| &status.get);
+    let now = crate::browser::unix_now();
+    let stale = live_status
+        .as_ref()
+        .map(|status| {
+            crate::browser::stall_signals::stale_warnings(
+                status,
+                &crate::integration::browser_assets::assets_sha256(),
+                &crate::build_info::version(),
+                now,
+            )
+        })
+        .unwrap_or_default();
+    let checks = setup::checks(&config, &env, live);
     let hook = setup::shell_hook_check(&env);
     let hook_problem = hook_is_a_problem(hook.state, wrap);
     let problems = checks.iter().filter(|c| !c.ok).count()
         + usize::from(!config.enabled)
-        + usize::from(hook_problem);
+        + usize::from(hook_problem)
+        + stale.len();
     if json {
+        // Fork (browser stall signals): a stale server or sidecar is a failing check too
+        let mut checks = checks.clone();
+        checks.extend(stale.iter().map(|warning| {
+            let (what, detail) = warning.split_once(": ").unwrap_or(("server", warning));
+            crate::api::schema::BrowserCheckInfo {
+                id: format!("stale_{what}"),
+                ok: false,
+                detail: detail.to_string(),
+                ..Default::default()
+            }
+        }));
         println!("{}", serde_json::to_string_pretty(&checks)?);
         return Ok(if problems == 0 { 0 } else { 1 });
+    }
+    // Fork (browser stall signals): first, where it cannot be missed
+    for warning in &stale {
+        println!("FAIL {warning}");
     }
     println!(
         "{} [browser] enabled = {}",
@@ -1556,6 +1602,20 @@ fn doctor(args: &[String]) -> std::io::Result<i32> {
                 "info sidecar: agents get attach_blocked or browser calls time out while the browser answers? {}",
                 crate::browser::hub::SIDECAR_RESTART_HINT
             );
+            // Fork (browser stall signals): call latency and open tabs per profile
+            if let Some(line) = live_status
+                .as_ref()
+                .and_then(|status| status.health.as_ref())
+                .and_then(|health| crate::browser::stall_signals::calls_line(&health.calls, now))
+            {
+                println!("info {line}");
+            }
+            for profile in live.profiles.iter().filter(|p| p.state == "running") {
+                println!(
+                    "info profile {}: {} open tab(s) · {} agent(s)",
+                    profile.name, profile.tabs, profile.agents
+                );
+            }
             for profile in &live.profiles {
                 if let Some(companion) = profile.companion.as_deref() {
                     println!(
@@ -1922,6 +1982,58 @@ mod tests {
         assert!(text.contains("main:t1   github.com/x"));
         assert!(text.contains("planner · claude read 10s ago · user since"));
         assert!(text.contains("runtime: not installed"));
+    }
+
+    /// Fork (browser stall signals): a server older than the installed
+    /// herdr leads the status; the call latency follows the sidecar line.
+    #[test]
+    fn status_text_leads_with_a_stale_server_and_shows_call_latency() {
+        use crate::api::schema::{BrowserCallStatsInfo, BrowserHealthInfo, BrowserServerBuildInfo};
+        let now = 1_000_000;
+        let mut status = BrowserStatusInfo::default();
+        status.get.enabled = true;
+        status.default_profile = "companion".into();
+        status.get.host.state = "running".into();
+        status
+            .get
+            .profiles
+            .push(crate::api::schema::BrowserProfileInfo {
+                name: "companion".into(),
+                state: "running".into(),
+                tabs: 191,
+                agents: 6,
+                ..Default::default()
+            });
+        status.health = Some(BrowserHealthInfo {
+            server: BrowserServerBuildInfo {
+                version: "0.9.5".into(),
+                started_unix: now - 6 * 86_400,
+                exe: Some("/Users/u/.local/bin/herdr".into()),
+                exe_mtime_unix: Some(now - 7 * 86_400),
+                exe_replaced: true,
+                exe_replaced_mtime_unix: Some(now - 86_400),
+            },
+            sidecar_assets_sha256: Some("0123456789abcdef".into()),
+            sidecar_started_unix: Some(now - 6 * 86_400),
+            calls: BrowserCallStatsInfo {
+                samples: 200,
+                p50_ms: 180,
+                p95_ms: 30_004,
+                max_ms: 30_512,
+                timeouts_15m: 9,
+                last_timeout_unix: Some(now - 40),
+                last_timeout: Some("open: companion open did not answer in 5000 ms".into()),
+            },
+        });
+        let text = format_status(&status, now);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[1].starts_with("WARNING server: /Users/u/.local/bin/herdr was replaced 1d ago after this server started 6d ago; restart herdr"), "{text}");
+        assert!(lines[2].starts_with("WARNING sidecar: runs other files (0123456789ab, started 6d ago) than this herdr bundles"), "{text}");
+        assert!(text.contains("calls: last 200 · p50 180 ms · p95 30.0 s · max 30.5 s · 9 timeouts in 15 min (last 40s ago: open: companion open did not answer in 5000 ms)"), "{text}");
+        assert!(
+            text.contains("profile companion: running · 191 tabs · 6 agents"),
+            "{text}"
+        );
     }
 
     /// Fork (remote browser): a Mac's browser takes the companion's line;

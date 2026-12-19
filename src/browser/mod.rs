@@ -46,6 +46,9 @@ pub mod session;
 pub mod setup;
 pub mod shape;
 pub mod shots;
+// Fork (browser stall signals): call latency, the server's build, the
+// stuck-driver hints.
+pub mod stall_signals;
 pub mod state;
 
 // pub(crate): the fake sidecar serves the companion launcher's tests too.
@@ -65,6 +68,9 @@ pub struct BrowserError {
     /// The sidecar target the failed op created (an `open` whose navigation
     /// failed): the tab exists and is adopted before the error is answered.
     pub target: Option<String>,
+    /// Fork (browser stall signals): the sidecar sent no answer at all by
+    /// the deadline (a `browser_timeout` herdr answered itself).
+    pub driver_silent: bool,
 }
 
 impl BrowserError {
@@ -73,6 +79,7 @@ impl BrowserError {
             code: code.into(),
             message: message.into(),
             target: None,
+            driver_silent: false,
         }
     }
 

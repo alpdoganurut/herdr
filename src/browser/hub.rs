@@ -24,8 +24,8 @@ use super::state::{BrowserState, HostStatus, HostTab, ProfileStatus, TabKey};
 use super::{unix_now, BrowserError};
 use crate::api::schema::{
     BrowserActivity, BrowserActor, BrowserCheckInfo, BrowserFixResult, BrowserGetInfo,
-    BrowserLogParams, BrowserOp, BrowserProfileRecord, BrowserRunParams, BrowserRunResult,
-    BrowserSettingsInfo, BrowserStatusInfo,
+    BrowserHealthInfo, BrowserLogParams, BrowserOp, BrowserProfileRecord, BrowserRunParams,
+    BrowserRunResult, BrowserSettingsInfo, BrowserStatusInfo,
 };
 use crate::config::{valid_profile_name, BrowserConfig};
 use crate::integration::browser_assets;
@@ -203,6 +203,14 @@ struct Inner {
     watchdog_restart_at: Mutex<Option<Instant>>,
     /// Fork (sidecar health): the last sidecar restart for a blocked companion attach.
     attach_restart_at: Mutex<Option<Instant>>,
+    /// Fork (browser stall signals): the recent operations' latencies and
+    /// timeouts (`browser.status`, the stuck-driver hint).
+    call_stats: Mutex<super::stall_signals::CallStats>,
+    /// Fork (browser stall signals): the binary this server started from.
+    server_build: super::stall_signals::ServerBuild,
+    /// Fork (browser stall signals): the running sidecar's generation, start
+    /// (Unix seconds) and the sha256 of the files it started with.
+    sidecar_spawn: Mutex<Option<(u64, u64, String)>>,
     /// Tests: what a browser's `/json/version` answers (`None`: the real probe).
     #[cfg(test)]
     devtools_probe_for_test: Mutex<Option<bool>>,
@@ -391,6 +399,9 @@ impl BrowserHub {
                 revived_tabs: Mutex::new(HashMap::new()),
                 watchdog_restart_at: Mutex::new(None),
                 attach_restart_at: Mutex::new(None),
+                call_stats: Mutex::new(Default::default()),
+                server_build: super::stall_signals::ServerBuild::capture(),
+                sidecar_spawn: Mutex::new(None),
                 #[cfg(test)]
                 devtools_probe_for_test: Mutex::new(None),
             }),
@@ -1175,7 +1186,65 @@ impl BrowserHub {
             default_profile: config.default_profile().to_string(),
             autostart: config.autostart,
             log,
+            health: Some(self.health()),
         }
+    }
+
+    /// Fork (browser stall signals): the server's build, its sidecar and the
+    /// recent call latency (one stat of the server binary; status only).
+    fn health(&self) -> BrowserHealthInfo {
+        let generation = self
+            .inner
+            .host
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|link| link.generation);
+        let spawn = self
+            .inner
+            .sidecar_spawn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .filter(|(spawned, _, _)| Some(*spawned) == generation);
+        BrowserHealthInfo {
+            server: self.inner.server_build.info(),
+            sidecar_assets_sha256: spawn.as_ref().map(|(_, _, sha)| sha.clone()),
+            sidecar_started_unix: spawn.map(|(_, at, _)| at),
+            calls: self
+                .inner
+                .call_stats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .info(Instant::now()),
+        }
+    }
+
+    /// Fork (browser stall signals): a failed call's error, with the
+    /// stuck-driver hint when the timeout points at the shared driver.
+    fn with_stall_hint(&self, profile: &str, mut err: BrowserError) -> BrowserError {
+        use super::stall_signals::{classify, stall_hint, with_hint, HintFacts};
+        let Some(kind) = classify(&err.code, &err.message, err.driver_silent) else {
+            return err;
+        };
+        let facts = HintFacts {
+            recent_timeouts: self
+                .inner
+                .call_stats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recent_timeouts(Instant::now()),
+            server_replaced: self.inner.server_build.replaced_by().is_some(),
+            linked: if is_companion(profile) {
+                self.linked_to()
+            } else {
+                None
+            },
+        };
+        if let Some(hint) = stall_hint(kind, &facts) {
+            err.message = with_hint(&err.message, &hint);
+        }
+        err
     }
 
     pub fn log(&self, params: &BrowserLogParams) -> Vec<BrowserActivity> {
@@ -1632,7 +1701,7 @@ impl BrowserHub {
                 }
                 Ok(result)
             }
-            Err(err) => Err(err),
+            Err(err) => Err(self.with_stall_hint(&profile, err)),
         }
     }
 
@@ -1649,6 +1718,25 @@ impl BrowserHub {
         result: &Result<(BrowserRunResult, Option<TabKey>, String), BrowserError>,
         ms: u64,
     ) {
+        // Fork (browser stall signals): a wait lasts as long as its page
+        // needs, and a batch counts its steps, not itself.
+        if !matches!(params.op, BrowserOp::Wait { .. } | BrowserOp::Batch { .. }) {
+            let timeout = match result {
+                Err(err) if err.code == "browser_timeout" => {
+                    let first = err.message.lines().next().unwrap_or("");
+                    Some(format!(
+                        "{op_name}: {}",
+                        first.chars().take(160).collect::<String>()
+                    ))
+                }
+                _ => None,
+            };
+            self.inner
+                .call_stats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record(ms, timeout, Instant::now(), unix_now());
+        }
         let mut state = self.inner.state.lock().unwrap();
         match result {
             Ok((_, key, detail)) => {
@@ -2721,6 +2809,7 @@ impl BrowserHub {
                     Ok(result)
                 }
                 Err(err) => {
+                    let err = self.with_stall_hint(profile, err);
                     lines.push(shape::BatchStepLine {
                         index,
                         op: op.name().to_string(),
@@ -3440,6 +3529,13 @@ impl BrowserHub {
                 node: node.path.display().to_string(),
             });
         tracing::info!(event = "browser.host.start", pid, node = %node.path.display(), "browser sidecar started");
+        // Fork (browser stall signals): the files it runs are this herdr's (refreshed above)
+        *self
+            .inner
+            .sidecar_spawn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((generation, unix_now(), browser_assets::assets_sha256()));
         Ok(())
     }
 
@@ -3795,10 +3891,13 @@ impl BrowserHub {
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.inner.pending.lock().unwrap().remove(&id);
-                Err(BrowserError::timeout(format!(
+                let mut err = BrowserError::timeout(format!(
                     "{op} exceeded {} ms (the page may still be loading; try `herdr browser read`)",
                     deadline.as_millis()
-                )))
+                ));
+                // Fork (browser stall signals): the sidecar answers its own deadline; none came
+                err.driver_silent = true;
+                Err(err)
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(BrowserError::new(
                 "browser_host_restarted",

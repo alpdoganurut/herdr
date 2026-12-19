@@ -16820,6 +16820,59 @@
             }
           ]
         },
+        "BrowserCallStatsInfo": {
+          "description": "Fork (browser stall signals): the latency of the server's recent\nbrowser operations (`wait` and whole batches left out; a batch counts\nits steps).",
+          "properties": {
+            "last_timeout": {
+              "description": "The last timeout's operation and error message.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "last_timeout_unix": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "max_ms": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "p50_ms": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "p95_ms": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "samples": {
+              "default": 0,
+              "description": "How many recent operations the figures cover (at most 200).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "timeouts_15m": {
+              "default": 0,
+              "description": "Operations that answered `browser_timeout` in the last 15 minutes.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
         "BrowserCellRect": {
           "description": "A rectangle of terminal cells, origin top left.",
           "properties": {
@@ -17139,6 +17192,44 @@
           "required": [
             "cols",
             "rows"
+          ],
+          "type": "object"
+        },
+        "BrowserHealthInfo": {
+          "description": "Fork (browser stall signals): `browser.status`'s health facts.",
+          "properties": {
+            "calls": {
+              "$ref": "#/schemas/success_response/$defs/BrowserCallStatsInfo",
+              "default": {
+                "max_ms": 0,
+                "p50_ms": 0,
+                "p95_ms": 0,
+                "samples": 0,
+                "timeouts_15m": 0
+              }
+            },
+            "server": {
+              "$ref": "#/schemas/success_response/$defs/BrowserServerBuildInfo"
+            },
+            "sidecar_assets_sha256": {
+              "description": "The sha256 of the sidecar files the running sidecar started with;\nabsent while none runs on this machine.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sidecar_started_unix": {
+              "description": "When the running sidecar started (Unix seconds).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "server"
           ],
           "type": "object"
         },
@@ -17894,6 +17985,53 @@
           },
           "type": "object"
         },
+        "BrowserServerBuildInfo": {
+          "description": "Fork (browser stall signals): the binary the running server started\nfrom, and whether the file at its path changed since.",
+          "properties": {
+            "exe": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "exe_mtime_unix": {
+              "description": "The modification time of the binary when the server started.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "exe_replaced": {
+              "description": "The file at `exe` is not the one the server started from (a herdr\ninstall replaced it): a herdr restart runs the new one.",
+              "type": "boolean"
+            },
+            "exe_replaced_mtime_unix": {
+              "description": "While `exe_replaced`: the modification time of the file there now.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "started_unix": {
+              "default": 0,
+              "description": "When the server process started (Unix seconds).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "version"
+          ],
+          "type": "object"
+        },
         "BrowserSessionInfo": {
           "description": "A herdr tab's browser session, for the client (`browser.get`).",
           "properties": {
@@ -18059,6 +18197,17 @@
                 "string",
                 "null"
               ]
+            },
+            "health": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/BrowserHealthInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fork (browser stall signals): the server's build, its sidecar and\nits recent browser call latency. Absent from an older server (a\nclient reads that as a server older than itself)."
             },
             "home": {
               "description": "`state_dir()/browser`.",
