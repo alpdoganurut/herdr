@@ -15,7 +15,8 @@
 //! --format ansi`): both draw their placeholder faint (SGR 2, `❯ ⟨2m⟩Try "…"`,
 //! `› ⟨2m⟩Ask Codex to do anything`) and the user's text in the default
 //! style; both use the hardware cursor (no inverse cell), focused or not.
-//! Claude's box is the text between the last two `─` rules; Codex's composer
+//! Claude's box is the text between the last two `─` rules (fork: the top
+//! one may carry a named session's label, [`claude_top_border`]); Codex's composer
 //! is the last `›` line plus its continuation lines up to the blank line
 //! above the footer.
 //!
@@ -375,17 +376,62 @@ fn plain(line: &[Cell]) -> String {
     line.iter().map(|cell| cell.ch).collect()
 }
 
-/// Claude Code: the lines between the last two horizontal rules.
+/// Claude Code: the lines between the last horizontal rule and the nearest
+/// top border above it ([`claude_top_border`]).
 fn claude_box_body(lines: &[Vec<Cell>]) -> Option<Range<usize>> {
-    let mut rules = lines
+    let bottom = lines
         .iter()
-        .enumerate()
+        .rposition(|line| is_horizontal_rule(&plain(line)))?;
+    let width = columns(&lines[bottom]);
+    let top = (0..bottom)
         .rev()
-        .filter(|(_, line)| is_horizontal_rule(&plain(line)))
-        .map(|(index, _)| index);
-    let bottom = rules.next()?;
-    let top = rules.next()?;
+        .find(|&index| claude_top_border(lines, index, width))?;
     Some(top + 1..bottom)
+}
+
+/// Fork: the top border of Claude's prompt box: a plain rule (only `─`),
+/// or a labelled one. A named session (`claude -n`, 2.1.358) draws its
+/// name in it, right-aligned: `───── name ─` while it fits, then
+/// `─ name ─`, ` name ─` and, truncated, ` name… ─`; that last form has no
+/// leading `─` and was not a rule, so the box reached up to an older rule
+/// and the text between read as a draft that held every message and
+/// handoff. A labelled border counts only when it spans the bottom rule's
+/// `width` (columns) and the prompt line follows it, so a draft line such
+/// as `─── notes` or `see this ─` stays draft text.
+fn claude_top_border(lines: &[Vec<Cell>], index: usize, width: usize) -> bool {
+    let text = plain(&lines[index]);
+    let trimmed = text.trim();
+    if !trimmed.is_empty() && trimmed.chars().all(|ch| ch == '─') {
+        return true;
+    }
+    (is_horizontal_rule(&text) || claude_name_border(&text))
+        && columns(&lines[index]) >= width
+        && lines.get(index + 1).is_some_and(|next| {
+            next.iter()
+                .find(|cell| !cell.ch.is_whitespace())
+                .is_some_and(|cell| cell.ch == '❯')
+        })
+}
+
+/// Fork: Claude's name border shape: an optional run of `─`, a space, the
+/// label, then ` ─` at the end of the line.
+fn claude_name_border(line: &str) -> bool {
+    let Some(head) = line.trim_end().strip_suffix(" ─") else {
+        return false;
+    };
+    head.trim_start_matches('─')
+        .strip_prefix(' ')
+        .is_some_and(|label| !label.trim().is_empty())
+}
+
+/// The terminal columns a line's visible text spans (trailing blanks not
+/// counted).
+fn columns(line: &[Cell]) -> usize {
+    use unicode_width::UnicodeWidthChar;
+    line[..visible_width(line)]
+        .iter()
+        .map(|cell| cell.ch.width().unwrap_or(0))
+        .sum()
 }
 
 /// Codex: the last line starting with `›` and its continuation lines up to
@@ -636,6 +682,86 @@ mod tests {
             claude("❯ \x1b[0m\x1b[2mTry \"x\"\x1b[0m\r")
         );
         assert_eq!(unsent_draft(Agent::Claude, &screen), Some(false));
+    }
+
+    /// Fork: a named session's top border (Claude Code 2.1.358,
+    /// `claude -n`), 20 columns like [`RULE`], over an older rule and
+    /// recap text that is not the box.
+    fn named(border: &str, body: &str) -> String {
+        format!(
+            "{RULE}\nrecap text above the box\r\n\x1b[0m\x1b[38;2;136;136;136m{border}\x1b[0m\r\n{body}\n{RULE}\n{CLAUDE_FOOTER}"
+        )
+    }
+
+    const SUGGESTED: &str = "❯\u{a0}\x1b[0m\x1b[2mnext step suggestion\x1b[0m\r";
+
+    #[test]
+    fn claude_named_session_borders_bound_the_box() {
+        for border in [
+            "────────── session ─",
+            "─ some longer name ─",
+            " some longest name ─",
+            " a truncated name… ─",
+            " çok uzun ad şimdi… ─",
+        ] {
+            assert_eq!(
+                prompt_box(Agent::Claude, &named(border, SUGGESTED)),
+                Some(PromptBox::Suggestion("next step suggestion".into())),
+                "{border:?}"
+            );
+            assert_eq!(
+                composer(Agent::Claude, &named(border, SUGGESTED)),
+                Composer::Free,
+                "{border:?}"
+            );
+            assert_eq!(
+                prompt_box(Agent::Claude, &named(border, "❯ typed text\r")),
+                Some(PromptBox::Draft {
+                    typed: "typed text".into(),
+                    suggestion: None
+                }),
+                "{border:?}"
+            );
+        }
+        // The agents_read mark finds the same box.
+        let ansi = named(" a truncated name… ─", SUGGESTED);
+        let text: String = ansi
+            .lines()
+            .map(|line| plain(&parse_styled_line(line)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let marked = annotate_prompt_box(Agent::Claude, &text, &ansi).expect("marked");
+        assert!(marked.contains(
+            "❯ (suggestion shown by the agent, not typed by its user: \"next step suggestion\")"
+        ));
+        assert!(marked.contains("recap text above the box"));
+    }
+
+    #[test]
+    fn claude_labelled_line_is_a_border_only_at_full_width_above_the_prompt() {
+        // Too short for the box, or not followed by the prompt line: draft
+        // text, and the box reaches up to the real top border.
+        for line in ["─── notes", "see this ─", "  ─ a ─", "───── label ─────"]
+        {
+            let body = format!("❯ first line\r\n{line}\r");
+            assert_eq!(
+                composer(Agent::Claude, &claude(&body)),
+                Composer::Draft,
+                "{line:?}"
+            );
+        }
+        // A full-width label not followed by the prompt line is no border.
+        let body = "❯ first\r\n some longest name ─\r\n  more\r";
+        assert_eq!(
+            prompt_box(Agent::Claude, &claude(body)),
+            Some(PromptBox::Draft {
+                typed: "first some longest name ─ more".into(),
+                suggestion: None
+            })
+        );
+        // Without a plain or labelled top border there is no box.
+        let screen = format!("recap\r\n❯ \x1b[2mhint\x1b[0m\r\n{RULE}\n{CLAUDE_FOOTER}");
+        assert_eq!(composer(Agent::Claude, &screen), Composer::Absent);
     }
 
     #[test]
